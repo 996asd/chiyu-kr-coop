@@ -1,7 +1,7 @@
 -- KR-MP Ironhide Native Parchment & Hand-Hewn Oak UI Engine (V2)
 -- Features:
 --   1. Isolated lazy loader for FL 8.2.0 native art:
---      - 104/104 Hero Portraits (screen_map_123 / rebborn / room_hero / kr4_hero_room / kr6_hero_room_big ...)
+--      - 105/105 Hero Portraits (screen_map_123 / rebborn / room_hero / kr4_hero_room / kr6_hero_room_big ...)
 --      - 59/59 Tower Medallions (gui_common_5 / kr4_map_towerroom / kr6_ui_icons with exact a_size UV scaling)
 --      - 201/201 Stage Postcards (kr6/zeta/kr4/kr5/rebborn level thumbs & screen_map_123)
 --   2. External 4x-supersampled Ironhide hardware PNGs (client/kr_mp/assets/*.png) loaded cleanly via io.open+FileData
@@ -466,7 +466,7 @@ local function resolve_hero_tpl(idx)
     return hname, hd
 end
 
--- Square crisp hero thumb (104/104 verified across KR1/2/3/Rebborn/KR5/KR4/KR6!)
+-- Square crisp hero thumb (105/105 verified across KR1/2/3/Rebborn/KR5/KR4/KR6!)
 function ui.get_hero_sprite(hero_idx)
     local idx = tonumber(hero_idx) or catalog.DEFAULT_HERO_1 or 53
     local hname, hd = resolve_hero_tpl(idx)
@@ -489,17 +489,19 @@ function ui.get_hero_sprite(hero_idx)
         return get_sprite("kr4_hero_room", sp)
             or get_sprite("kr4_hero_room", "hero_room_portraits_big_" .. hname .. "_0001")
     else
-        -- KR6 Genesis heroes (91..104)
+        -- KR6 Genesis heroes (91..105, incl. hero_silent)
         if not hname then return nil end
         local short = hname:gsub("^hero_", ""):gsub("_g6$", "")
         local th_sp = string.format("hero_room_portraits_small_thumb_%s_0001", hname)
         return get_sprite("kr6_hero_portraits", "kr6_hero_portraits_" .. short)
+            or get_sprite("kr6_hero_silent_portraits", th_sp)
+            or get_sprite("kr6_hero_silent_portraits", "kr6_hero_portraits_" .. short)
             or get_sprite("kr6_update1_ui", th_sp)
             or get_sprite("kr6_hero_room_big", "hero_room_portraits_big_" .. hname .. "_0001")
     end
 end
 
--- Full vertical hero standing portrait (104/104 verified across KR1/2/3/Rebborn/KR5/KR4/KR6!)
+-- Full vertical hero standing portrait (105/105 verified across KR1/2/3/Rebborn/KR5/KR4/KR6!)
 function ui.get_hero_big_sprite(hero_idx)
     local idx = tonumber(hero_idx) or catalog.DEFAULT_HERO_1 or 53
     local hname, hd = resolve_hero_tpl(idx)
@@ -521,6 +523,7 @@ function ui.get_hero_big_sprite(hero_idx)
         return get_sprite("kr4_hero_room", big_sp) or ui.get_hero_sprite(idx)
     else
         return get_sprite("kr6_hero_room_big", big_sp)
+            or get_sprite("kr6_hero_silent_portraits", big_sp)
             or get_sprite("kr6_update1_ui", big_sp)
             or ui.get_hero_sprite(idx)
     end

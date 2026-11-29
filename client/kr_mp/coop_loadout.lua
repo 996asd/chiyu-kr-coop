@@ -3,9 +3,77 @@
 
 local M = {}
 
+local catalog = require("kr_mp.catalog")
+
+M.HERO_SILENT_IDX = 105
+
 local function get_E()
     local ok, mod = pcall(require, "entity_db")
     return ok and mod or nil
+end
+
+function M.is_hero_silent_supported()
+    return catalog.is_hero_silent_available()
+end
+
+local function append_unique_str(list, item)
+    if type(list) ~= "table" then return end
+    for i = 1, #list do
+        if list[i] == item then return end
+    end
+    list[#list + 1] = item
+end
+
+-- Zero-patch runtime unlock for FL 8.2.0's hidden complete hero #105 (hero_silent / 静默猎手).
+-- FL 8.2.0 retains her full templates/animations/sprites/mylua_6 AI/hero_upgrades_6 tree,
+-- commenting out only map_data.hero_data[105] and the two game_gui texture entries.
+-- Injected only while an active Co-op match runs and cleanly removed on leave_match() so
+-- single-player screen_map and saves remain 100% untouched.
+function M.ensure_hero_silent_runtime(enable, herolist)
+    local ok_md, map_data = pcall(require, "data.map_data")
+    if not (ok_md and type(map_data) == "table" and type(map_data.hero_data) == "table") then
+        return false
+    end
+    if not enable then
+        local cur = map_data.hero_data[M.HERO_SILENT_IDX]
+        if type(cur) == "table" and cur._kr_mp_injected then
+            map_data.hero_data[M.HERO_SILENT_IDX] = nil
+        end
+        return false
+    end
+    if not M.is_hero_silent_supported() then
+        return false
+    end
+    if map_data.hero_data[M.HERO_SILENT_IDX] == nil then
+        map_data.hero_data[M.HERO_SILENT_IDX] = {
+            name = "hero_silent",
+            generation = 6,
+            starting_level = 5,
+            available_level = 0,
+            icon = 972,
+            thumb = 972,
+            portrait = 972,
+            coming_soon = false,
+            _kr_mp_injected = true,
+        }
+    end
+    local wants_silent = false
+    if type(herolist) == "table" then
+        for i = 1, #herolist do
+            if tonumber(herolist[i]) == M.HERO_SILENT_IDX or herolist[i] == "hero_silent" then
+                wants_silent = true
+                break
+            end
+        end
+    end
+    if wants_silent then
+        local ok_gg, game_gui = pcall(require, "game_gui")
+        if ok_gg and type(game_gui) == "table" and type(game_gui.required_textures) == "table" then
+            append_unique_str(game_gui.required_textures, "kr6_hero_silent_portraits")
+            append_unique_str(game_gui.required_textures, "kr6_hero_silent_icons")
+        end
+    end
+    return true
 end
 
 M.DEFAULT_CATACLYSM = "default_cataclysm"
@@ -263,15 +331,28 @@ function M.apply_hero_scheme_b_to_snapshot(snap, heroes)
 
     for _, hidx in ipairs({ h1, h2 }) do
         local hd = map_data.hero_data[hidx]
-        if hd and hd.name then
-            local name = hd.name
+        local name = hd and hd.name
+        if not name then
+            local cinfo = catalog.get_hero_info(hidx)
+            if cinfo and cinfo.tpl == "hero_silent" and M.is_hero_silent_supported() then
+                name = cinfo.tpl
+            end
+        end
+        if name then
             local is_g6 = (ok_h6 and h6 and h6.is_hero and h6.is_hero(name)) == true
             if is_g6 then
                 snap.heroes.status[name] = { xp = 0, skills = {} }
                 if h6.normalize and h6.reset and h6.buy and h6.node_order then
                     h6.normalize(snap)
-                    local prefer_t2 = snap.hero_upgrades_6 and snap.hero_upgrades_6[name]
-                        and snap.hero_upgrades_6[name].talent_2 == true
+                    local saved_nodes = snap.hero_upgrades_6 and snap.hero_upgrades_6[name]
+                    -- Default hero_silent to talent_2 (Serpent Form: 4 shadow clones + full HP)
+                    -- unless talent_1 was explicitly saved, avoiding -150 max HP at Lv.1 (75 HP).
+                    local prefer_t2
+                    if name == "hero_silent" then
+                        prefer_t2 = not (saved_nodes and saved_nodes.talent_1 == true and saved_nodes.talent_2 ~= true)
+                    else
+                        prefer_t2 = (saved_nodes and saved_nodes.talent_2 == true) == true
+                    end
                     local skip_talent = prefer_t2 and "talent_1" or "talent_2"
                     h6.reset(snap, name)
                     local pts = (ok_gs and GS and GS.skill_points_for_hero_level) or { 0, 4, 8, 12, 16, 20, 24, 28, 32, 36 }
@@ -515,8 +596,26 @@ function M.configure_local_power_bar(coop, game_gui)
     end
 end
 
+-- Fit untrimmed undersized hero portraits (e.g. kr6_hero_portraits_silent 76x68 vs standard 144x142 frame)
+-- cleanly into the golden HeroPortrait window (x=24/144, y=14/142, w=96/144, h=91/142).
+function M.fit_hero_portrait_view(hp)
+    local img = hp and hp.portrait
+    local frm = hp and hp.frame
+    if not (img and frm and img.size and frm.size and img.pos and img.scale) then return false end
+    local fw, fh = frm.size.x or 0, frm.size.y or 0
+    local pw, ph = img.size.x or 0, img.size.y or 0
+    if fw > 0 and fh > 0 and pw > 0 and ph > 0 and pw < fw * 0.85 then
+        img.pos.x = fw * (24 / 144)
+        img.pos.y = fh * (14 / 142)
+        img.scale.x = (fw * (96 / 144)) / pw
+        img.scale.y = (fh * (91 / 142)) / ph
+        return true
+    end
+    return false
+end
+
 -- Mirrors FL 8.2.0 game_gui.lua:hero_ultimate_assignments() & power_selection.get() so every
--- power slot (1, 2, 3, "a", "s") accurately identifies its true kind and hero owner across all 104 heroes.
+-- power slot (1, 2, 3, "a", "s") accurately identifies its true kind and hero owner across all 105 heroes.
 function M.get_power_slot_info(coop, E, power_idx)
     local snap = coop.slot_snapshot
     local ok_ps, psel = pcall(require, "power_selection")

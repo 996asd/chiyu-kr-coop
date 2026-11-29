@@ -361,6 +361,9 @@ function coop:prepare_match(local_pid, cfg, reconnect_data)
         hl[1] = catalog.sanitize_hero_idx(hl[1], catalog.DEFAULT_HERO_1 or 53)
         hl[2] = catalog.sanitize_hero_idx(hl[2], catalog.DEFAULT_HERO_2 or 54)
         self.slot_snapshot.liuhui_hero.rallylist = { hl[1], hl[2], hl[1], hl[2] }
+        loadout.ensure_hero_silent_runtime(true, hl)
+    else
+        loadout.ensure_hero_silent_runtime(true, nil)
     end
     self.econ_mode = cfg.econ_mode or "independent"
     self.tower_mode = cfg.tower_mode or "owned"
@@ -493,6 +496,7 @@ function coop:leave_match()
     if ok_gs and GS then
         loadout.restore_coop_xp_boost(GS)
     end
+    loadout.ensure_hero_silent_runtime(false)
     if self.lockstep then
         self.lockstep:reset()
     end

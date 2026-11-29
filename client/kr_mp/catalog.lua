@@ -1,4 +1,4 @@
--- KR-MP Complete FL 8.2.0 Chinese Catalog: 201 Stages (KR6/KR5/KR4/KR3/KR2/KR1), 104 Heroes, 59 Towers
+-- KR-MP Complete FL 8.2.0 Chinese Catalog: 201 Stages (KR6/KR5/KR4/KR3/KR2/KR1), 105 Heroes, 59 Towers
 local catalog = {}
 
 catalog.FL_VERSION = "8.2.0"
@@ -257,7 +257,7 @@ catalog.STAGE_PACKS = {
 catalog.HERO_PACKS = {
     {
         id = "h6",
-        name = "6代·创世 (14)",
+        name = "6代·创世 (15)",
         heroes = {
             { idx = 91, name = "杰拉尔德", tpl = "hero_gerald_g6" },
             { idx = 92, name = "泽菲拉", tpl = "hero_zefira" },
@@ -273,6 +273,7 @@ catalog.HERO_PACKS = {
             { idx = 102, name = "伊莉安娜", tpl = "hero_illiana" },
             { idx = 103, name = "奥赛尼尔", tpl = "hero_osnir" },
             { idx = 104, name = "达莉雅", tpl = "hero_princess" },
+            { idx = 105, name = "静默猎手", tpl = "hero_silent" },
         },
     },
     {
@@ -559,19 +560,44 @@ function catalog.get_hero_info(idx)
     return HERO_BY_IDX[tonumber(idx) or catalog.DEFAULT_HERO_1]
 end
 
+-- Single-point check whether this FL 8.2.0 build contains the intact hero_silent (#105)
+-- assets/scripts. Must work BOTH before E:load() (at lobby/slots screen) and after E:load().
+function catalog.is_hero_silent_available()
+    local ok_e, E_db = pcall(require, "entity_db")
+    if ok_e and type(E_db) == "table" and type(E_db.entities) == "table" and E_db.entities.hero_silent ~= nil then
+        return true
+    end
+    local ok_h6, h6 = pcall(require, "hero_upgrades_6")
+    if ok_h6 and type(h6) == "table" and type(h6.is_hero) == "function" and h6.is_hero("hero_silent") then
+        return true
+    end
+    local ok_md, map_data = pcall(require, "data.map_data")
+    if ok_md and type(map_data) == "table" and type(map_data.hero_game_ver) == "function"
+        and map_data.hero_game_ver("hero_silent") == 6 then
+        return true
+    end
+    return false
+end
+
 -- Verify a hero index exists in both KR-MP catalog AND live FL map_data.hero_data
 -- (prevents nil crashes in all/director.lua:690-691 from disabled/removed heroes or stale prefs).
+-- Also allows hero_silent (#105) when FL 8.2.0's intact hero_silent data is present.
 function catalog.is_valid_hero_idx(idx)
     local n = tonumber(idx)
     if not n then return false end
     n = math.floor(n)
-    if not HERO_BY_IDX[n] then return false end
+    local info = HERO_BY_IDX[n]
+    if not info then return false end
     local ok_md, map_data = pcall(require, "data.map_data")
     if ok_md and type(map_data) == "table" and type(map_data.hero_data) == "table" then
         local hd = map_data.hero_data[n]
-        if not (hd and hd.name and hd.transplanting == nil) then
-            return false
+        if hd and hd.name and hd.transplanting == nil then
+            return true
         end
+        if info.tpl == "hero_silent" and catalog.is_hero_silent_available() then
+            return true
+        end
+        return false
     end
     return true
 end

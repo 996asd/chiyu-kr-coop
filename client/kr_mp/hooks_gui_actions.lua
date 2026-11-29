@@ -222,6 +222,14 @@ local function install_power_and_hero_hooks(hooks, game_gui)
     end
 
     if HeroPortrait then
+        local loadout = require("kr_mp.coop_loadout")
+        hooks.wrap_once(HeroPortrait, "initialize", "gui_act", function(orig_hp_init)
+            return function(self_hp, hero_entity, ...)
+                local r = orig_hp_init(self_hp, hero_entity, ...)
+                loadout.fit_hero_portrait_view(self_hp)
+                return r
+            end
+        end)
         hooks.wrap_once(HeroPortrait, "on_click", "gui_act", function(orig_hp_click)
             return function(self_hp, button, x, y)
                 if hooks:is_mp_active() then

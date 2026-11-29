@@ -430,18 +430,89 @@ for _, e in pairs(store.entities) do
 end
 check(holder_cnt == 1, "Simultaneous TW_FREE_HOLDER at identical coords spawns only 1 holder (got " .. holder_cnt .. ")")
 
--- === TEST 9: Disabled hero 105 (hero_silent) excluded & sanitized against FL map_data.hero_data ===
+-- === TEST 9: Hero 105 (hero_silent) zero-patch runtime unlock, sanitization & portrait fit ===
 local catalog = require("kr_mp.catalog")
-check(catalog.TOTAL_HEROES == 104, "Catalog has exactly 104 active FL 8.2.0 heroes (got " .. tostring(catalog.TOTAL_HEROES) .. ")")
-check(catalog.get_hero_info(105) == nil, "Disabled hero 105 (hero_silent) removed from catalog")
-check(not catalog.is_valid_hero_idx(105), "is_valid_hero_idx(105) returns false")
+local loadout = require("kr_mp.coop_loadout")
+check(catalog.TOTAL_HEROES == 105, "Catalog has all 105 FL 8.2.0 heroes (got " .. tostring(catalog.TOTAL_HEROES) .. ")")
+local h105 = catalog.get_hero_info(105)
+check(h105 and h105.tpl == "hero_silent" and h105.name == "静默猎手", "Hero 105 (hero_silent) restored in catalog")
+
+-- Mock FL 8.2.0 map_data.hero_data (entries 1..104 populated, 105 commented out upstream)
+local mock_hero_data = {}
+for i = 1, 104 do
+    local hi = catalog.get_hero_info(i)
+    mock_hero_data[i] = { name = hi and hi.tpl or ("hero_" .. i) }
+end
+local md_live = { hero_data = mock_hero_data }
+package.loaded["data.map_data"] = md_live
+package.loaded["game_gui"] = fake_gui
+
 check(catalog.is_valid_hero_idx(104) and catalog.is_valid_hero_idx(48) and catalog.is_valid_hero_idx(52),
     "Active KR6 & Reborn original heroes (48, 52, 104) remain valid")
-check(catalog.sanitize_hero_idx(105, 54) == 54, "sanitize_hero_idx(105, 54) falls back to 54")
+check(not catalog.is_valid_hero_idx(106) and catalog.sanitize_hero_idx(106, 54) == 54,
+    "Out-of-range hero 106 is rejected and sanitized to fallback 54")
+
+-- Without hero_silent template/data (e.g. stripped build), hero 105 falls back cleanly
+fake_E.entities.hero_silent = nil
+check(not catalog.is_valid_hero_idx(105), "is_valid_hero_idx(105) returns false when hero_silent data is absent")
+check(catalog.sanitize_hero_idx(105, 54) == 54, "sanitize_hero_idx(105, 54) falls back to 54 without hero_silent")
+
+-- Before E:load() (at lobby/slots screen where E.entities is empty), map_data.hero_game_ver("hero_silent")==6 suffices!
+md_live.hero_game_ver = function(n) return n == "hero_silent" and 6 or 5 end
+check(catalog.is_valid_hero_idx(105), "is_valid_hero_idx(105) returns true at lobby BEFORE E:load() via hero_game_ver")
+check(catalog.sanitize_hero_idx(105, 54) == 105, "sanitize_hero_idx(105, 54) preserves hero_silent before E:load()")
+
+-- With FL 8.2.0's intact hero_silent template present, hero 105 unlocks cleanly at Co-op runtime
+fake_E.entities.hero_silent = { template_name = "hero_silent", hero = { skills = {} } }
+check(catalog.is_valid_hero_idx(105), "is_valid_hero_idx(105) returns true when FL 8.2.0 hero_silent template exists")
+check(catalog.sanitize_hero_idx(105, 54) == 105, "sanitize_hero_idx(105, 54) preserves hero_silent when supported")
 check(catalog.sanitize_hero_idx(98, 53) == 98, "sanitize_hero_idx(98, 53) preserves valid hero 98")
+
+-- Mock hero_upgrades_6 to verify Scheme B defaults hero_silent to talent_2 (Serpent Form: 4 clones + full HP)
+local bought_silent = nil
+package.loaded["hero_upgrades_6"] = {
+    is_hero = function(n) return n == "hero_silent" end,
+    node_order = { "skill_a", "talent_1", "talent_2", "ulti" },
+    normalize = function(s) s.hero_upgrades_6 = s.hero_upgrades_6 or {}; s.hero_upgrades_6.hero_silent = s.hero_upgrades_6.hero_silent or {} end,
+    reset = function(s, n) s.hero_upgrades_6[n] = {} end,
+    buy = function(s, n, nid) s.hero_upgrades_6[n][nid] = true; bought_silent = s.hero_upgrades_6[n] end,
+}
+
 local snap_test = coop:build_host_slot_snapshot({ 98, 105 }, { 1, 2, 3 }, { max_tech = false })
-check(snap_test.liuhui_hero.herolist[1] == 98 and snap_test.liuhui_hero.herolist[2] == 54,
-    "build_host_slot_snapshot sanitizes legacy hero 105 -> 54 to prevent director.lua:691 crash")
+check(snap_test.liuhui_hero.herolist[1] == 98 and snap_test.liuhui_hero.herolist[2] == 105,
+    "build_host_slot_snapshot preserves hero_silent (105) when supported")
+check(bought_silent and bought_silent.talent_2 == true and bought_silent.talent_1 == nil and bought_silent.ulti == true,
+    "Scheme B defaults hero_silent to talent_2 (Serpent Form) + full skills + ulti")
+
+fake_gui.required_textures = { "kr6_hero_portraits" }
+check(md_live.hero_data[105] == nil, "map_data.hero_data[105] untouched before Co-op runtime unlock")
+check(loadout.ensure_hero_silent_runtime(true, { 98, 105 }) == true, "ensure_hero_silent_runtime(true) succeeds")
+check(md_live.hero_data[105] and md_live.hero_data[105].name == "hero_silent" and md_live.hero_data[105]._kr_mp_injected,
+    "map_data.hero_data[105] injected cleanly for director.lua & game_gui.lua")
+loadout.ensure_hero_silent_runtime(true, { 98, 105 }) -- idempotent check
+check(#fake_gui.required_textures == 3
+    and fake_gui.required_textures[2] == "kr6_hero_silent_portraits"
+    and fake_gui.required_textures[3] == "kr6_hero_silent_icons",
+    "game_gui.required_textures appends hero_silent portraits & icons once without duplicates")
+loadout.ensure_hero_silent_runtime(false)
+check(md_live.hero_data[105] == nil, "ensure_hero_silent_runtime(false) cleans injected hero_data[105] for single-player")
+
+-- Undersized 76x68 hero_silent portrait auto-fits golden 144x142 HeroPortrait window; standard portrait unchanged
+local p_silent = {
+    frame = { size = { x = 144, y = 142 } },
+    portrait = { size = { x = 76, y = 68 }, pos = { x = 0, y = 0 }, scale = { x = 1, y = 1 } },
+}
+local p_std = {
+    frame = { size = { x = 144, y = 142 } },
+    portrait = { size = { x = 144, y = 142 }, pos = { x = 0, y = 0 }, scale = { x = 1, y = 1 } },
+}
+check(loadout.fit_hero_portrait_view(p_silent) == true, "fit_hero_portrait_view returns true for undersized portrait")
+check(loadout.fit_hero_portrait_view(p_std) == false, "fit_hero_portrait_view returns false for standard portrait")
+check(math.abs(p_silent.portrait.pos.x - 24) < 0.01 and math.abs(p_silent.portrait.pos.y - 14) < 0.01
+    and math.abs(p_silent.portrait.scale.x - (96 / 76)) < 0.01 and math.abs(p_silent.portrait.scale.y - (91 / 68)) < 0.01,
+    "Undersized 76x68 hero_silent HUD portrait auto-aligned & scaled into golden frame window")
+check(p_std.portrait.pos.x == 0 and p_std.portrait.pos.y == 0 and p_std.portrait.scale.x == 1,
+    "Standard 144x142 HUD portrait remains untouched")
 
 print(string.format("VERIFY_TOWER_SWAP_RACE: PASS=%d FAIL=%d", pass, fail))
 assert(fail == 0, "Some tower swap race checks failed!")
