@@ -1,7 +1,23 @@
 -- KR-MP Deterministic Simulation Performance Indexes & Hot-Path Accelerators
--- Eliminates FL 8.2.0's O(N^2) full-entity-table scans during crowd/control-skill bursts
--- (e.g. hero_eiskalt coldfury/frosty/ultimate) while preserving exact ascending e.id determinism.
+-- Eliminates FL 8.2.0's O(N^2) full-entity-table scans across modifiers, auras, enemies,
+-- soldiers/units, towers, and E:filter_iter component systems while preserving exact ascending e.id determinism.
+local bit = require("bit")
+local band = bit.band
+local bor = bit.bor
+local perf_sys = require("kr_mp.hooks_perf_sys")
+
 local M = {}
+
+local BIT_ENEMY = 1
+local BIT_UNIT = 2
+local BIT_TOWER = 4
+local BIT_ALIVE = 8
+local BIT_C_HEALTH = 16
+local BIT_C_RENDER = 32
+local BIT_C_TWEEN = 64
+
+-- Compact component buckets directly consumed by hot systems (sys.sso, sys.render, sys.tween, prepare_frame guard)
+local COMP_NAMES = { "health", "render", "tween" }
 
 local function arr_contains(t, val)
     if type(t) ~= "table" then return false end
@@ -51,6 +67,26 @@ local function insert_sorted_unique(arr, e)
     return true
 end
 
+local function remove_from_bucket(by_key, key, e)
+    local list = by_key and by_key[key]
+    if not list then return end
+    local n = #list
+    local w = 0
+    for i = 1, n do
+        local m = list[i]
+        if m ~= e and m.id ~= e.id then
+            w = w + 1
+            if w ~= i then list[w] = m end
+        end
+    end
+    for i = w + 1, n do
+        list[i] = nil
+    end
+    if w == 0 then
+        by_key[key] = nil
+    end
+end
+
 local function compact_entity_array(arr, entities)
     local n = #arr
     local w = 0
@@ -69,18 +105,61 @@ end
 
 function M.reset(store, orig_pairs)
     if type(store) ~= "table" then return end
+    local enemies = {}
+    local units = {}
+    local towers = {}
+    local alive_cands = {}
+    local comp = {}
+    local comp_dirty = {}
+    local ordered = {
+        [enemies] = true,
+        [units] = true,
+        [towers] = true,
+        [alive_cands] = true,
+    }
+    local aabb_pool = { {}, {}, {}, {} }
+    local aabb_empty = {}
+    ordered[aabb_empty] = true
+    for i = 1, #aabb_pool do
+        ordered[aabb_pool[i]] = true
+    end
+    for i = 1, #COMP_NAMES do
+        local cn = COMP_NAMES[i]
+        local b = {}
+        comp[cn] = b
+        comp_dirty[cn] = false
+        ordered[b] = true
+    end
+
+    store._kr_mp_aabb_pool = aabb_pool
+    store._kr_mp_aabb_empty = aabb_empty
+    store._kr_mp_aabb_depth = 0
+
     store._kr_mp_mods_by_target = {}
-    store._kr_mp_enemies = {}
+    store._kr_mp_auras_by_source = {}
+    store._kr_mp_masks = {}
+    store._kr_mp_mod_tid = {}
+    store._kr_mp_aura_sid = {}
+    store._kr_mp_enemies = enemies
     store._kr_mp_enemies_dirty = false
-    store._kr_mp_alive_cands = {}
+    store._kr_mp_units = units
+    store._kr_mp_units_dirty = false
+    store._kr_mp_towers = towers
+    store._kr_mp_towers_dirty = false
+    store._kr_mp_alive_cands = alive_cands
     store._kr_mp_alive_dirty = false
+    store._kr_mp_comp = comp
+    store._kr_mp_comp_dirty = comp_dirty
+    store._kr_mp_tween_scan_needed = false
+    store._kr_mp_ordered_set = ordered
+    store._kr_mp_orig_pairs = orig_pairs
     store._kr_mp_perf_ready = true
 
     if type(store.entities) == "table" and type(orig_pairs) == "function" then
         local init_list = {}
         local n = 0
         for id, e in orig_pairs(store.entities) do
-            if type(id) == "number" and e and e.id == id and not e._kr_mp_local then
+            if type(id) == "number" and e and e.id == id then
                 n = n + 1
                 init_list[n] = e
             end
@@ -94,66 +173,112 @@ function M.reset(store, orig_pairs)
     end
 end
 
+function M.mark_tween_scan_needed(store)
+    if store and store._kr_mp_perf_ready then
+        store._kr_mp_tween_scan_needed = true
+    end
+end
+
 function M.on_insert(store, e)
-    if not store or not store._kr_mp_perf_ready or not e or e._kr_mp_local then return end
-    if e.modifier then
-        local tid = e.modifier.target_id
-        if tid ~= nil then
-            local by_t = store._kr_mp_mods_by_target
-            local list = by_t[tid]
+    if not store or not store._kr_mp_perf_ready or not e then return end
+    local mask = 0
+    local comp = store._kr_mp_comp
+
+    -- Component buckets include BOTH simulation and local UI/visual entities (ascending e.id order)
+    if e.render then
+        insert_sorted_unique(comp.render, e)
+        mask = bor(mask, BIT_C_RENDER)
+    end
+    if e.health then
+        insert_sorted_unique(comp.health, e)
+        mask = bor(mask, BIT_C_HEALTH)
+    end
+    if e.tween then
+        insert_sorted_unique(comp.tween, e)
+        mask = bor(mask, BIT_C_TWEEN)
+    end
+
+    -- Simulation-only combat indexes skip local UI preview entities (zero foreign keys on e -> avoids entity rehash!)
+    local eid = e.id
+    if not e._kr_mp_local then
+        if e.modifier then
+            local tid = e.modifier.target_id
+            if tid ~= nil then
+                local by_t = store._kr_mp_mods_by_target
+                local list = by_t[tid]
+                if not list then
+                    by_t[tid] = { e }
+                else
+                    insert_sorted_unique(list, e)
+                end
+                store._kr_mp_mod_tid[eid] = tid
+            end
+        end
+        if type(e.aura) == "table" and e.aura.track_source and e.aura.source_id ~= nil then
+            local sid = e.aura.source_id
+            local by_s = store._kr_mp_auras_by_source
+            local list = by_s[sid]
             if not list then
-                list = { e }
-                by_t[tid] = list
+                by_s[sid] = { e }
             else
                 insert_sorted_unique(list, e)
             end
-            e._kr_mp_mod_tid = tid
+            store._kr_mp_aura_sid[eid] = sid
+        end
+        if e.enemy then
+            insert_sorted_unique(store._kr_mp_enemies, e)
+            mask = bor(mask, BIT_ENEMY)
+        end
+        if e.enemy or e.soldier then
+            insert_sorted_unique(store._kr_mp_units, e)
+            mask = bor(mask, BIT_UNIT)
+        end
+        if e.tower then
+            insert_sorted_unique(store._kr_mp_towers, e)
+            mask = bor(mask, BIT_TOWER)
+        end
+        if is_alive_candidate(e) then
+            insert_sorted_unique(store._kr_mp_alive_cands, e)
+            mask = bor(mask, BIT_ALIVE)
         end
     end
-    if e.enemy then
-        insert_sorted_unique(store._kr_mp_enemies, e)
-    end
-    if is_alive_candidate(e) then
-        insert_sorted_unique(store._kr_mp_alive_cands, e)
-        e._kr_mp_in_alive_cands = true
+    if eid ~= nil then
+        store._kr_mp_masks[eid] = mask
     end
 end
 
 function M.on_remove(store, e)
-    if not store or not store._kr_mp_perf_ready or not e or e._kr_mp_local then return end
-    if e.modifier then
-        local tid = e._kr_mp_mod_tid
-        if tid == nil then tid = e.modifier.target_id end
+    if not store or not store._kr_mp_perf_ready or not e then return end
+    local eid = e.id
+    local masks = store._kr_mp_masks
+    local mask = (eid ~= nil and masks and masks[eid]) or 0
+    local dirty = store._kr_mp_comp_dirty
+
+    if band(mask, BIT_C_RENDER) ~= 0 then dirty.render = true end
+    if band(mask, BIT_C_HEALTH) ~= 0 then dirty.health = true end
+    if band(mask, BIT_C_TWEEN) ~= 0 then dirty.tween = true end
+
+    if not e._kr_mp_local then
+        local mod_tids = store._kr_mp_mod_tid
+        local tid = eid ~= nil and mod_tids and mod_tids[eid] or nil
+        if tid == nil and e.modifier then tid = e.modifier.target_id end
         if tid ~= nil then
-            local by_t = store._kr_mp_mods_by_target
-            local list = by_t and by_t[tid]
-            if list then
-                local n = #list
-                local w = 0
-                for i = 1, n do
-                    local m = list[i]
-                    if m ~= e and m.id ~= e.id then
-                        w = w + 1
-                        if w ~= i then list[w] = m end
-                    end
-                end
-                for i = w + 1, n do
-                    list[i] = nil
-                end
-                if w == 0 then
-                    by_t[tid] = nil
-                end
-            end
+            remove_from_bucket(store._kr_mp_mods_by_target, tid, e)
+            if eid ~= nil and mod_tids then mod_tids[eid] = nil end
         end
-        e._kr_mp_mod_tid = nil
+        local aura_sids = store._kr_mp_aura_sid
+        local sid = eid ~= nil and aura_sids and aura_sids[eid] or nil
+        if sid == nil and type(e.aura) == "table" then sid = e.aura.source_id end
+        if sid ~= nil then
+            remove_from_bucket(store._kr_mp_auras_by_source, sid, e)
+            if eid ~= nil and aura_sids then aura_sids[eid] = nil end
+        end
+        if band(mask, BIT_ENEMY) ~= 0 or e.enemy then store._kr_mp_enemies_dirty = true end
+        if band(mask, BIT_UNIT) ~= 0 or e.soldier then store._kr_mp_units_dirty = true end
+        if band(mask, BIT_TOWER) ~= 0 or e.tower then store._kr_mp_towers_dirty = true end
+        if band(mask, BIT_ALIVE) ~= 0 then store._kr_mp_alive_dirty = true end
     end
-    if e.enemy then
-        store._kr_mp_enemies_dirty = true
-    end
-    if e._kr_mp_in_alive_cands then
-        store._kr_mp_alive_dirty = true
-        e._kr_mp_in_alive_cands = nil
-    end
+    if eid ~= nil and masks then masks[eid] = nil end
 end
 
 function M.get_target_modifiers(store, target_id)
@@ -165,7 +290,6 @@ function M.get_target_modifiers(store, target_id)
     local entities = store.entities
     local n = #list
     if n == 0 then return nil end
-    -- Validate live membership & unchanged target_id (self-healing if any script mutated target_id)
     local dirty = false
     for i = 1, n do
         local m = list[i]
@@ -194,12 +318,71 @@ function M.get_target_modifiers(store, target_id)
     return list
 end
 
+function M.get_source_auras(store, source_id)
+    if not store or not store._kr_mp_perf_ready or source_id == nil then
+        return nil
+    end
+    local list = store._kr_mp_auras_by_source[source_id]
+    if not list then return nil end
+    local entities = store.entities
+    local n = #list
+    if n == 0 then return nil end
+    local dirty = false
+    for i = 1, n do
+        local a = list[i]
+        if not a or entities[a.id] ~= a or type(a.aura) ~= "table"
+            or not a.aura.track_source or a.aura.source_id ~= source_id then
+            dirty = true
+            break
+        end
+    end
+    if dirty then
+        local w = 0
+        for i = 1, n do
+            local a = list[i]
+            if a and entities[a.id] == a and type(a.aura) == "table"
+                and a.aura.track_source and a.aura.source_id == source_id then
+                w = w + 1
+                if w ~= i then list[w] = a end
+            end
+        end
+        for i = w + 1, n do
+            list[i] = nil
+        end
+        if w == 0 then
+            store._kr_mp_auras_by_source[source_id] = nil
+            return nil
+        end
+    end
+    return list
+end
+
 function M.get_live_enemies(store)
     if not store or not store._kr_mp_perf_ready then return nil end
     local arr = store._kr_mp_enemies
     if store._kr_mp_enemies_dirty then
         compact_entity_array(arr, store.entities)
         store._kr_mp_enemies_dirty = false
+    end
+    return arr
+end
+
+function M.get_live_units(store)
+    if not store or not store._kr_mp_perf_ready then return nil end
+    local arr = store._kr_mp_units
+    if store._kr_mp_units_dirty then
+        compact_entity_array(arr, store.entities)
+        store._kr_mp_units_dirty = false
+    end
+    return arr
+end
+
+function M.get_live_towers(store)
+    if not store or not store._kr_mp_perf_ready then return nil end
+    local arr = store._kr_mp_towers
+    if store._kr_mp_towers_dirty then
+        compact_entity_array(arr, store.entities)
+        store._kr_mp_towers_dirty = false
     end
     return arr
 end
@@ -214,31 +397,76 @@ function M.get_alive_cands(store)
     return arr
 end
 
--- 1. Direct array fast-path for table.filter(store.entities, fn) — zero iterator closure & JIT-friendly
-local function install_table_filter_fastpath(hooks)
-    pcall(require, "klua.table")
-    if type(table.filter) ~= "function" then return end
-    hooks.wrap_once(table, "filter", "perf_tfilter", function(orig_filter)
-        return function(t, filter)
-            local st = hooks.active_store
-            if st and t == st.entities then
-                local ids = hooks.entity_ids
-                local out = {}
-                local r = 0
-                local n = #ids
-                for i = 1, n do
-                    local id = ids[i]
-                    local v = t[id]
-                    if v ~= nil and filter(id, v) then
-                        r = r + 1
-                        out[r] = v
-                    end
+local function resync_tween_bucket(store, entity_ids)
+    local arr = store._kr_mp_comp.tween
+    local entities = store.entities
+    local masks = store._kr_mp_masks
+    if entity_ids then
+        for i = 1, #entity_ids do
+            local id = entity_ids[i]
+            local e = entities[id]
+            if e and e.tween then
+                local m = masks[id] or 0
+                if band(m, BIT_C_TWEEN) == 0 then
+                    insert_sorted_unique(arr, e)
+                    masks[id] = bor(m, BIT_C_TWEEN)
                 end
-                return out
             end
-            return orig_filter(t, filter)
         end
-    end)
+    elseif store._kr_mp_orig_pairs then
+        for id, e in store._kr_mp_orig_pairs(entities) do
+            if e and e.tween then
+                local m = masks[id] or 0
+                if band(m, BIT_C_TWEEN) == 0 then
+                    insert_sorted_unique(arr, e)
+                    masks[id] = bor(m, BIT_C_TWEEN)
+                end
+            end
+        end
+    end
+    store._kr_mp_tween_scan_needed = false
+end
+
+function M.get_comp_bucket(store, comp_name, entity_ids)
+    if not store or not store._kr_mp_perf_ready or not comp_name then return nil end
+    local comp = store._kr_mp_comp
+    local arr = comp and comp[comp_name]
+    if not arr then return nil end
+    if comp_name == "tween" and store._kr_mp_tween_scan_needed then
+        resync_tween_bucket(store, entity_ids)
+    end
+    if store._kr_mp_comp_dirty[comp_name] then
+        compact_entity_array(arr, store.entities)
+        store._kr_mp_comp_dirty[comp_name] = false
+    end
+    return arr
+end
+
+function M.pick_smallest_bucket(store, c1, c2, c3, entity_ids)
+    if not store or not store._kr_mp_perf_ready then return nil end
+    local best = nil
+    local best_n = nil
+    if c1 then
+        local b = M.get_comp_bucket(store, c1, entity_ids)
+        if b then best, best_n = b, #b end
+    end
+    if c2 then
+        local b = M.get_comp_bucket(store, c2, entity_ids)
+        if b and (not best_n or #b < best_n) then best, best_n = b, #b end
+    end
+    if c3 then
+        local b = M.get_comp_bucket(store, c3, entity_ids)
+        if b and (not best_n or #b < best_n) then best, best_n = b, #b end
+    end
+    return best
+end
+
+function M.filter_entities(hooks, entities, ...)
+    return perf_sys.filter_entities(hooks, M, entities, ...)
+end
+
+function M.filter_entities_iter(hooks, entities, c1, c2, c3)
+    return perf_sys.filter_entities_iter(hooks, M, entities, c1, c2, c3)
 end
 
 -- 2. O(1) per-target sys.mod_lifecycle:on_insert (eliminates #1 spike during mass slow/freeze bursts)
@@ -334,7 +562,7 @@ local function install_mod_lifecycle_fastpath(hooks, S_sys)
     end)
 end
 
--- 3. O(1) modifier queries + live-enemy search fast-paths across all FL 8.2.0 utils* modules
+-- 3. O(1) modifier queries + compact enemy/unit/tower/health search fast-paths across all FL 8.2.0 utils* modules
 local ALL_UTILS_MODS = {
     "utils", "utils_123", "utils_4", "utils_5", "utils_57", "utils_6", "utils_pld", "utils_v",
 }
@@ -344,6 +572,26 @@ local NON_SSO_UTILS_SET = {
     utils_4 = true,
     utils_v = true,
 }
+
+local function wrap_entities_swap(hooks, tbl, fn_names, tag, getter)
+    for i = 1, #fn_names do
+        local fn_name = fn_names[i]
+        if type(tbl[fn_name]) == "function" then
+            hooks.wrap_once(tbl, fn_name, tag, function(orig_fn)
+                return function(entities, ...)
+                    local st = hooks.active_store
+                    if st and entities == st.entities and st._kr_mp_perf_ready then
+                        local compact = getter(st)
+                        if compact then
+                            return orig_fn(compact, ...)
+                        end
+                    end
+                    return orig_fn(entities, ...)
+                end
+            end)
+        end
+    end
+end
 
 local function wrap_utils_module(hooks, mod_name, U)
     if type(U) ~= "table" then return end
@@ -436,28 +684,33 @@ local function wrap_utils_module(hooks, mod_name, U)
         end)
     end
 
-    -- For KR1/2/3/4/V utils (which do NOT use SSO:filter), swap entities -> compact live_enemies array
+    -- ALL utils* (including KR5/57/6/PLD): path-enemy & tower scans never use SSO in FL 8.2.0
+    wrap_entities_swap(hooks, U, { "find_enemies_in_paths", "find_paths_with_enemies" }, "perf_u_enemy", M.get_live_enemies)
+    wrap_entities_swap(hooks, U, { "find_towers_in_range", "find_towers" }, "perf_u_tower", M.get_live_towers)
+
+    -- utils_pld extra non-SSO enemy scans
+    if mod_name == "utils_pld" then
+        wrap_entities_swap(hooks, U, { "find_custom_enemy", "find_rearmost_enemy" }, "perf_u_enemy", M.get_live_enemies)
+    end
+
+    -- Non-SSO utils* (KR1/2/3/4/V): exact same-tick AABB pre-filter + compact enemies/units/health
     if NON_SSO_UTILS_SET[mod_name] then
-        for _, fn_name in ipairs({ "find_enemies_in_range", "find_random_enemy", "find_enemies_in_paths", "find_foremost_enemy" }) do
-            if type(U[fn_name]) == "function" then
-                hooks.wrap_once(U, fn_name, "perf_u_enemy", function(orig_fn)
-                    return function(entities, ...)
-                        local st = hooks.active_store
-                        if st and entities == st.entities and st._kr_mp_perf_ready then
-                            local enemies = M.get_live_enemies(st)
-                            if enemies then
-                                return orig_fn(enemies, ...)
-                            end
-                        end
-                        return orig_fn(entities, ...)
-                    end
-                end)
-            end
-        end
+        perf_sys.wrap_entities_aabb_swap(hooks, U,
+            { "find_enemies_in_range", "find_random_enemy", "find_nearest_enemy", "find_enemy_group" },
+            "perf_u_enemy", M.get_live_enemies, false)
+        perf_sys.wrap_entities_aabb_swap(hooks, U,
+            { "find_foremost_enemy" },
+            "perf_u_enemy", M.get_live_enemies, true)
+        perf_sys.wrap_entities_aabb_swap(hooks, U,
+            { "find_soldiers_in_range", "find_nearest_soldier", "find_targets_in_range" },
+            "perf_u_unit", M.get_live_units, false)
+        perf_sys.wrap_entities_aabb_swap(hooks, U,
+            { "find_first_target", "find_random_target" },
+            "perf_u_health", function(st) return M.get_comp_bucket(st, "health") end, false)
     end
 end
 
--- 4. O(1) script_utils* modifier removal/visibility helpers
+-- 4. O(1) script_utils* modifier & aura removal/visibility helpers
 local function wrap_script_utils_module(hooks, SU)
     if type(SU) ~= "table" then return end
     local sim = require("simulation")
@@ -501,46 +754,95 @@ local function wrap_script_utils_module(hooks, SU)
         end)
     end
 
-    if ok_u and U_base and type(U_base.sprites_hide) == "function" and type(SU.hide_modifiers) == "function" then
-        hooks.wrap_once(SU, "hide_modifiers", "perf_su_mod", function(orig_fn)
-            return function(store, entity, keep, exclude_mod)
+    if type(SU.remove_auras) == "function" then
+        hooks.wrap_once(SU, "remove_auras", "perf_su_aura", function(orig_fn)
+            return function(store, entity)
                 if not store or not store._kr_mp_perf_ready or not entity or entity.id == nil then
-                    return orig_fn(store, entity, keep, exclude_mod)
+                    return orig_fn(store, entity)
                 end
-                local list = M.get_target_modifiers(store, entity.id)
+                local list = M.get_source_auras(store, entity.id)
                 if not list then return end
                 for i = 1, #list do
-                    local m = list[i]
-                    if m ~= exclude_mod then
-                        U_base.sprites_hide(m, nil, nil, keep)
-                    end
+                    sim:queue_remove_entity(list[i])
                 end
             end
         end)
     end
 
-    if ok_u and U_base and type(U_base.sprites_show) == "function" and type(SU.show_modifiers) == "function" then
-        hooks.wrap_once(SU, "show_modifiers", "perf_su_mod", function(orig_fn)
-            return function(store, entity, restore, exclude_mod)
-                if not store or not store._kr_mp_perf_ready or not entity or entity.id == nil then
-                    return orig_fn(store, entity, restore, exclude_mod)
-                end
-                local list = M.get_target_modifiers(store, entity.id)
-                if not list then return end
-                for i = 1, #list do
-                    local m = list[i]
-                    if m ~= exclude_mod then
-                        U_base.sprites_show(m, nil, nil, restore)
+    if ok_u and U_base and type(U_base.sprites_hide) == "function" then
+        if type(SU.hide_modifiers) == "function" then
+            hooks.wrap_once(SU, "hide_modifiers", "perf_su_mod", function(orig_fn)
+                return function(store, entity, keep, exclude_mod)
+                    if not store or not store._kr_mp_perf_ready or not entity or entity.id == nil then
+                        return orig_fn(store, entity, keep, exclude_mod)
+                    end
+                    local list = M.get_target_modifiers(store, entity.id)
+                    if not list then return end
+                    for i = 1, #list do
+                        local m = list[i]
+                        if m ~= exclude_mod then
+                            U_base.sprites_hide(m, nil, nil, keep)
+                        end
                     end
                 end
-            end
-        end)
+            end)
+        end
+        if type(SU.hide_auras) == "function" then
+            hooks.wrap_once(SU, "hide_auras", "perf_su_aura", function(orig_fn)
+                return function(store, entity, keep)
+                    if not store or not store._kr_mp_perf_ready or not entity or entity.id == nil then
+                        return orig_fn(store, entity, keep)
+                    end
+                    local list = M.get_source_auras(store, entity.id)
+                    if not list then return end
+                    for i = 1, #list do
+                        U_base.sprites_hide(list[i], nil, nil, keep)
+                    end
+                end
+            end)
+        end
+    end
+
+    if ok_u and U_base and type(U_base.sprites_show) == "function" then
+        if type(SU.show_modifiers) == "function" then
+            hooks.wrap_once(SU, "show_modifiers", "perf_su_mod", function(orig_fn)
+                return function(store, entity, restore, exclude_mod)
+                    if not store or not store._kr_mp_perf_ready or not entity or entity.id == nil then
+                        return orig_fn(store, entity, restore, exclude_mod)
+                    end
+                    local list = M.get_target_modifiers(store, entity.id)
+                    if not list then return end
+                    for i = 1, #list do
+                        local m = list[i]
+                        if m ~= exclude_mod then
+                            U_base.sprites_show(m, nil, nil, restore)
+                        end
+                    end
+                end
+            end)
+        end
+        if type(SU.show_auras) == "function" then
+            hooks.wrap_once(SU, "show_auras", "perf_su_aura", function(orig_fn)
+                return function(store, entity, restore)
+                    if not store or not store._kr_mp_perf_ready or not entity or entity.id == nil then
+                        return orig_fn(store, entity, restore)
+                    end
+                    local list = M.get_source_auras(store, entity.id)
+                    if not list then return end
+                    for i = 1, #list do
+                        U_base.sprites_show(list[i], nil, nil, restore)
+                    end
+                end
+            end)
+        end
     end
 end
 
--- 5. Zero-allocation LU.has_alive_enemies fast-path for level_utils & level_utils_5
-local function wrap_level_utils_module(hooks, LU, is_kr1234)
+-- 5. Zero-allocation LU.has_alive_enemies fast-path for level_utils / level_utils_5 / 57 / 6
+local function wrap_level_utils_module(hooks, LU, mode)
     if type(LU) ~= "table" or type(LU.has_alive_enemies) ~= "function" then return end
+    local is_kr1234 = (mode == "kr1234")
+    local check_kr3_faerie = (mode == "kr57_6")
     hooks.wrap_once(LU, "has_alive_enemies", "perf_lu_alive", function(orig_fn)
         return function(store, excluded_templates)
             if not store or not store._kr_mp_perf_ready then
@@ -548,6 +850,7 @@ local function wrap_level_utils_module(hooks, LU, is_kr1234)
             end
             local cands = M.get_alive_cands(store)
             local scnt = 0
+            local allow_faerie = (not check_kr3_faerie) or (not not IS_KR3)
             if cands then
                 for i = 1, #cands do
                     local e = cands[i]
@@ -559,7 +862,7 @@ local function wrap_level_utils_module(hooks, LU, is_kr1234)
                                 or (e.spawner and not e.spawner.eternal)
                                 or (e.picked_enemies and #e.picked_enemies > 0)
                                 or (e.tunnel and #e.tunnel.picked_enemies > 0)
-                                or (e.template_name == "nav_faerie")
+                                or (allow_faerie and e.template_name == "nav_faerie")
                             if alive_kind then
                                 local ok = true
                                 if is_kr1234 then
@@ -590,7 +893,7 @@ local function wrap_level_utils_module(hooks, LU, is_kr1234)
                                 pcnt = pcnt + 1
                             end
                         else
-                            if e.enemy or e.template_name == "nav_faerie" then
+                            if e.enemy or (allow_faerie and e.template_name == "nav_faerie") then
                                 pcnt = pcnt + 1
                             end
                         end
@@ -604,23 +907,31 @@ local function wrap_level_utils_module(hooks, LU, is_kr1234)
                 end
                 return true, scnt, pcnt
             end
-            -- Zero alive/pending enemies: delegate to original for exact graveyard timeout semantics
             return orig_fn(store, excluded_templates)
         end
     end)
 end
 
 function M.install_core(hooks)
-    install_table_filter_fastpath(hooks)
+    perf_sys.install_table_filter_fastpath(hooks)
+    local fast_dc = perf_sys.make_fast_deepclone(hooks.orig_pairs)
+    M.fast_deepclone = fast_dc
+    perf_sys.install_entity_db_clone_accel(hooks, M, fast_dc)
 end
 
 function M.install_sim(hooks, S_sys)
     install_mod_lifecycle_fastpath(hooks, S_sys)
+    perf_sys.install_sim_systems(hooks, S_sys, M)
+
     for _, uname in ipairs(ALL_UTILS_MODS) do
         local U = package.loaded[uname]
         if type(U) == "table" then
             wrap_utils_module(hooks, uname, U)
         end
+    end
+    local ULH = package.loaded["utils_lh"]
+    if type(ULH) == "table" then
+        wrap_entities_swap(hooks, ULH, { "find_first_enemy" }, "perf_u_enemy", M.get_live_enemies)
     end
     for mod_name, mod_tbl in hooks.orig_pairs(package.loaded) do
         if type(mod_name) == "string" and type(mod_tbl) == "table" then
@@ -630,10 +941,16 @@ function M.install_sim(hooks, S_sys)
         end
     end
     if type(package.loaded["level_utils"]) == "table" then
-        wrap_level_utils_module(hooks, package.loaded["level_utils"], true)
+        wrap_level_utils_module(hooks, package.loaded["level_utils"], "kr1234")
     end
     if type(package.loaded["level_utils_5"]) == "table" then
-        wrap_level_utils_module(hooks, package.loaded["level_utils_5"], false)
+        wrap_level_utils_module(hooks, package.loaded["level_utils_5"], "kr5")
+    end
+    if type(package.loaded["level_utils_57"]) == "table" then
+        wrap_level_utils_module(hooks, package.loaded["level_utils_57"], "kr57_6")
+    end
+    if type(package.loaded["level_utils_6"]) == "table" then
+        wrap_level_utils_module(hooks, package.loaded["level_utils_6"], "kr57_6")
     end
 end
 

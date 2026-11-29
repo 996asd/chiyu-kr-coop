@@ -47,7 +47,8 @@ kr-mp-mod/
 │       ├── state_hash.lua      # 每 30 帧 32-bit FNV-1a 状态哈希（金币/血量/波次/PRNG/实体）
 │       ├── hooks.lua           # Hook 总协调器与弱表注册器（hooks.wrap_once / hooks.wrap_local_ui / 本地实体隔离判定）
 │       ├── hooks_determinism.lua # 确定性 pairs/filter/协程、SSO 空间网格、双 ID 空间、A*缓存绕过、跳过漫画、存档快照
-│       ├── hooks_perf.lua      # 确定性 O(1) 仿真索引（按目标 modifier 索引、紧凑活怪索引、LU 零分配活怪检测、table.filter 直扫）
+│       ├── hooks_perf.lua      # 确定性 O(1) 仿真索引（modifier/光环/活怪/单位/塔/紧凑组件桶、全量 utils*/script_utils*/LU 加速）
+│       ├── hooks_perf_sys.lua  # 热系统与底层加速（零 GC SSO 网格池、sys.render/tween/sso 直扫、动画帧名缓存、AABB 预过滤、快速浅克隆）
 │       ├── hooks_sim_compat.lua  # FL 8.2.0 兼容垫片（模板快照还原/视觉渲染隔离/医疗包/G5援军拖拽/战桌快退防护）
 │       ├── hooks_sim.lua         # sim.init/update/do_tick 锁步驱动、main_script 隔离排序、game 生命周期
 │       ├── hooks_gui_actions.lua # 战斗操作拦截（技能/英雄/援军拖拽/表驱动塔菜单升级/换塔/打点/出怪/快捷键）
@@ -103,7 +104,7 @@ kr-mp-mod/
 │   └── main.go                 # 非阻塞 TCP 连接循环 + 可选 HTTP /health 探针
 ├── tools/                      # 构建、测试、安装、社区报错与修复脚本
 │   ├── run_unit_tests.py       # 统一 LuaJIT 语法检查 + tests/ 全量单元测试入口
-├── tests/                      # 12 套客户端 LuaJIT 自动化单元测试（含几何防遮挡、确定性、黑匣子与云端报错）
+├── tests/                      # 17 套客户端 LuaJIT 自动化单元测试（含几何防遮挡、确定性、性能索引、换塔竞态与云端报错）
 │   ├── sync_client.ps1         # 同步 client/ -> D:\FL8.2.0\（本机 FL 8.2.0 测试目录）
 │   ├── generate_manifest.ps1   # 生成 client/kr_mp/manifest.json
 │   ├── build_server.ps1        # 编译 Windows + Linux 静态单文件服务端

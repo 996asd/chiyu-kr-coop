@@ -257,14 +257,16 @@ local function install_fast_table_clone_hooks(hooks)
     if type(table.deepclone) == "function" then
         hooks.wrap_once(table, "deepclone", "det_raw_clone", function()
             local function fast_deepclone(t)
-                if type(t) == "table" then
-                    local out = {}
-                    for k, v in orig_pairs(t) do
+                if type(t) ~= "table" then return t end
+                local out = {}
+                for k, v in orig_pairs(t) do
+                    if type(v) == "table" then
                         out[k] = fast_deepclone(v)
+                    else
+                        out[k] = v
                     end
-                    return out
                 end
-                return t
+                return out
             end
             return fast_deepclone
         end)
@@ -507,7 +509,7 @@ local function install_sso_hooks(hooks)
     end)
 end
 
-local function install_entity_db_hooks(hooks)
+local function install_entity_db_hooks(hooks, perf)
     local E = require("entity_db")
     if not E then return end
     local trace_ents = (os.getenv("KR_MP_TRACE_ENTITIES") == "1")
@@ -519,33 +521,25 @@ local function install_entity_db_hooks(hooks)
             local use_local = (hooks.local_entity_depth > 0)
                 or hooks.is_local_template(t)
                 or (hooks.sim_exec_depth == 0 and hooks:is_sync_active())
+            local out
             if use_local then
                 local saved_last_id = self_e.last_id
-                local out = orig_create_entity(self_e, t)
+                out = orig_create_entity(self_e, t)
                 self_e.last_id = saved_last_id
                 if out then
                     hooks.local_entity_id = hooks.local_entity_id + 1
                     out.id = hooks.local_entity_id
                     out._kr_mp_local = true
                 end
-                if trace_ents and hooks.active_store and hooks.boot then
-                    local tk = hooks.active_store.tick or 0
-                    if tk >= trace_from and tk <= trace_to then
-                        hooks.boot:log("TRACE_ENT [LOCAL] tick=%d tpl=%s id=%s last_id=%s sim_d=%d loc_d=%d",
-                            tk, tostring(out and out.template_name or t), tostring(out and out.id),
-                            tostring(self_e.last_id), hooks.sim_exec_depth, hooks.local_entity_depth)
-                    end
-                end
-                return out
+            else
+                out = orig_create_entity(self_e, t)
             end
-            local out = orig_create_entity(self_e, t)
             if trace_ents and hooks.active_store and hooks.boot then
                 local tk = hooks.active_store.tick or 0
                 if tk >= trace_from and tk <= trace_to then
-                    hooks.boot:log("TRACE_ENT [SIM]   tick=%d tpl=%s id=%s last_id=%s ps=%s timed=%s tween=%s",
-                        tk, tostring(out and out.template_name or t), tostring(out and out.id),
-                        tostring(self_e.last_id), tostring(out and out.particle_system ~= nil),
-                        tostring(out and out.timed ~= nil), tostring(out and out.tween ~= nil))
+                    hooks.boot:log("TRACE_ENT [%s] tick=%d tpl=%s id=%s last_id=%s",
+                        use_local and "LOCAL" or "SIM", tk, tostring(out and out.template_name or t),
+                        tostring(out and out.id), tostring(self_e.last_id))
                 end
             end
             return out
@@ -563,9 +557,7 @@ local function install_entity_db_hooks(hooks)
                 local saved_eid = e and e.id
                 local out = orig_clone_entity(self_e, e)
                 self_e.last_id = saved_last_id
-                if e and saved_eid ~= nil then
-                    e.id = saved_eid
-                end
+                if e and saved_eid ~= nil then e.id = saved_eid end
                 if out then
                     hooks.local_entity_id = hooks.local_entity_id + 1
                     out.id = hooks.local_entity_id
@@ -581,28 +573,7 @@ local function install_entity_db_hooks(hooks)
         return function(self_e, entities, ...)
             local st = hooks.active_store
             if st and entities == st.entities then
-                local comps = { ... }
-                local ncomp = #comps
-                local result = {}
-                local ids = hooks.entity_ids
-                local r = 0
-                for i = 1, #ids do
-                    local e = entities[ids[i]]
-                    if e then
-                        local ok = true
-                        for c = 1, ncomp do
-                            if not e[comps[c]] then
-                                ok = false
-                                break
-                            end
-                        end
-                        if ok then
-                            r = r + 1
-                            result[r] = e
-                        end
-                    end
-                end
-                return result
+                return perf.filter_entities(hooks, entities, ...)
             end
             return orig_filter(self_e, entities, ...)
         end
@@ -612,23 +583,7 @@ local function install_entity_db_hooks(hooks)
         return function(self_e, entities, c1, c2, c3)
             local st = hooks.active_store
             if st and entities == st.entities then
-                local ids = hooks.entity_ids
-                local idx = 0
-                local n = #ids
-                local function next_e()
-                    while idx < n do
-                        idx = idx + 1
-                        local id = ids[idx]
-                        local e = entities[id]
-                        if e then
-                            if (not c1 or e[c1]) and (not c2 or e[c2]) and (not c3 or e[c3]) then
-                                return id, e
-                            end
-                        end
-                    end
-                    return nil
-                end
-                return next_e, entities, nil
+                return perf.filter_entities_iter(hooks, entities, c1, c2, c3)
             end
             return orig_filter_iter(self_e, entities, c1, c2, c3)
         end
@@ -911,7 +866,8 @@ function M.install(hooks)
         return co
     end
 
-    -- 2. SSO spatial index determinism
+    -- 2. SSO spatial index zero-GC pool (inner) + determinism bounds/sort (outer)
+    require("kr_mp.hooks_perf_sys").install_sso_core(hooks)
     install_sso_hooks(hooks)
 
     -- 3. Deterministic pairs(): fast-path store/SSO tables + universal sim-time sorting for all hash tables
@@ -926,7 +882,7 @@ function M.install(hooks)
         if st ~= nil then
             if t == st.entities then
                 return sorted_entities_pairs(hooks, t)
-            elseif t == st._kr_mp_enemies or t == st._kr_mp_alive_cands then
+            elseif st._kr_mp_ordered_set and st._kr_mp_ordered_set[t] then
                 return orig_pairs(t)
             elseif t == st.waves_active then
                 return sorted_waves_pairs(hooks, t)
@@ -955,11 +911,12 @@ function M.install(hooks)
 
     -- 3b. Native-speed raw table.clone/deepclone, table.filter(store.entities) & deterministic hump.signal dispatch
     install_fast_table_clone_hooks(hooks)
-    require("kr_mp.hooks_perf").install_core(hooks)
+    local perf = require("kr_mp.hooks_perf")
+    perf.install_core(hooks)
     install_signal_hooks(hooks)
 
-    -- 4. Entity DB dual ID space + deterministic filter
-    install_entity_db_hooks(hooks)
+    -- 4. Entity DB dual ID space + fast deepclone + component-indexed deterministic filter
+    install_entity_db_hooks(hooks, perf)
 
     -- 5. Sound PRNG, Grid cache bypass, Comic skip, Storage snapshot override
     install_misc_determinism_hooks(hooks)

@@ -3,48 +3,59 @@
 local bit = require("bit")
 local bxor = bit.bxor
 local band = bit.band
+local lshift = bit.lshift
 local rshift = bit.rshift
 local tobit = bit.tobit
+local math_floor = math.floor
+local str_byte = string.byte
 
 local state_hash = {}
 
 local FNV_OFFSET = tobit(0x811c9dc5)
-local FNV_PRIME = tobit(0x01000193)
+local LOCAL_ID_BASE = 100000000
 
-local function imul32(a, b)
-    a = tobit(a)
-    b = tobit(b)
-    local ah = rshift(a, 16)
-    local al = band(a, 0xffff)
-    local bh = rshift(b, 16)
-    local bl = band(b, 0xffff)
-    return tobit(al * bl + band(ah * bl + al * bh, 0xffff) * 65536)
-end
-
+-- Exact 32-bit multiply by FNV_PRIME (0x01000193 = 2^24 + 2^8 + 147) in IEEE-754 double (|sum| < 2^39 < 2^53).
 local function fnv_u8(h, byte_val)
-    return imul32(bxor(h, band(byte_val, 0xff)), FNV_PRIME)
+    local x = bxor(h, band(byte_val, 0xff))
+    return tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
 end
 
 local function fnv_int(h, n)
-    local v = tobit(math.floor((n or 0) + 0.5))
-    h = fnv_u8(h, band(v, 0xff))
-    h = fnv_u8(h, band(rshift(v, 8), 0xff))
-    h = fnv_u8(h, band(rshift(v, 16), 0xff))
-    h = fnv_u8(h, band(rshift(v, 24), 0xff))
-    return h
+    local v = tobit(math_floor((n or 0) + 0.5))
+    local x = bxor(h, band(v, 0xff))
+    h = tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
+    x = bxor(h, band(rshift(v, 8), 0xff))
+    h = tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
+    x = bxor(h, band(rshift(v, 16), 0xff))
+    h = tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
+    x = bxor(h, band(rshift(v, 24), 0xff))
+    return tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
 end
 
+local str_bytes_cache = {}
 local function fnv_str(h, s)
     if not s then return fnv_u8(h, 0) end
-    for i = 1, #s do
-        h = fnv_u8(h, string.byte(s, i))
+    local b = str_bytes_cache[s]
+    if not b then
+        local len = #s
+        b = { len }
+        for i = 1, len do
+            b[i + 1] = str_byte(s, i)
+        end
+        str_bytes_cache[s] = b
     end
-    return fnv_u8(h, 0xff)
+    local len = b[1]
+    for i = 2, len + 1 do
+        local x = bxor(h, b[i])
+        h = tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
+    end
+    local x = bxor(h, 0xff)
+    return tobit(lshift(x, 24) + lshift(x, 8) + x * 147)
 end
 
 local function q100(v)
     if not v or v ~= v then return 0 end
-    return math.floor(v * 100 + 0.5)
+    return math_floor(v * 100 + 0.5)
 end
 
 local function to_hex32(h)
@@ -53,12 +64,21 @@ local function to_hex32(h)
     return string.format("%08X", u)
 end
 
-local LOCAL_ID_BASE = 100000000
+local function get_fast_entity_ids(store)
+    local hk = package.loaded["kr_mp.hooks"]
+    if hk and hk.active_store == store and hk.entity_ids and #hk.entity_ids > 0 then
+        return hk.entity_ids
+    end
+    return nil
+end
+
+local tmp_ids = {}
+local tmp_ents = {}
 
 function state_hash.compute(store, prng, coop)
     local h = FNV_OFFSET
     local tick = store.tick or 0
-    local gold = math.floor((store.player_gold or 0) + 0.5)
+    local gold = math_floor((store.player_gold or 0) + 0.5)
     local lives = store.lives or 0
     local wave = store.wave_group_number or 0
     local rng_calls = prng and prng:get_sim_calls() or 0
@@ -71,28 +91,55 @@ function state_hash.compute(store, prng, coop)
     end
 
     local sim_ent_count = 0
-    local ids = {}
     local n = 0
-    local prev_id = -1
-    local need_sort = false
-    for id, e in pairs(store.entities) do
-        if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
-            local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
-            -- In FL 8.2.0, particle_system ticks inside render-rate prepare_render() with visual PRNG lifetimes,
-            -- so pure visual emitters (no combat components) may expire on slightly different ticks without affecting sim.
-            if is_combat or not e.particle_system then
-                sim_ent_count = sim_ent_count + 1
-            end
-            if is_combat then
-                if id < prev_id then need_sort = true end
-                prev_id = id
-                n = n + 1
-                ids[n] = id
+    local entities = store.entities
+    local h_ids = get_fast_entity_ids(store)
+    if h_ids then
+        local hn = #h_ids
+        for i = 1, hn do
+            local id = h_ids[i]
+            if id >= LOCAL_ID_BASE then break end
+            local e = entities[id]
+            if e and not e._kr_mp_local then
+                local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
+                if is_combat or not e.particle_system then
+                    sim_ent_count = sim_ent_count + 1
+                end
+                if is_combat then
+                    n = n + 1
+                    tmp_ids[n] = id
+                    tmp_ents[n] = e
+                end
             end
         end
-    end
-    if need_sort then
-        table.sort(ids)
+    else
+        local prev_id = -1
+        local need_sort = false
+        for id, e in pairs(entities) do
+            if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
+                local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
+                -- In FL 8.2.0, particle_system ticks inside render-rate prepare_render() with visual PRNG lifetimes,
+                -- so pure visual emitters (no combat components) may expire on slightly different ticks without affecting sim.
+                if is_combat or not e.particle_system then
+                    sim_ent_count = sim_ent_count + 1
+                end
+                if is_combat then
+                    if id < prev_id then need_sort = true end
+                    prev_id = id
+                    n = n + 1
+                    tmp_ids[n] = id
+                end
+            end
+        end
+        for i = n + 1, #tmp_ids do
+            tmp_ids[i] = nil
+        end
+        if need_sort then
+            table.sort(tmp_ids)
+        end
+        for i = 1, n do
+            tmp_ents[i] = entities[tmp_ids[i]]
+        end
     end
 
     h = fnv_int(h, tick)
@@ -111,40 +158,46 @@ function state_hash.compute(store, prng, coop)
     local hp_sum = 0
 
     for i = 1, n do
-        local id = ids[i]
-        local e = store.entities[id]
+        local id = tmp_ids[i]
+        local e = tmp_ents[i]
+        tmp_ents[i] = nil
         h = fnv_int(h, id)
         h = fnv_str(h, e.template_name)
 
-        if e.pos then
-            h = fnv_int(h, q100(e.pos.x))
-            h = fnv_int(h, q100(e.pos.y))
+        local pos = e.pos
+        if pos then
+            h = fnv_int(h, q100(pos.x))
+            h = fnv_int(h, q100(pos.y))
         end
-        if e.health then
-            local hp_q = q100(e.health.hp)
+        local health = e.health
+        if health then
+            local hp_q = q100(health.hp)
             hp_sum = hp_sum + hp_q
             h = fnv_int(h, hp_q)
-            h = fnv_u8(h, e.health.dead and 1 or 0)
+            h = fnv_u8(h, health.dead and 1 or 0)
         end
-        if e.nav_path then
-            h = fnv_int(h, e.nav_path.pi or 0)
-            h = fnv_int(h, e.nav_path.spi or 0)
-            h = fnv_int(h, e.nav_path.ni or 0)
+        local np = e.nav_path
+        if np then
+            h = fnv_int(h, np.pi or 0)
+            h = fnv_int(h, np.spi or 0)
+            h = fnv_int(h, np.ni or 0)
         end
-        if e.tower then
+        local tw = e.tower
+        if tw then
             tower_cnt = tower_cnt + 1
-            h = fnv_int(h, e.tower.spent or 0)
+            h = fnv_int(h, tw.spent or 0)
             if e._mp_owner then
                 h = fnv_u8(h, e._mp_owner)
             end
-            if e.tower.holder_id then
-                h = fnv_str(h, tostring(e.tower.holder_id))
+            if tw.holder_id then
+                h = fnv_str(h, tostring(tw.holder_id))
             end
         end
-        if e.hero then
+        local hr = e.hero
+        if hr then
             hero_cnt = hero_cnt + 1
-            h = fnv_int(h, e.hero.xp or 0)
-            h = fnv_int(h, e.hero.level or 0)
+            h = fnv_int(h, hr.xp or 0)
+            h = fnv_int(h, hr.level or 0)
         end
         if e.enemy then enemy_cnt = enemy_cnt + 1 end
         if e.soldier then soldier_cnt = soldier_cnt + 1 end
@@ -180,15 +233,15 @@ function state_hash.format_line(snap)
 end
 
 local function fmt_ent_compact(id, e, mode)
-    local px = e.pos and math.floor(e.pos.x * 10 + 0.5) / 10 or 0
-    local py = e.pos and math.floor(e.pos.y * 10 + 0.5) / 10 or 0
+    local px = e.pos and math_floor(e.pos.x * 10 + 0.5) / 10 or 0
+    local py = e.pos and math_floor(e.pos.y * 10 + 0.5) / 10 or 0
     local tpl = tostring(e.template_name or "?")
     if mode == "H" then
-        local hp = e.health and math.floor((e.health.hp or 0) + 0.5) or -1
+        local hp = e.health and math_floor((e.health.hp or 0) + 0.5) or -1
         local lvl = (e.hero and e.hero.level) or 0
         return string.format("#%d:%s(%.1f,%.1f,hp=%d,L=%d)", id, tpl, px, py, hp, lvl)
     elseif mode == "E" then
-        local hp = e.health and math.floor((e.health.hp or 0) + 0.5) or -1
+        local hp = e.health and math_floor((e.health.hp or 0) + 0.5) or -1
         local dead = (e.health and e.health.dead) and 1 or 0
         local ni = (e.nav_path and e.nav_path.ni) or -1
         return string.format("#%d:%s(%.1f,%.1f,hp=%d%s%s)",
@@ -203,15 +256,16 @@ local function fmt_ent_compact(id, e, mode)
         local tid = e.modifier and e.modifier.target_id
         return string.format("#%d:%s(%s)", id, tpl, tid ~= nil and ("tid=" .. tostring(tid)) or "")
     end
-    local hp = e.health and math.floor((e.health.hp or 0) + 0.5) or -1
+    local hp = e.health and math_floor((e.health.hp or 0) + 0.5) or -1
     return string.format("#%d:%s(%.1f,%.1f,hp=%d)", id, tpl, px, py, hp)
 end
 
-local function append_group(parts, label, ids, entities, cap, mode)
-    local n = #ids
-    if n == 0 then return end
-    table.sort(ids)
-    local lim = math.min(n, cap)
+local function append_group_capped(parts, label, ids, total_cnt, entities, cap, mode, need_sort)
+    if total_cnt == 0 then return end
+    if need_sort and #ids > 1 then
+        table.sort(ids)
+    end
+    local lim = math.min(#ids, cap)
     local items = {}
     for i = 1, lim do
         local id = ids[i]
@@ -220,8 +274,8 @@ local function append_group(parts, label, ids, entities, cap, mode)
             items[#items + 1] = fmt_ent_compact(id, e, mode)
         end
     end
-    if n > lim then
-        items[#items + 1] = string.format("+(%d)", n - lim)
+    if total_cnt > lim then
+        items[#items + 1] = string.format("+(%d)", total_cnt - lim)
     end
     parts[#parts + 1] = label .. "[" .. table.concat(items, ",") .. "]"
 end
@@ -231,30 +285,84 @@ end
 -- diagnostics pinpoint the exact diverging entity on the exact mismatch tick.
 function state_hash.build_diag_summary(store, max_items)
     if not store or not store.entities then return "" end
+    local entities = store.entities
+    local budget = max_items or 24
+    local cap_h = math.max(4, math_floor(budget / 4))
+    local cap_e = math.max(8, math_floor(budget / 2))
+    local cap_b = math.max(6, math_floor(budget / 3))
+    local cap_m = 6
+
     local heroes, enemies, bullets, mods = {}, {}, {}, {}
+    local cnt_h, cnt_e, cnt_b, cnt_m = 0, 0, 0, 0
     local tower_cnt, soldier_cnt = 0, 0
     local extra_ids = {}
-    for id, e in pairs(store.entities) do
-        if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
-            if e.hero then
-                heroes[#heroes + 1] = id
-            elseif e.enemy then
-                enemies[#enemies + 1] = id
-            elseif e.bullet then
-                bullets[#bullets + 1] = id
-            elseif e.tower then
-                tower_cnt = tower_cnt + 1
-            elseif e.soldier then
-                soldier_cnt = soldier_cnt + 1
-            elseif e.modifier then
-                mods[#mods + 1] = id
-            elseif not e.particle_system then
-                extra_ids[#extra_ids + 1] = id
+    local en = 0
+    local h_ids = get_fast_entity_ids(store)
+    local need_sort = (h_ids == nil)
+
+    if h_ids then
+        -- Fast sorted pass: store only first cap items per group + rolling 6-item tail for NC (zero table.sort!)
+        local ring = {}
+        for i = 1, #h_ids do
+            local id = h_ids[i]
+            if id >= LOCAL_ID_BASE then break end
+            local e = entities[id]
+            if e and not e._kr_mp_local then
+                if e.hero then
+                    cnt_h = cnt_h + 1
+                    if cnt_h <= cap_h then heroes[cnt_h] = id end
+                elseif e.enemy then
+                    cnt_e = cnt_e + 1
+                    if cnt_e <= cap_e then enemies[cnt_e] = id end
+                elseif e.bullet then
+                    cnt_b = cnt_b + 1
+                    if cnt_b <= cap_b then bullets[cnt_b] = id end
+                elseif e.tower then
+                    tower_cnt = tower_cnt + 1
+                elseif e.soldier then
+                    soldier_cnt = soldier_cnt + 1
+                elseif e.modifier then
+                    cnt_m = cnt_m + 1
+                    if cnt_m <= cap_m then mods[cnt_m] = id end
+                elseif not e.particle_system then
+                    en = en + 1
+                    ring[(en - 1) % 6 + 1] = id
+                end
             end
         end
+        local keep = math.min(en, 6)
+        local start_i = en - keep + 1
+        for k = 1, keep do
+            extra_ids[k] = ring[(start_i + k - 2) % 6 + 1]
+        end
+    else
+        for id, e in pairs(entities) do
+            if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
+                if e.hero then
+                    cnt_h = cnt_h + 1
+                    heroes[cnt_h] = id
+                elseif e.enemy then
+                    cnt_e = cnt_e + 1
+                    enemies[cnt_e] = id
+                elseif e.bullet then
+                    cnt_b = cnt_b + 1
+                    bullets[cnt_b] = id
+                elseif e.tower then
+                    tower_cnt = tower_cnt + 1
+                elseif e.soldier then
+                    soldier_cnt = soldier_cnt + 1
+                elseif e.modifier then
+                    cnt_m = cnt_m + 1
+                    mods[cnt_m] = id
+                elseif not e.particle_system then
+                    en = en + 1
+                    extra_ids[en] = id
+                end
+            end
+        end
+        if en > 1 then table.sort(extra_ids) end
     end
-    local en = #extra_ids
-    table.sort(extra_ids)
+
     local parts = {
         string.format("t=%d ms=%d/%d nc=%d T=%d S=%d",
             tonumber(store.tick) or 0,
@@ -264,19 +372,19 @@ function state_hash.build_diag_summary(store, max_items)
     }
     if en > 0 then
         local nc_tail = {}
-        local nc_start = math.max(1, en - 5)
-        for i = nc_start, en do
+        local nc_len = #extra_ids
+        local nc_start = math.max(1, nc_len - 5)
+        for i = nc_start, nc_len do
             local eid = extra_ids[i]
-            local ee = store.entities[eid]
+            local ee = entities[eid]
             nc_tail[#nc_tail + 1] = string.format("#%d:%s", eid, tostring(ee and ee.template_name or "?"))
         end
         parts[#parts + 1] = "NC[" .. table.concat(nc_tail, ",") .. "]"
     end
-    local budget = max_items or 24
-    append_group(parts, "H", heroes, store.entities, math.max(4, math.floor(budget / 4)), "H")
-    append_group(parts, "E", enemies, store.entities, math.max(8, math.floor(budget / 2)), "E")
-    append_group(parts, "B", bullets, store.entities, math.max(6, math.floor(budget / 3)), "B")
-    append_group(parts, "M", mods, store.entities, 6, "M")
+    append_group_capped(parts, "H", heroes, cnt_h, entities, cap_h, "H", need_sort)
+    append_group_capped(parts, "E", enemies, cnt_e, entities, cap_e, "E", need_sort)
+    append_group_capped(parts, "B", bullets, cnt_b, entities, cap_b, "B", need_sort)
+    append_group_capped(parts, "M", mods, cnt_m, entities, cap_m, "M", need_sort)
     return table.concat(parts, " | ")
 end
 

@@ -577,9 +577,9 @@ local function install_sim_entity_hooks(hooks, sim, E)
             if not ok_i then error(err_i) end
             if self_sim.store == hooks.active_store and e and e.id and self_sim.store.entities[e.id] == e then
                 hooks:add_entity_id(e.id)
+                perf.on_insert(self_sim.store, e)
                 if not is_local then
                     bump_sso_gen_for_entity(hooks, e)
-                    perf.on_insert(self_sim.store, e)
                 end
                 if hooks:is_mp_active() and e.hero then
                     hooks.coop:on_entity_inserted(e)
@@ -626,9 +626,9 @@ local function install_sim_entity_hooks(hooks, sim, E)
             if not ok_r then error(err_r) end
             if st == hooks.active_store and e and e.id and st.entities[e.id] == nil then
                 hooks.entity_tombstones = (hooks.entity_tombstones or 0) + 1
+                perf.on_remove(st, e)
                 if not is_local then
                     bump_sso_gen_for_entity(hooks, e)
-                    perf.on_remove(st, e)
                 end
             end
         end

@@ -140,8 +140,38 @@ local function wrap_render_system(hooks, S_sys, E)
             local sn = 0
             local entities = store.entities
             local local_base = hooks.LOCAL_ID_BASE
-            local ids = (store == hooks.active_store) and hooks.entity_ids or nil
-            if ids then
+            local perf = package.loaded["kr_mp.hooks_perf"]
+            local render_bucket = (store == hooks.active_store and perf and perf.get_comp_bucket)
+                and perf.get_comp_bucket(store, "render", hooks.entity_ids) or nil
+            local ids = (not render_bucket and store == hooks.active_store) and hooks.entity_ids or nil
+            if render_bucket then
+                local n = #render_bucket
+                for k = 1, n do
+                    local e = render_bucket[k]
+                    local id = e and e.id
+                    if id then
+                        if id >= local_base then break end
+                        local r = (entities[id] == e and not e._kr_mp_local) and e.render or nil
+                        local sprites = r and r.sprites
+                        if sprites then
+                            for i = 1, #sprites do
+                                local s = sprites[i]
+                                if s and s._render_frame_name == nil then
+                                    sn = sn + 1
+                                    sav_s[sn] = s
+                                    sav_runs[sn] = s.runs
+                                    sav_fi[sn] = s.frame_idx
+                                    sav_sf[sn] = s.sync_flag
+                                    sav_hid[sn] = s.hidden
+                                    sav_am[sn] = s._animation_missing
+                                    sav_ts[sn] = s._render_state_ts
+                                    sav_fn[sn] = s.frame_name
+                                end
+                            end
+                        end
+                    end
+                end
+            elseif ids then
                 local n = #ids
                 for k = 1, n do
                     local id = ids[k]
