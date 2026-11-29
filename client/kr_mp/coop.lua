@@ -337,9 +337,9 @@ function coop:build_host_slot_snapshot(heroes, towers, room_loadout)
         pcall(psel.normalize, snap)
     end
 
-    -- Force dual-hero mode with the room's exact 2 selected heroes!
-    local h1 = (heroes and heroes[1]) or catalog.DEFAULT_HERO_1 or 53
-    local h2 = (heroes and heroes[2]) or catalog.DEFAULT_HERO_2 or 54
+    -- Force dual-hero mode with the room's exact 2 selected heroes (sanitized against live map_data.hero_data)!
+    local h1 = catalog.sanitize_hero_idx(heroes and heroes[1], catalog.DEFAULT_HERO_1 or 53)
+    local h2 = catalog.sanitize_hero_idx(heroes and heroes[2], catalog.DEFAULT_HERO_2 or 54)
     snap.liuhui_hero = {
         usedoublehero = true,
         herolist = { [1] = h1, [2] = h2 },
@@ -355,6 +355,13 @@ function coop:prepare_match(local_pid, cfg, reconnect_data)
     self.local_pid = local_pid
     self.cfg = deep_copy(cfg)
     self.slot_snapshot = deep_copy(cfg.slot_snapshot)
+    -- Defensively sanitize hero indexes even if received from an older client or stale config
+    if self.slot_snapshot and self.slot_snapshot.liuhui_hero and type(self.slot_snapshot.liuhui_hero.herolist) == "table" then
+        local hl = self.slot_snapshot.liuhui_hero.herolist
+        hl[1] = catalog.sanitize_hero_idx(hl[1], catalog.DEFAULT_HERO_1 or 53)
+        hl[2] = catalog.sanitize_hero_idx(hl[2], catalog.DEFAULT_HERO_2 or 54)
+        self.slot_snapshot.liuhui_hero.rallylist = { hl[1], hl[2], hl[1], hl[2] }
+    end
     self.econ_mode = cfg.econ_mode or "independent"
     self.tower_mode = cfg.tower_mode or "owned"
     self.cataclysm = loadout.normalize_cataclysm(cfg.cataclysm)

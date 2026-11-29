@@ -1,4 +1,4 @@
--- KR-MP Complete FL 8.2.0 Chinese Catalog: 201 Stages (KR6/KR5/KR4/KR3/KR2/KR1), 105 Heroes, 59 Towers
+-- KR-MP Complete FL 8.2.0 Chinese Catalog: 201 Stages (KR6/KR5/KR4/KR3/KR2/KR1), 104 Heroes, 59 Towers
 local catalog = {}
 
 catalog.FL_VERSION = "8.2.0"
@@ -257,7 +257,7 @@ catalog.STAGE_PACKS = {
 catalog.HERO_PACKS = {
     {
         id = "h6",
-        name = "6代·创世 (15)",
+        name = "6代·创世 (14)",
         heroes = {
             { idx = 91, name = "杰拉尔德", tpl = "hero_gerald_g6" },
             { idx = 92, name = "泽菲拉", tpl = "hero_zefira" },
@@ -273,7 +273,6 @@ catalog.HERO_PACKS = {
             { idx = 102, name = "伊莉安娜", tpl = "hero_illiana" },
             { idx = 103, name = "奥赛尼尔", tpl = "hero_osnir" },
             { idx = 104, name = "达莉雅", tpl = "hero_princess" },
-            { idx = 105, name = "静默猎手", tpl = "hero_silent" },
         },
     },
     {
@@ -558,6 +557,38 @@ end
 
 function catalog.get_hero_info(idx)
     return HERO_BY_IDX[tonumber(idx) or catalog.DEFAULT_HERO_1]
+end
+
+-- Verify a hero index exists in both KR-MP catalog AND live FL map_data.hero_data
+-- (prevents nil crashes in all/director.lua:690-691 from disabled/removed heroes or stale prefs).
+function catalog.is_valid_hero_idx(idx)
+    local n = tonumber(idx)
+    if not n then return false end
+    n = math.floor(n)
+    if not HERO_BY_IDX[n] then return false end
+    local ok_md, map_data = pcall(require, "data.map_data")
+    if ok_md and type(map_data) == "table" and type(map_data.hero_data) == "table" then
+        local hd = map_data.hero_data[n]
+        if not (hd and hd.name and hd.transplanting == nil) then
+            return false
+        end
+    end
+    return true
+end
+
+function catalog.sanitize_hero_idx(idx, fallback)
+    local n = tonumber(idx)
+    if n then
+        n = math.floor(n)
+        if catalog.is_valid_hero_idx(n) then
+            return n
+        end
+    end
+    local fb = tonumber(fallback) or catalog.DEFAULT_HERO_1
+    if catalog.is_valid_hero_idx(fb) then
+        return math.floor(fb)
+    end
+    return catalog.DEFAULT_HERO_1
 end
 
 function catalog.get_hero_label(idx)

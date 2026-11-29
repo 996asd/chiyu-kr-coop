@@ -39,8 +39,9 @@ end
 
 local function ensure_room_defaults(r)
     if not r then return end
-    if not r.heroes or not r.heroes[1] then r.heroes = { catalog.DEFAULT_HERO_1 or 53, catalog.DEFAULT_HERO_2 or 54 } end
-    if not r.heroes[2] then r.heroes[2] = catalog.DEFAULT_HERO_2 or 54 end
+    if not r.heroes then r.heroes = { catalog.DEFAULT_HERO_1 or 53, catalog.DEFAULT_HERO_2 or 54 } end
+    r.heroes[1] = catalog.sanitize_hero_idx(r.heroes[1], catalog.DEFAULT_HERO_1 or 53)
+    r.heroes[2] = catalog.sanitize_hero_idx(r.heroes[2], catalog.DEFAULT_HERO_2 or 54)
     if not r.towers or #r.towers == 0 then
         r.towers = copy_array(catalog.DEFAULT_TOWERS)
     end
@@ -832,7 +833,7 @@ function MSG_HANDLERS.SET_GUEST(self, msg)
     ensure_room_defaults(self.room)
     if msg.ready ~= nil then self.peer_ready = msg.ready end
     if msg.hero_idx then
-        self.room.heroes[2] = tonumber(msg.hero_idx) or self.room.heroes[2]
+        self.room.heroes[2] = catalog.sanitize_hero_idx(msg.hero_idx, self.room.heroes[2])
     end
     if type(msg.reinf) == "string" and #msg.reinf > 0 then
         self.room.reinforcements[2] = loadout.normalize_reinf(msg.reinf)

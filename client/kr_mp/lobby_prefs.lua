@@ -159,7 +159,10 @@ function M.load_prefs(lobby)
         lobby.room.tower_mode = obj.room_tower_mode
     end
     if type(obj.room_heroes) == "table" and tonumber(obj.room_heroes[1]) and tonumber(obj.room_heroes[2]) then
-        lobby.room.heroes = { math.floor(tonumber(obj.room_heroes[1])), math.floor(tonumber(obj.room_heroes[2])) }
+        lobby.room.heroes = {
+            catalog.sanitize_hero_idx(obj.room_heroes[1], catalog.DEFAULT_HERO_1 or 53),
+            catalog.sanitize_hero_idx(obj.room_heroes[2], catalog.DEFAULT_HERO_2 or 54),
+        }
     end
     if type(obj.room_towers) == "table" and #obj.room_towers >= 1 then
         local max_tid = catalog.MAX_TOWER_ID or 59

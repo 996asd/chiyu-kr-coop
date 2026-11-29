@@ -371,46 +371,6 @@ local function install_rally_hooks(hooks, game_gui, deps)
     end)
 end
 
-local function can_place_free_holder_sync(deps, store, wx, wy)
-    local E_gui, GR, P, bit = deps.E, deps.GR, deps.P, deps.bit
-    if not store or not E_gui then return false end
-    local tpl = E_gui:get_template("tower_holder")
-    local rect = tpl and tpl.ui and tpl.ui.click_rect
-    if not rect then return true end
-    local rx, ry, rw, rh = rect.pos.x, rect.pos.y, rect.size.x, rect.size.y
-    local asp = ASPECT or 0.7
-    local tmask = bit.bor(TERRAIN_LAND, TERRAIN_ICE)
-    local pts = {
-        { wx + rx + rw * 0.5, wy + ry + rh * 0.5 },
-        { wx + rx + rw * 0.5, wy + ry + 0.5 * (1 - asp) * rh },
-        { wx + rx + rw * 0.5, wy + ry + 0.5 * (1 + asp) * rh },
-        { wx + rx,            wy + ry + rh * 0.5 },
-        { wx + rx + rw,       wy + ry + rh * 0.5 },
-    }
-    for i = 1, #pts do
-        local px, py = pts[i][1], pts[i][2]
-        if not (GR:cell_is(px, py, tmask) and GR:cell_is_only(px, py, tmask) and not P:valid_node_nearby(px, py, nil, NF_RALLY)) then
-            return false
-        end
-    end
-    local cx, cy = wx + rx, wy + ry
-    local function overlaps(ent)
-        if not ent or ent._kr_mp_local or ent.enemy or ent.soldier or not ent.pos or not ent.ui or not ent.ui.click_rect then
-            return false
-        end
-        local o = ent.ui.click_rect
-        local ox, oy, ow, oh = ent.pos.x + o.pos.x, ent.pos.y + o.pos.y, o.size.x, o.size.y
-        return cx < ox + ow and cx + rw > ox and cy < oy + oh and cy + rh > oy
-    end
-    for _, ent in pairs(store.entities) do
-        if overlaps(ent) then return false end
-    end
-    for _, ent in ipairs(store.pending_inserts or {}) do
-        if overlaps(ent) then return false end
-    end
-    return true
-end
-
 local function install_pick_view_hooks(hooks, game_gui, deps)
     local S = deps.S
     hooks.wrap_once(PickView, "on_down", "gui_act", function(orig_pv_down)
@@ -436,7 +396,7 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                 local wx, wy = game_gui:u2g({ x = x, y = y })
                 wx, wy = commands.quantize(wx), commands.quantize(wy)
                 local st = game_gui.game and game_gui.game.store
-                if can_place_free_holder_sync(deps, st, wx, wy) then
+                if commands.can_place_free_holder(st, wx, wy) then
                     hooks:submit_command({ op = "TW_FREE_HOLDER", wx = wx, wy = wy })
                     game_gui:show_point_confirm(x, y)
                     game_gui:set_mode()
@@ -624,10 +584,14 @@ end
 
 function TOWER_MENU_HANDLERS.tw_swap_mode(ctx)
     local e = ctx.game_gui.selected_entity
-    if e and e.tower then
-        ctx.hooks:submit_command({ op = "TW_CHANGE_MODE", id = e.id })
+    local st = ctx.game_gui.game and ctx.game_gui.game.store
+    if not (e and commands.can_swap_tower_entity(st, e)) then
+        ctx.inhibit_sounds = true
         ctx.game_gui:deselect_entity()
+        return
     end
+    ctx.hooks:submit_command({ op = "TW_CHANGE_MODE", id = e.id })
+    ctx.game_gui:deselect_entity()
     ctx.game_gui.swap_entity = e
     ctx.game_gui:set_mode(GUI_MODE_SWAP_TOWER)
     ctx.game_gui:show_ghost_hover()
@@ -710,6 +674,15 @@ local function install_tower_menu_hooks(hooks, game_gui, deps)
                 return orig_tmb_click(self_btn)
             end
 
+            local st = game_gui.game and game_gui.game.store
+            if entity.tower and commands.is_tower_action_blocked(entity, st) then
+                if hooks.overlay and (entity._kr_mp_swap_locked ~= nil or commands.is_holder_swap_locked(st, entity)) then
+                    hooks.overlay:show_toast("该塔位正在换位中，请稍候！", 2.0)
+                end
+                game_gui:deselect_entity()
+                return
+            end
+
             if hooks:is_mp_active() and not hooks.coop:can_control_tower(hooks.coop.local_pid, entity, item.action) then
                 if hooks.overlay then
                     hooks.overlay:show_toast(string.format("这座塔归 %dP 队友所有（红蓝保护模式）！", entity._mp_owner or 0), 2.5)
@@ -782,9 +755,18 @@ local function install_tower_menu_hooks(hooks, game_gui, deps)
             end
             if hooks.replay and hooks.replay:is_replaying() then return end
             if e and game_gui.swap_entity and e ~= game_gui.swap_entity then
+                local st = game_gui.game and game_gui.game.store
+                if not commands.can_swap_towers(st, game_gui.swap_entity, e) then
+                    if hooks.overlay then hooks.overlay:show_toast("该塔位当前无法换位！", 2.0) end
+                    game_gui:deselect_entity()
+                    game_gui.swap_entity = nil
+                    game_gui:set_mode(GUI_MODE_IDLE)
+                    game_gui:hide_ghost_hover()
+                    return
+                end
                 if hooks:is_mp_active() and (not hooks.coop:can_control_tower(hooks.coop.local_pid, e, "swap")
                     or not hooks.coop:can_control_tower(hooks.coop.local_pid, game_gui.swap_entity, "swap")) then
-                    if hooks.overlay then hooks.overlay:show_toast("Cannot swap teammate's tower!", 2.5) end
+                    if hooks.overlay then hooks.overlay:show_toast("不能与队友的防御塔换位（红蓝保护模式）！", 2.5) end
                     game_gui:deselect_entity()
                     game_gui.swap_entity = nil
                     game_gui:set_mode(GUI_MODE_IDLE)

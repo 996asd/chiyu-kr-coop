@@ -285,6 +285,18 @@ end
 -- Universal G1-G4 draggable reinforcements: FL 8.2.0 only gives G5/G6 reinforcements `nav_grid`,
 -- `squad_id`, and `nav_rally.new` rally handling. Granting canonical `nav_grid` + deterministic
 -- `squad_id` on insert and handling `nav_rally.new` via SU makes ALL G1..G6 squads draggable.
+local function pad_key_for_swap(e)
+    local p = e and e.pos
+    if p and p.x and p.y then
+        return string.format("p:%d:%d", math.floor(p.x + 0.5), math.floor(p.y + 0.5))
+    end
+    local hid = e and e.tower and e.tower.holder_id
+    if hid ~= nil then
+        return "h:" .. tostring(hid)
+    end
+    return nil
+end
+
 local function preserve_tower_swap_owner(st, e)
     if not (st and e and e.tower and not e._kr_mp_local and not e._mp_owner) then return end
     local dom = st._dominant_entity
@@ -292,11 +304,11 @@ local function preserve_tower_swap_owner(st, e)
     local dname = dom.template_name
     if dname == "controller_tower_swap" or dname == "controller_tower_swap_overseer" then
         local t1, t2 = dom.tower_1, dom.tower_2
-        local hid = e.tower.holder_id
-        if t1 and t2 and t1.tower and t2.tower and hid ~= nil then
-            if hid == t2.tower.holder_id and t1._mp_owner and e.tower.type ~= "holder" then
+        local ep = pad_key_for_swap(e)
+        if t1 and t2 and t1.tower and t2.tower and ep ~= nil and e.tower.type ~= "holder" then
+            if ep == pad_key_for_swap(t2) and t1._mp_owner then
                 e._mp_owner = t1._mp_owner
-            elseif hid == t1.tower.holder_id and t2._mp_owner and e.tower.type ~= "holder" then
+            elseif ep == pad_key_for_swap(t1) and t2._mp_owner then
                 e._mp_owner = t2._mp_owner
             end
         end
@@ -306,6 +318,63 @@ local function preserve_tower_swap_owner(st, e)
             e._mp_owner = t1._mp_owner
         end
     end
+end
+
+-- Deep safety net on queue_insert_entity for swap/combination controllers:
+-- 1) Preserves _mp_owner while st._dominant_entity is still the controller (before next-tick flush).
+-- 2) Releases the pad's lock as soon as the controller finishes queueing its replacement.
+-- 3) Prevents overlapping towers on the same physical pad even if a stage/boss script altered it mid-swap.
+local function guard_tower_controller_queue_insert(hooks, self_sim, st, e, commands)
+    if not (st and e and e.tower and not e._kr_mp_local) then return true end
+    local dom = st._dominant_entity
+    if not (dom and commands.is_tower_swap_controller(dom)) then return true end
+    -- Skip temporary visual holders (create_temp_holder leaves holder_id == nil)
+    if e.tower.holder_id == nil then return true end
+    local pkey = commands.get_tower_pad_key(e)
+    if pkey == nil then return true end
+
+    if hooks:is_mp_active() then
+        preserve_tower_swap_owner(st, e)
+    end
+
+    local conflict = nil
+    for _, other in pairs(st.entities or {}) do
+        if other and other ~= e and not other._kr_mp_local and not other.pending_removal
+            and other.tower and other.tower.holder_id ~= nil
+            and commands.get_tower_pad_key(other) == pkey then
+            conflict = other
+            break
+        end
+    end
+    if not conflict then
+        for _, other in ipairs(st.pending_inserts or {}) do
+            if other and other ~= e and not other._kr_mp_local and not other.pending_removal
+                and other.tower and other.tower.holder_id ~= nil
+                and commands.get_tower_pad_key(other) == pkey then
+                conflict = other
+                break
+            end
+        end
+    end
+
+    commands.release_tower_controller_lock(st, dom, pkey)
+
+    if conflict then
+        if conflict.tower.type == "holder" and e.tower.type ~= "holder" then
+            if self_sim and self_sim.queue_remove_entity then
+                self_sim:queue_remove_entity(conflict)
+            else
+                conflict.pending_removal = true
+            end
+        else
+            if hooks.boot and hooks.boot.log then
+                hooks.boot:log("[COOP] Prevented overlapping swap tower insert tpl=%s pad=%s (occupied by id=%s tpl=%s)",
+                    tostring(e.template_name), tostring(pkey), tostring(conflict.id), tostring(conflict.template_name))
+            end
+            return false
+        end
+    end
+    return true
 end
 
 local function ensure_draggable_reinforcement(store, e, E)
@@ -495,6 +564,7 @@ M.wrap_visual_systems = wrap_visual_systems
 M.wrap_medical_kit = wrap_medical_kit
 M.wrap_g5_reinforcements = wrap_g5_reinforcements
 M.preserve_tower_swap_owner = preserve_tower_swap_owner
+M.guard_tower_controller_queue_insert = guard_tower_controller_queue_insert
 M.ensure_draggable_reinforcement = ensure_draggable_reinforcement
 M.wrap_reinf_drag_script_utils = wrap_reinf_drag_script_utils
 M.install_director_unload_guards = install_director_unload_guards

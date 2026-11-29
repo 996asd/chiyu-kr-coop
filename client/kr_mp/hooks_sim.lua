@@ -536,6 +536,17 @@ local function install_sim_init_hook(hooks, sim, E)
 end
 
 local function install_sim_entity_hooks(hooks, sim, E)
+    hooks.wrap_once(sim, "queue_insert_entity", "sim_core", function(orig_qins)
+        return function(self_sim, e)
+            local st = self_sim.store
+            if e and not e._kr_mp_local and st
+                and not compat.guard_tower_controller_queue_insert(hooks, self_sim, st, e, commands) then
+                return
+            end
+            return orig_qins(self_sim, e)
+        end
+    end)
+
     hooks.wrap_once(sim, "insert_entity", "sim_core", function(orig_insert)
         return function(self_sim, e)
             local is_local = e and e._kr_mp_local
@@ -547,6 +558,9 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 prng:enter_visual()
             else
                 compat.ensure_draggable_reinforcement(st, e, E)
+                if commands.is_tower_swap_controller(e) then
+                    commands.acquire_tower_controller_lock(st, e)
+                end
                 if hooks:is_mp_active() then
                     compat.preserve_tower_swap_owner(st, e)
                 end
@@ -582,6 +596,9 @@ local function install_sim_entity_hooks(hooks, sim, E)
         return function(self_sim, e)
             local is_local = e and e._kr_mp_local
             local st = self_sim.store
+            if not is_local and st and commands.is_tower_swap_controller(e) then
+                commands.release_tower_controller_lock(st, e)
+            end
             if trace_rem and not is_local and st and e and hooks.boot then
                 local tk = st.tick or 0
                 if tk >= trace_rem_from and tk <= trace_rem_to then

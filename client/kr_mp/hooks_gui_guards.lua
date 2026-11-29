@@ -71,12 +71,23 @@ local function install_sim_field_guards(hooks, game_gui)
                 return orig_pv_upd(self_pv, dt)
             end
             local e = game_gui.selected_entity
-            -- Auto-close stale TowerMenu/selection immediately when a tower/holder is upgraded, unblocked, sold, or removed
+            local st = game_gui.game and game_gui.game.store
+            -- Auto-close stale TowerMenu/selection immediately when a tower/holder is upgraded, unblocked, sold, removed, or swap-locked
             if e and type(e.id) == "number" and e.id < hooks.LOCAL_ID_BASE then
-                local st = game_gui.game and game_gui.game.store
-                if st and st.entities and st.entities[e.id] ~= e then
+                local gone = st and st.entities and st.entities[e.id] ~= e
+                local locked = e.tower and commands.is_tower_action_blocked(e, st)
+                if gone or locked then
                     game_gui:deselect_all()
                     e = game_gui.selected_entity
+                end
+            end
+            -- Auto-exit swap-target mode if the source tower was upgraded, sold, swapped, or removed by teammate
+            if game_gui.mode == GUI_MODE_SWAP_TOWER then
+                local se = game_gui.swap_entity
+                if not se or (st and not commands.can_swap_tower_entity(st, se)) then
+                    game_gui.swap_entity = nil
+                    if game_gui.hide_ghost_hover then game_gui:hide_ghost_hover() end
+                    game_gui:set_mode(GUI_MODE_IDLE)
                 end
             end
             local saved_td = e and e.trigger_deselect

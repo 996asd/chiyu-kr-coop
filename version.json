@@ -1,9 +1,9 @@
 {
-  "version": "2.5.2",
+  "version": "2.5.3",
   "protocol": 3,
   "fl_version": "8.2.0",
   "released_at": "2026-11-29",
-  "notes": "v2.5.2 怪海与大招性能优化（零协议破坏，PC/手机端无缝热更，沿用 v2.5.0 服务端）：1)【根治怪海+冰龙控制技能双端卡顿】新增确定性 O(1) 仿真索引层（hooks_perf.lua），按目标索引 Modifier（消除 sys.mod_lifecycle、U.has_modifiers、SU.remove_modifiers* 全表扫描），按活跃敌人紧凑数组加速 1~4 代塔/兵/英雄索敌，零分配加速 LU.has_alive_enemies 与 table.filter；160 怪+冰龙永恒冻土/大雪球/全屏冰冻实测 P95 单帧仿真耗时从 22.8ms 降至 7.1ms（提速 3.2 倍，比原版单机更快）；2)【热路径零墓碑与零临时表 GC】无状态零闭包实体遍历、原地墓碑即时压缩、增量 main_script 保序、prepare_frame 复用 SoA 缓冲（0 临时表分配）与锁步单帧毛刺平滑补帧；3)【模块化维护与全量验证】保持全部客户端模块 ≤ 1,000 行，15/15 单元测试、L88/L39 54,900 帧黑匣子逐帧哈希及 M1/M2 真机回归 100% 通过。",
+  "notes": "v2.5.3 联合塔防换塔防重叠 & 禁用英雄蓝屏修复（零协议破坏，PC/手机端无缝热更，沿用 v2.5.0 服务端）：1)【根治联合塔幽冥战魂换塔重叠】针对 controller_tower_swap 多帧换位窗口，按塔位物理坐标量化键对换位中塔位加独占锁，拦截并发建塔/升级/换塔/售卖与重复自由落位，实时关闭已打开塔菜单，并在异步插塔阶段保留原归属与防重叠兜底（兼容 FL 8.2.0 重复 holder_id 与 Boss 换塔控制器）；2)【根治静默猎手进图蓝屏】同步 FL 8.2.0 上游禁用清单，移除未开放的 105 号静默猎手（hero_silent），并在本地偏好、房客选角与开局快照全链路自动清洗非法英雄编号；实机遍历全部 104 位启用英雄（含重生原创与全部 6 代英雄）均正常出生无蓝屏；3)【全量验证】16/16 单元测试（含 59 项换塔竞态与英雄清洗断言）、L90 实机幽冥战魂 vs 三管加农炮 10/10 零重叠及 M1/M2 实机回归 100% 通过。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "B6BCB1B63192D573366C256B8AD7731DEFFD7AFD772D366A5A34AE376B7E4F00",

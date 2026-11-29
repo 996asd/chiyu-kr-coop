@@ -59,7 +59,7 @@ kr-mp-mod/
 │       ├── coop_draw.lua       # 2P 战场世界叠加层纯渲染（红蓝底座光弧、双英雄头顶标、地图打点波纹）
 │       ├── coop_loadout.lua    # 2P 战前军械配置（天灾/援军/满科技补丁、G4/G5 分支模板与双端资源预加载）
 │       ├── stage_flow.lua      # 战后自动下一关、原地重开与双人表决流转器
-│       ├── catalog.lua         # FL 8.2.0 完整中文目录（201 关 + 105 英雄 + 59 座防御塔）
+│       ├── catalog.lua         # FL 8.2.0 完整中文目录（201 关 + 104 英雄 + 59 座防御塔）
 │       ├── fonts.lua           # 复用内置 HarmonyOS_Sans_SC.ttf 的字号缓存器
 │       ├── ui_sprites.lua      # 战桌主题、坐标缩放、音效、FL 8.2.0 原生英雄/塔/关卡图集懒加载与 GPU 渐变底层
 │       ├── ui_assets.lua       # 皇家战桌铁皮羊皮纸/木纹/蜡封/按钮/卡片/声波等复用 UI 组件库（聚合导出 ui_sprites）
@@ -68,7 +68,7 @@ kr-mp-mod/
 │       ├── lobby_prefs.lua     # 偏好与上次房间配置持久化、直连/公网重连会话、樱花电信/移动线路切换与剪贴板工具
 │       ├── lobby_input.lua     # 大厅键盘/鼠标输入与表驱动按钮分发（BTN_HANDLERS）
 │       ├── lobby_draw.lua      # 皇家战桌首页与备战房间主渲染器
-│       ├── lobby_draw_modals.lua # 新手教程 / 201 关 / 105 英雄 / 59 选 12 塔 / 战前军械 / 语音调音弹窗渲染器
+│       ├── lobby_draw_modals.lua # 新手教程 / 201 关 / 104 英雄 / 59 选 12 塔 / 战前军械 / 语音调音弹窗渲染器
 │       ├── lobby_draw_sakura.lua # 樱花映射专属助手弹窗（免密钥感知/官方下载进度/4步新手向导/翻页节点/防窥打码）
 │       ├── lobby_draw_server.lua # 傻瓜式一键开服助手弹窗（本机零成本开17780服/樱花17780联动/云服1行命令）
 │       ├── lobby_draw_report.lua # 报错诊断与反馈弹窗（云端一键生成 #R-XXXX 反馈码 + 本地离线 .json 导出）

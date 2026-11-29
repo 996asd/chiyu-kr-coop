@@ -516,7 +516,7 @@ function M.configure_local_power_bar(coop, game_gui)
 end
 
 -- Mirrors FL 8.2.0 game_gui.lua:hero_ultimate_assignments() & power_selection.get() so every
--- power slot (1, 2, 3, "a", "s") accurately identifies its true kind and hero owner across all 105 heroes.
+-- power slot (1, 2, 3, "a", "s") accurately identifies its true kind and hero owner across all 104 heroes.
 function M.get_power_slot_info(coop, E, power_idx)
     local snap = coop.slot_snapshot
     local ok_ps, psel = pcall(require, "power_selection")

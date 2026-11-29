@@ -40,6 +40,213 @@ function commands.get_tower_power_cost(entity, power, next_lvl)
     return (next_lvl == 1) and power.price_base or power.price_inc
 end
 
+local TOWER_SWAP_CONTROLLERS = {
+    controller_tower_swap = true,
+    controller_tower_swap_overseer = true,
+    royal_archers_tower_combination_controller = true,
+}
+
+function commands.is_tower_swap_controller(e)
+    return e ~= nil and type(e.template_name) == "string" and TOWER_SWAP_CONTROLLERS[e.template_name] == true
+end
+
+-- Unique physical pad key: FL 8.2.0 has maps (e.g. Level 90) where distinct pads share a holder_id,
+-- whereas pos (x, y) is always cloned verbatim by tower_upgrade / controller_tower_swap.
+function commands.get_tower_pad_key(e)
+    if not e then return nil end
+    local p = e.pos
+    if p and p.x and p.y then
+        return string.format("p:%d:%d", math.floor(p.x + 0.5), math.floor(p.y + 0.5))
+    end
+    local hid = e.tower and e.tower.holder_id
+    if hid ~= nil then
+        return "h:" .. tostring(hid)
+    end
+    return nil
+end
+
+function commands.is_holder_swap_locked(store, e)
+    local pkey = commands.get_tower_pad_key(e)
+    return pkey ~= nil and store ~= nil and store._kr_mp_locked_holders ~= nil
+        and store._kr_mp_locked_holders[pkey] ~= nil
+end
+
+-- Single source of truth for whether a tower/holder must reject player actions
+-- (e.g. locked by an active multi-tick swap/combination controller or disabled by boss swap).
+function commands.is_tower_action_blocked(e, store)
+    if not e or e.pending_removal or e._kr_mp_swap_locked ~= nil then
+        return true
+    end
+    if e.ui and e.ui.can_click == false then
+        return true
+    end
+    if store and commands.is_holder_swap_locked(store, e) then
+        return true
+    end
+    return false
+end
+
+function commands.can_swap_tower_entity(store, e)
+    if not (e and e.tower and e.id ~= nil and store and store.entities and store.entities[e.id] == e) then
+        return false
+    end
+    if e._kr_mp_local or e.pending_removal or e._kr_mp_swap_locked ~= nil then
+        return false
+    end
+    if e.tower.type == "build_animation" then
+        return false
+    end
+    if e.tower.upgrade_to or e.tower.sell or e.tower.destroy then
+        return false
+    end
+    if e.tower.blocked or (e.tower_holder and e.tower_holder.blocked) then
+        return false
+    end
+    if e.cannot_be_swapped or e.tower.can_be_sold == false then
+        return false
+    end
+    if not e.ui or e.ui.can_click == false then
+        return false
+    end
+    if commands.is_holder_swap_locked(store, e) then
+        return false
+    end
+    return true
+end
+
+function commands.can_swap_towers(store, e1, e2)
+    if not (e1 and e2 and e1 ~= e2) then
+        return false
+    end
+    if not (commands.can_swap_tower_entity(store, e1) and commands.can_swap_tower_entity(store, e2)) then
+        return false
+    end
+    local p1, p2 = commands.get_tower_pad_key(e1), commands.get_tower_pad_key(e2)
+    if p1 ~= nil and p1 == p2 then
+        return false
+    end
+    return true
+end
+
+-- Acquire deterministic exclusive locks on both towers & their pads for a swap/combination controller.
+-- Allows boss-initiated swaps (where tower.blocked / ui.can_click=false were already set by the boss)
+-- while rejecting any stale, upgrading, selling, building, or already-locked targets.
+function commands.acquire_tower_controller_lock(store, ctrl)
+    if not (store and ctrl) then return false end
+    if ctrl._kr_mp_lock_acquired then return true end
+    local t1, t2 = ctrl.tower_1, ctrl.tower_2
+    local ents = store.entities
+    local valid = t1 ~= nil and t2 ~= nil and t1 ~= t2
+        and t1.tower ~= nil and t2.tower ~= nil
+        and ents ~= nil and ents[t1.id] == t1 and ents[t2.id] == t2
+        and not t1.pending_removal and not t2.pending_removal
+        and t1._kr_mp_swap_locked == nil and t2._kr_mp_swap_locked == nil
+        and t1.tower.type ~= "build_animation" and t2.tower.type ~= "build_animation"
+        and not (t1.tower.upgrade_to or t1.tower.sell or t1.tower.destroy)
+        and not (t2.tower.upgrade_to or t2.tower.sell or t2.tower.destroy)
+    local p1 = valid and commands.get_tower_pad_key(t1) or nil
+    local p2 = valid and commands.get_tower_pad_key(t2) or nil
+    local locked_h = store._kr_mp_locked_holders
+    if valid and ((p1 ~= nil and p1 == p2)
+        or (locked_h and ((p1 ~= nil and locked_h[p1] ~= nil) or (p2 ~= nil and locked_h[p2] ~= nil)))) then
+        valid = false
+    end
+    if not valid then
+        ctrl.tower_1 = nil
+        ctrl.tower_2 = nil
+        return false
+    end
+    local tok = ctrl.id or ctrl
+    t1._kr_mp_swap_locked = tok
+    t2._kr_mp_swap_locked = tok
+    if t1.ui then t1.ui.can_click = false end
+    if t2.ui then t2.ui.can_click = false end
+    if not locked_h then
+        locked_h = {}
+        store._kr_mp_locked_holders = locked_h
+    end
+    if p1 ~= nil then locked_h[p1] = tok end
+    if p2 ~= nil then locked_h[p2] = tok end
+    ctrl._kr_mp_locked_t1 = t1
+    ctrl._kr_mp_locked_t2 = t2
+    ctrl._kr_mp_locked_h1 = p1
+    ctrl._kr_mp_locked_h2 = p2
+    ctrl._kr_mp_lock_token = tok
+    ctrl._kr_mp_lock_acquired = true
+    return true
+end
+
+function commands.release_tower_controller_lock(store, ctrl, only_holder_id)
+    if not ctrl or not ctrl._kr_mp_lock_acquired then return end
+    local tok = ctrl._kr_mp_lock_token
+    local locked_h = store and store._kr_mp_locked_holders
+    if only_holder_id ~= nil then
+        if locked_h and locked_h[only_holder_id] == tok then
+            locked_h[only_holder_id] = nil
+        end
+        return
+    end
+    local t1, t2 = ctrl._kr_mp_locked_t1, ctrl._kr_mp_locked_t2
+    if t1 and t1._kr_mp_swap_locked == tok then t1._kr_mp_swap_locked = nil end
+    if t2 and t2._kr_mp_swap_locked == tok then t2._kr_mp_swap_locked = nil end
+    if locked_h then
+        if ctrl._kr_mp_locked_h1 ~= nil and locked_h[ctrl._kr_mp_locked_h1] == tok then
+            locked_h[ctrl._kr_mp_locked_h1] = nil
+        end
+        if ctrl._kr_mp_locked_h2 ~= nil and locked_h[ctrl._kr_mp_locked_h2] == tok then
+            locked_h[ctrl._kr_mp_locked_h2] = nil
+        end
+    end
+    ctrl._kr_mp_lock_acquired = nil
+end
+
+-- Single source of truth for free tower-holder placement validation (shared by PickView and TW_FREE_HOLDER).
+function commands.can_place_free_holder(store, wx, wy)
+    if not store or not E or not wx or not wy then return false end
+    local tpl = E:get_template("tower_holder")
+    local rect = tpl and tpl.ui and tpl.ui.click_rect
+    if not rect then return true end
+    local ok_p, P = pcall(require, "path_db")
+    local ok_b, bit_mod = pcall(require, "bit")
+    local rx, ry, rw, rh = rect.pos.x, rect.pos.y, rect.size.x, rect.size.y
+    local asp = ASPECT or 0.7
+    local tmask = (ok_b and bit_mod and bit_mod.bor)
+        and bit_mod.bor(TERRAIN_LAND or 1, TERRAIN_ICE or 4)
+        or ((TERRAIN_LAND or 1) + (TERRAIN_ICE or 4))
+    if GR and GR.cell_is and GR.cell_is_only and ok_p and P and P.valid_node_nearby then
+        local pts = {
+            { wx + rx + rw * 0.5, wy + ry + rh * 0.5 },
+            { wx + rx + rw * 0.5, wy + ry + 0.5 * (1 - asp) * rh },
+            { wx + rx + rw * 0.5, wy + ry + 0.5 * (1 + asp) * rh },
+            { wx + rx,            wy + ry + rh * 0.5 },
+            { wx + rx + rw,       wy + ry + rh * 0.5 },
+        }
+        for i = 1, #pts do
+            local px, py = pts[i][1], pts[i][2]
+            if not (GR:cell_is(px, py, tmask) and GR:cell_is_only(px, py, tmask) and not P:valid_node_nearby(px, py, nil, NF_RALLY)) then
+                return false
+            end
+        end
+    end
+    local cx, cy = wx + rx, wy + ry
+    local function overlaps(ent)
+        if not ent or ent._kr_mp_local or ent.pending_removal or ent.enemy or ent.soldier
+            or not ent.pos or not ent.ui or not ent.ui.click_rect then
+            return false
+        end
+        local o = ent.ui.click_rect
+        local ox, oy, ow, oh = ent.pos.x + o.pos.x, ent.pos.y + o.pos.y, o.size.x, o.size.y
+        return cx < ox + ow and cx + rw > ox and cy < oy + oh and cy + rh > oy
+    end
+    for _, ent in pairs(store.entities or {}) do
+        if overlaps(ent) then return false end
+    end
+    for _, ent in ipairs(store.pending_inserts or {}) do
+        if overlaps(ent) then return false end
+    end
+    return true
+end
+
 function commands:reset()
     self.pending_by_tick = {}
     self.seq = 0
@@ -109,6 +316,8 @@ local HANDLERS = {}
 function HANDLERS.TW_UPGRADE(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.tower) then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
+    if e.tower.type == "build_animation" then return end
     if e.tower.upgrade_to or e.tower.sell or e.tower.destroy then return end
     if ctx.mp_on then
         if not ctx.coop:can_control_tower(ctx.pid, e, "upgrade") then return end
@@ -123,6 +332,8 @@ end
 function HANDLERS.TW_SELL(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.tower) then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
+    if e.tower.type == "build_animation" or e.tower.can_be_sold == false then return end
     if e.tower.sell or e.tower.destroy or e.tower.upgrade_to then return end
     if ctx.mp_on then
         if not ctx.coop:can_control_tower(ctx.pid, e, "sell") then return end
@@ -135,6 +346,7 @@ function HANDLERS.TW_POWER(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     local power = e and e.powers and e.powers[cmd.arg]
     if not power then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
     if e.tower and (e.tower.sell or e.tower.destroy or e.tower.upgrade_to) then return end
     if ctx.mp_on and not ctx.coop:can_control_tower(ctx.pid, e, "power") then return end
     if power.level >= power.max_level then return end
@@ -167,6 +379,8 @@ end
 function HANDLERS.TW_RALLY(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.barrack) then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
+    if e.tower and (e.tower.sell or e.tower.destroy or e.tower.upgrade_to) then return end
     if ctx.mp_on and not ctx.coop:can_control_tower(ctx.pid, e, "rally") then return end
     e.barrack.rally_pos = { x = cmd.wx, y = cmd.wy }
     e.barrack.rally_new = true
@@ -175,6 +389,8 @@ end
 function HANDLERS.TW_BUY_SOLDIER(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.barrack) then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
+    if e.tower and (e.tower.sell or e.tower.destroy or e.tower.upgrade_to) then return end
     if ctx.mp_on then
         if not ctx.coop:can_control_tower(ctx.pid, e, "buy_soldier") then return end
         local nt = cmd.arg and E:get_template(cmd.arg)
@@ -188,6 +404,8 @@ end
 function HANDLERS.TW_CHANGE_MODE(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.tower) then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
+    if e.tower.sell or e.tower.destroy or e.tower.upgrade_to then return end
     if ctx.mp_on and not ctx.coop:can_control_tower(ctx.pid, e, "mode") then return end
     e.change_mode = true
 end
@@ -195,7 +413,7 @@ end
 function HANDLERS.TW_SWAP(ctx, cmd)
     local e1 = ctx.store.entities[cmd.id1]
     local e2 = ctx.store.entities[cmd.id2]
-    if not (e1 and e2 and e1 ~= e2) then return end
+    if not commands.can_swap_towers(ctx.store, e1, e2) then return end
     if ctx.mp_on and (not ctx.coop:can_control_tower(ctx.pid, e1, "swap")
         or not ctx.coop:can_control_tower(ctx.pid, e2, "swap")) then
         return
@@ -204,12 +422,17 @@ function HANDLERS.TW_SWAP(ctx, cmd)
     controller.tower_1 = e1
     controller.tower_2 = e2
     controller._mp_actor = ctx.pid
+    if not commands.acquire_tower_controller_lock(ctx.store, controller) then
+        return
+    end
     ctx.game.simulation:insert_entity(controller)
 end
 
 function HANDLERS.TW_USER_SEL(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.user_selection) then return end
+    if commands.is_tower_action_blocked(e, ctx.store) then return end
+    if e.tower and (e.tower.sell or e.tower.destroy or e.tower.upgrade_to) then return end
     if ctx.mp_on and not ctx.coop:can_control_tower(ctx.pid, e, "user_sel") then return end
     local us = e.user_selection
     local phase = cmd.phase
@@ -247,6 +470,7 @@ end
 
 function HANDLERS.TW_FREE_HOLDER(ctx, cmd)
     local store = ctx.store
+    if not commands.can_place_free_holder(store, cmd.wx, cmd.wy) then return end
     local terrain_style = store.terrain_style or 1
     local max_holder_id = 0
     local function inspect_holder(ent)
