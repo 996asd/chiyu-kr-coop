@@ -2,8 +2,120 @@
 -- Converts local combat inputs (powers, rally points, reinforcement drag, tower actions,
 -- map pings, clickable props, wave calls, hotkeys) into deterministic lockstep commands.
 local commands = require("kr_mp.commands")
+local prng = require("kr_mp.prng")
 
 local M = {}
+
+-- Purely local UI optimistic queue for continuous tower skill upgrades in lockstep.
+-- Never mutates simulation entity/power/store state; reconciled automatically when TW_POWER executes.
+local pending_power_ops = {}
+
+local function now_sec()
+    return (love and love.timer and love.timer.getTime and love.timer.getTime()) or os.clock()
+end
+
+local function prune_pending_powers(now)
+    now = now or now_sec()
+    local w = 0
+    for i = 1, #pending_power_ops do
+        local op = pending_power_ops[i]
+        if op and now <= op.expire_ts then
+            w = w + 1
+            pending_power_ops[w] = op
+        end
+    end
+    for i = w + 1, #pending_power_ops do
+        pending_power_ops[i] = nil
+    end
+end
+
+local function get_pending_power_delta(entity_id, arg)
+    local cnt = 0
+    for i = 1, #pending_power_ops do
+        local op = pending_power_ops[i]
+        if op and op.entity_id == entity_id and op.arg == arg then
+            cnt = cnt + 1
+        end
+    end
+    return cnt
+end
+
+local function get_pending_power_gold()
+    local sum = 0
+    for i = 1, #pending_power_ops do
+        local op = pending_power_ops[i]
+        if op then sum = sum + (op.cost or 0) end
+    end
+    return sum
+end
+
+local function consume_pending_power(entity_id, arg)
+    for i = 1, #pending_power_ops do
+        local op = pending_power_ops[i]
+        if op and op.entity_id == entity_id and op.arg == arg then
+            table.remove(pending_power_ops, i)
+            return true
+        end
+    end
+    return false
+end
+
+local function clear_pending_powers()
+    for i = #pending_power_ops, 1, -1 do
+        pending_power_ops[i] = nil
+    end
+end
+
+local function sync_power_button_visuals(self_btn, entity, item, power, eff_level, eff_gold, play_fx)
+    if not (self_btn and entity and item and power) then return end
+    local max_lvl = power.max_level or 0
+    local clamped = math.max(0, math.min(max_lvl, eff_level or 0))
+    local is_max = clamped >= max_lvl
+
+    if not item.no_upgrade_lights and type(self_btn.power_buttons) == "table" then
+        if self_btn._kr_mp_shown_lvl ~= clamped then
+            for i, pv in ipairs(self_btn.power_buttons) do
+                if pv and pv.set_image then
+                    pv:set_image(i <= clamped and "power_rank_0001" or "power_rank_0002")
+                end
+            end
+            self_btn._kr_mp_shown_lvl = clamped
+        end
+        if play_fx and self_btn.ufx then
+            self_btn.ufx.hidden = false
+            self_btn.ufx.ts = 0
+        end
+    end
+
+    local next_price = commands.get_tower_power_cost(entity, power, clamped + 1)
+    if is_max then
+        if self_btn.enable then self_btn:enable() end
+        self_btn.click_disabled = true
+        if self_btn.halo then
+            if self_btn.remove_child then
+                pcall(self_btn.remove_child, self_btn, self_btn.halo)
+            else
+                self_btn.halo.hidden = true
+            end
+            self_btn.halo = nil
+        end
+    elseif next_price > (eff_gold or 0) then
+        if self_btn.disable then self_btn:disable() end
+    else
+        if self_btn.enable then self_btn:enable() end
+        self_btn.click_disabled = false
+    end
+
+    local pt = self_btn.get_child_by_id and self_btn:get_child_by_id("price_tag") or self_btn.price_tag
+    if pt then
+        pt.text = tostring(next_price)
+        pt.hidden = is_max
+    end
+end
+
+M._clear_pending_powers = clear_pending_powers
+M._get_pending_power_delta = get_pending_power_delta
+M._get_pending_power_gold = get_pending_power_gold
 
 local function power_deny_toast(hooks, idx, owner, reason)
     if not hooks.overlay then return end
@@ -383,6 +495,67 @@ local function install_pick_and_tower_hooks(hooks, game_gui, deps)
         end
     end)
 
+    if TowerMenuTooltip then
+        hooks.wrap_once(TowerMenuTooltip, "show", "gui_act_tt", function(orig_tt_show)
+            return function(self_tt, entity, item, ...)
+                if self_tt then
+                    self_tt._kr_mp_last_item = item
+                end
+                return orig_tt_show(self_tt, entity, item, ...)
+            end
+        end)
+    end
+
+    commands.on_reset = clear_pending_powers
+    commands.on_tower_power_upgraded = function(e, arg, power, actor_pid)
+        if not e then return end
+        if not hooks:is_mp_active() or actor_pid == hooks.coop.local_pid then
+            consume_pending_power(e.id, arg)
+        end
+        if not (game_gui and game_gui.towermenu and not game_gui.towermenu.hidden and game_gui.selected_entity == e) then
+            return
+        end
+        hooks.local_entity_depth = hooks.local_entity_depth + 1
+        prng:enter_visual()
+        pcall(function()
+            local store = game_gui.game and game_gui.game.store
+            prune_pending_powers()
+            local raw_gold = (hooks:is_mp_active() and hooks.coop:get_local_display_gold())
+                or (store and store.player_gold) or 0
+            local eff_gold = raw_gold - get_pending_power_gold()
+            for _, child in ipairs(game_gui.towermenu.children or {}) do
+                if child and child.item and child.item.action == "upgrade_power" and child.item.action_arg == arg then
+                    local eff_lvl = (power.level or 0) + get_pending_power_delta(e.id, arg)
+                    sync_power_button_visuals(child, e, child.item, power, eff_lvl, eff_gold, false)
+                    local tt = game_gui.towertooltip
+                    if tt and not tt.hidden and tt.entity == e and tt._kr_mp_last_item == child.item then
+                        tt:show(e, child.item)
+                    end
+                    break
+                end
+            end
+        end)
+        prng:exit_visual()
+        hooks.local_entity_depth = hooks.local_entity_depth - 1
+    end
+
+    hooks.wrap_once(TowerMenuButton, "update", "gui_act", function(orig_tmb_upd)
+        return function(self_btn, dt)
+            orig_tmb_upd(self_btn, dt)
+            if not hooks:is_sync_active() then return end
+            local item, entity = self_btn.item, self_btn.entity
+            if not (entity and item and item.action == "upgrade_power") then return end
+            local power = entity.powers and entity.powers[item.action_arg]
+            if not power then return end
+            local store = game_gui.game and game_gui.game.store
+            if not store then return end
+            prune_pending_powers()
+            local eff_lvl = (power.level or 0) + get_pending_power_delta(entity.id, item.action_arg)
+            local raw_gold = hooks:is_mp_active() and hooks.coop:get_local_display_gold() or (store.player_gold or 0)
+            sync_power_button_visuals(self_btn, entity, item, power, eff_lvl, raw_gold - get_pending_power_gold(), false)
+        end
+    end)
+
     hooks.wrap_once(TowerMenuButton, "on_click", "gui_act", function(orig_tmb_click)
         return function(self_btn)
             if not hooks:is_sync_active() then
@@ -408,7 +581,30 @@ local function install_pick_and_tower_hooks(hooks, game_gui, deps)
                 return orig_tmb_click(self_btn)
             end
 
-            self_btn:disable()
+            -- Preserve Android first-tap preview / second-tap confirm for gold-spending actions;
+            -- for upgrade_power, keep button armed after purchase so continuous taps upgrade smoothly.
+            local tower_type = entity.tower and entity.tower.type or ""
+            local is_hero_purchase = item.action == "tw_buy_attack" and string.match(tower_type, "^hero_buy") ~= nil
+            if IS_ANDROID and (item.action == "tw_upgrade" or item.action == "upgrade_power" or is_hero_purchase) then
+                if not self_btn.android_confirm_armed then
+                    for _, child in ipairs(self_btn.parent.children or {}) do
+                        if child ~= self_btn and child.android_confirm_armed then
+                            child.android_confirm_armed = false
+                            child:on_exit()
+                        end
+                    end
+                    self_btn.android_confirm_armed = true
+                    self_btn:on_enter()
+                    return false
+                end
+                if item.action ~= "upgrade_power" then
+                    self_btn.android_confirm_armed = false
+                end
+            end
+
+            if item.action ~= "upgrade_power" and item.action ~= "tw_custom_no_close" then
+                self_btn:disable()
+            end
             local inhibit_sounds = false
             local new_mode
 
@@ -421,12 +617,27 @@ local function install_pick_and_tower_hooks(hooks, game_gui, deps)
             elseif item.action == "upgrade_power" then
                 local power = entity.powers and entity.powers[item.action_arg]
                 local store = game_gui.game.store
-                if power and power.level < power.max_level then
-                    local cost = commands.get_tower_power_cost(entity, power, power.level + 1)
-                    local avail = hooks:is_mp_active() and hooks.coop:get_local_display_gold() or store.player_gold
+                local now = now_sec()
+                prune_pending_powers(now)
+                local eff_lvl = power and ((power.level or 0) + get_pending_power_delta(entity.id, item.action_arg)) or 0
+                if power and eff_lvl < (power.max_level or 0) then
+                    local next_lvl = eff_lvl + 1
+                    local cost = commands.get_tower_power_cost(entity, power, next_lvl)
+                    local raw_avail = hooks:is_mp_active() and hooks.coop:get_local_display_gold() or (store.player_gold or 0)
+                    local avail = raw_avail - get_pending_power_gold()
                     if avail >= cost then
+                        pending_power_ops[#pending_power_ops + 1] = {
+                            entity_id = entity.id,
+                            arg = item.action_arg,
+                            cost = cost,
+                            expire_ts = now + 2.0,
+                        }
                         hooks:submit_command({ op = "TW_POWER", id = entity.id, arg = item.action_arg })
-                        game_gui:deselect_entity()
+                        -- Keep TowerMenu open for continuous skill upgrades or manual exit
+                        sync_power_button_visuals(self_btn, entity, item, power, next_lvl, avail - cost, true)
+                        if IS_ANDROID and next_lvl >= (power.max_level or 0) then
+                            self_btn.android_confirm_armed = false
+                        end
                     else
                         inhibit_sounds = true
                     end

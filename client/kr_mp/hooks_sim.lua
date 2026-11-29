@@ -774,7 +774,12 @@ function M.install_simulation(hooks)
             hooks.boot:log("sim:init called (level=%s, mode=%s, diff=%s)",
                 tostring(store and store.level_idx), tostring(store and store.level_mode), tostring(store and store.level_difficulty))
             hooks.active_store = store
-            hooks.entity_ids = {}
+            if hooks.reset_entity_ids then
+                hooks:reset_entity_ids()
+            else
+                hooks.entity_ids = {}
+                hooks.entity_id_set = {}
+            end
             hooks.co_counter = 0
             hooks.local_entity_depth = 0
             hooks.local_entity_id = hooks.LOCAL_ID_BASE
@@ -830,13 +835,19 @@ function M.install_simulation(hooks)
             wrap_reinf_drag_script_utils(hooks)
 
             -- Rebuild initial sorted entity_ids from any entities inserted directly during init
-            hooks.entity_ids = {}
-            for id in hooks.orig_pairs(store.entities) do
-                if type(id) == "number" then
-                    hooks.entity_ids[#hooks.entity_ids + 1] = id
+            if hooks.reset_entity_ids then
+                hooks:reset_entity_ids(store.entities)
+            else
+                hooks.entity_ids = {}
+                hooks.entity_id_set = {}
+                for id in hooks.orig_pairs(store.entities) do
+                    if type(id) == "number" and id == id and not hooks.entity_id_set[id] then
+                        hooks.entity_id_set[id] = true
+                        hooks.entity_ids[#hooks.entity_ids + 1] = id
+                    end
                 end
+                table.sort(hooks.entity_ids)
             end
-            table.sort(hooks.entity_ids)
 
             if hooks:is_mp_active() then
                 hooks.coop:on_after_sim_init(store)
@@ -884,10 +895,23 @@ function M.install_simulation(hooks)
         end
     end)
 
+    local trace_rem = (os.getenv("KR_MP_TRACE_ENTITIES") == "1")
+    local trace_rem_from = tonumber(os.getenv("KR_MP_TRACE_TICK_FROM") or "0") or 0
+    local trace_rem_to = tonumber(os.getenv("KR_MP_TRACE_TICK_TO") or "0") or 0
+
     hooks.wrap_once(sim, "remove_entity", "sim_core", function(orig_remove)
         return function(self_sim, e)
             local is_local = e and e._kr_mp_local
             local st = self_sim.store
+            if trace_rem and not is_local and st and e and hooks.boot then
+                local tk = st.tick or 0
+                if tk >= trace_rem_from and tk <= trace_rem_to then
+                    hooks.boot:log("TRACE_REM [SIM]   tick=%d tpl=%s id=%s ps=%s timed=%s tween=%s ms=%s",
+                        tk, tostring(e.template_name), tostring(e.id),
+                        tostring(e.particle_system ~= nil), tostring(e.timed ~= nil),
+                        tostring(e.tween ~= nil), tostring(e.main_script ~= nil))
+                end
+            end
             local saved_cnt = is_local and st and st.entity_count or nil
             local saved_max = is_local and st and st.entity_max or nil
             if is_local then

@@ -528,6 +528,14 @@ function coop:on_before_sim_init(store)
     self.gold_split_parity = 0
 end
 
+local function is_durax_clone(e)
+    return e ~= nil and (e.clone == true or e.template_name == "hero_durax_clone")
+end
+
+local function is_stage_hero(e)
+    return e ~= nil and e.hero ~= nil and e.hero.stage_hero == true
+end
+
 function coop:on_after_sim_init(store)
     if not self.active or not self.cfg then return end
 
@@ -543,30 +551,45 @@ function coop:on_after_sim_init(store)
         self.gold[2] = init_g
     end
 
-    -- 2. Discover spawned heroes in deterministic ascending ID order (Hero 1 -> P1, Hero 2 -> P2)
-    -- Note: some heroes are in pending_inserts right after sim:init before first do_tick
+    -- 2. Discover player heroes (Hero 1 -> P1, Hero 2 -> P2), skipping stage companion heroes (e.g. Captain/Blackburn)
+    -- Prefer explicit main1_hero / main_hero references when present; fallback to ascending ID order.
+    local function is_player_hero_candidate(e)
+        return e and e.hero and e.id and not e._kr_mp_local and not is_stage_hero(e) and not is_durax_clone(e)
+    end
+    if is_player_hero_candidate(store.main1_hero) then
+        self.hero_ids[1] = store.main1_hero.id
+        store.main1_hero._mp_owner = 1
+        if is_player_hero_candidate(store.main_hero) and store.main_hero.id ~= self.hero_ids[1] then
+            self.hero_ids[2] = store.main_hero.id
+            store.main_hero._mp_owner = 2
+        end
+    end
     local heroes = {}
     local seen_ids = {}
     for _, e in pairs(store.entities) do
-        if e and e.hero and e.id and not seen_ids[e.id] then
+        if is_player_hero_candidate(e) and not seen_ids[e.id] then
             seen_ids[e.id] = true
             heroes[#heroes + 1] = e
         end
     end
     for _, e in ipairs(store.pending_inserts or {}) do
-        if e and e.hero and e.id and not seen_ids[e.id] then
+        if is_player_hero_candidate(e) and not seen_ids[e.id] then
             seen_ids[e.id] = true
             heroes[#heroes + 1] = e
         end
     end
     table.sort(heroes, function(a, b) return a.id < b.id end)
-    if heroes[1] then
-        self.hero_ids[1] = heroes[1].id
-        heroes[1]._mp_owner = 1
-    end
-    if heroes[2] then
-        self.hero_ids[2] = heroes[2].id
-        heroes[2]._mp_owner = 2
+    for i = 1, #heroes do
+        local h = heroes[i]
+        if h.id ~= self.hero_ids[1] and h.id ~= self.hero_ids[2] then
+            if not self.hero_ids[1] then
+                self.hero_ids[1] = h.id
+                h._mp_owner = 1
+            elseif not self.hero_ids[2] then
+                self.hero_ids[2] = h.id
+                h._mp_owner = 2
+            end
+        end
     end
 
     -- Sync local display gold immediately
@@ -598,7 +621,7 @@ end
 function coop:on_entity_inserted(e)
     if not self.active or not e or not e.hero or not e.id or e._kr_mp_local then return end
     -- Durax clones & temporary summoned hero copies inherit owner from their original hero rather than taking P1/P2 seat
-    if e.clone or e.template_name == "hero_durax_clone" then
+    if is_durax_clone(e) then
         local st = game and game.store
         for pid = 1, 2 do
             local hid = self.hero_ids[pid]
@@ -610,7 +633,20 @@ function coop:on_entity_inserted(e)
         end
         return
     end
-    if not self.hero_ids[1] then
+    -- Stage companion heroes (e.g. Captain hero_steam_frigate, Blackburn, Dwarf, Vampiress, Alleria) are shared by both players
+    if is_stage_hero(e) then return end
+    if self.hero_ids[1] == e.id or self.hero_ids[2] == e.id then return end
+
+    local st = game and game.store
+    if st and st.main1_hero == e and not self.hero_ids[1] then
+        self.hero_ids[1] = e.id
+        e._mp_owner = 1
+        self:log("Registered P1 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
+    elseif st and st.main_hero == e and st.main1_hero and st.main1_hero ~= e and not self.hero_ids[2] then
+        self.hero_ids[2] = e.id
+        e._mp_owner = 2
+        self:log("Registered P2 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
+    elseif not self.hero_ids[1] then
         self.hero_ids[1] = e.id
         e._mp_owner = 1
         self:log("Registered P1 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
@@ -744,10 +780,13 @@ end
 
 function coop:can_control_hero(pid, hero_entity)
     if not self.active or not hero_entity then return true end
+    if is_stage_hero(hero_entity) then
+        return true
+    end
     if hero_entity._mp_owner then
         return hero_entity._mp_owner == pid
     end
-    if hero_entity.clone or hero_entity.template_name == "hero_durax_clone" then
+    if is_durax_clone(hero_entity) then
         local st = game and game.store
         for p = 1, 2 do
             local hid = self.hero_ids[p]
@@ -756,10 +795,16 @@ function coop:can_control_hero(pid, hero_entity)
                 return p == pid
             end
         end
+        return true
     end
-    local my_hero_id = self.hero_ids[pid]
-    if not my_hero_id then return true end
-    return hero_entity.id == my_hero_id
+    if hero_entity.id == self.hero_ids[1] then
+        return pid == 1
+    end
+    if hero_entity.id == self.hero_ids[2] then
+        return pid == 2
+    end
+    -- Any additional unowned companion hero (e.g. scripted stage ally) is shared by both players
+    return true
 end
 
 -- Mirrors FL 8.2.0 game_gui.lua:hero_ultimate_assignments() & power_selection.get() so every

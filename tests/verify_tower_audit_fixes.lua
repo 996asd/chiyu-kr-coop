@@ -260,14 +260,14 @@ check(desel_all_calls == 1, "PickView:update auto-deselected removed entity")
 check(fake_gui.selected_entity == nil, "selected_entity cleared after auto-deselect")
 check(#submitted_cmds == 0, "auto-deselect of removed entity did NOT emit bogus TW_USER_SEL cancel")
 
--- Test upgrade_power click calls deselect_entity (so 1 click re-opens menu cleanly)
+-- Test upgrade_power click keeps TowerMenu open for continuous upgrades (does NOT auto-deselect)
 arcane.powers = { empowerment = { level = 0, max_level = 3, price_base = 200, price_inc = 150 } }
 fake_gui.selected_entity = arcane
 desel_ent_calls = 0
 submitted_cmds = {}
 TowerMenuButton.on_click(btn_emp)
 check(#submitted_cmds == 1 and submitted_cmds[1].op == "TW_POWER", "upgrade_power submits TW_POWER")
-check(desel_ent_calls == 1 and fake_gui.selected_entity == nil, "upgrade_power calls deselect_entity cleanly")
+check(desel_ent_calls == 0 and fake_gui.selected_entity == arcane, "upgrade_power keeps TowerMenu open for continuous upgrades")
 
 -- === TEST 4: coop:get_upgrade_price honors upgrade_price_multiplier ===
 local disc_tower = { tower = { type = "arcane_wizard5", upgrade_price_multiplier = 0.85 } }

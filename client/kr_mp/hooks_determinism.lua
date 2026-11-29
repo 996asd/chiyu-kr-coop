@@ -478,6 +478,8 @@ local function install_entity_db_hooks(hooks)
     local E = require("entity_db")
     if not E then return end
     local trace_ents = (os.getenv("KR_MP_TRACE_ENTITIES") == "1")
+    local trace_from = tonumber(os.getenv("KR_MP_TRACE_TICK_FROM") or "290") or 290
+    local trace_to = tonumber(os.getenv("KR_MP_TRACE_TICK_TO") or "400") or 400
 
     hooks.wrap_once(E, "create_entity", "det_edb", function(orig_create_entity)
         return function(self_e, t)
@@ -494,19 +496,24 @@ local function install_entity_db_hooks(hooks)
                     out._kr_mp_local = true
                 end
                 if trace_ents and hooks.active_store and hooks.boot then
-                    hooks.boot:log("TRACE_ENT [LOCAL] tick=%d mode=%s tpl=%s id=%s last_id=%s sim_d=%d loc_d=%d",
-                        hooks.active_store.tick or 0, hooks.replay and hooks.replay:get_mode() or "?",
-                        tostring(out and out.template_name or t), tostring(out and out.id),
-                        tostring(self_e.last_id), hooks.sim_exec_depth, hooks.local_entity_depth)
+                    local tk = hooks.active_store.tick or 0
+                    if tk >= trace_from and tk <= trace_to then
+                        hooks.boot:log("TRACE_ENT [LOCAL] tick=%d tpl=%s id=%s last_id=%s sim_d=%d loc_d=%d",
+                            tk, tostring(out and out.template_name or t), tostring(out and out.id),
+                            tostring(self_e.last_id), hooks.sim_exec_depth, hooks.local_entity_depth)
+                    end
                 end
                 return out
             end
             local out = orig_create_entity(self_e, t)
-            if trace_ents and hooks.active_store and hooks.boot and (hooks.active_store.tick or 0) >= 290 and (hooks.active_store.tick or 0) <= 400 then
-                hooks.boot:log("TRACE_ENT [SIM]   tick=%d mode=%s tpl=%s id=%s last_id=%s sim_d=%d loc_d=%d",
-                    hooks.active_store.tick or 0, hooks.replay and hooks.replay:get_mode() or "?",
-                    tostring(out and out.template_name or t), tostring(out and out.id),
-                    tostring(self_e.last_id), hooks.sim_exec_depth, hooks.local_entity_depth)
+            if trace_ents and hooks.active_store and hooks.boot then
+                local tk = hooks.active_store.tick or 0
+                if tk >= trace_from and tk <= trace_to then
+                    hooks.boot:log("TRACE_ENT [SIM]   tick=%d tpl=%s id=%s last_id=%s ps=%s timed=%s tween=%s",
+                        tk, tostring(out and out.template_name or t), tostring(out and out.id),
+                        tostring(self_e.last_id), tostring(out and out.particle_system ~= nil),
+                        tostring(out and out.timed ~= nil), tostring(out and out.tween ~= nil))
+                end
             end
             return out
         end

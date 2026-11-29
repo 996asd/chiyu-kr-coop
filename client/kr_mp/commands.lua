@@ -11,6 +11,8 @@ local commands = {
     orig_power_fire = {}, -- [1|2|3] = orig function
     orig_hero_ult_fire = nil, -- HeroUltimateButton.fire (FL 8.2.0 "a"/"s" slots)
     orig_c_swap_tower = nil,
+    on_tower_power_upgraded = nil, -- Optional pure-UI hook notified after TW_POWER applies
+    on_reset = nil,                -- Optional pure-UI hook notified when command queue resets
     coop = nil,
     lockstep = nil,
 }
@@ -42,6 +44,9 @@ function commands:reset()
     self.pending_by_tick = {}
     self.seq = 0
     self.executing = false
+    if self.on_reset then
+        pcall(self.on_reset)
+    end
 end
 
 function commands:enqueue(target_tick, cmd)
@@ -154,6 +159,9 @@ function HANDLERS.TW_POWER(ctx, cmd)
         e.tower.show_rally = true
     end
     signal.emit("tower-power-upgraded", e, power)
+    if commands.on_tower_power_upgraded then
+        pcall(commands.on_tower_power_upgraded, e, cmd.arg, power, ctx.pid)
+    end
 end
 
 function HANDLERS.TW_RALLY(ctx, cmd)

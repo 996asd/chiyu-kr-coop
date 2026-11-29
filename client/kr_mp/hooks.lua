@@ -61,6 +61,7 @@ local hooks = {
     sso_ref = nil,
     sso_mutation_gen = 0,
     entity_ids = {},
+    entity_id_set = {},
     co_seq = setmetatable({}, { __mode = "k" }),
     co_counter = 0,
     sim_exec_depth = 0,
@@ -134,21 +135,46 @@ function hooks.wrap_local_ui(tbl, method_name)
     end)
 end
 
-function hooks:add_entity_id(id)
-    if type(id) ~= "number" then return end
-    local ids = self.entity_ids
-    local n = #ids
-    if n == 0 or id > ids[n] then
-        ids[n + 1] = id
-    else
-        ids[n + 1] = id
-        table.sort(ids)
+function hooks:reset_entity_ids(entities)
+    local out = {}
+    local set = {}
+    if type(entities) == "table" then
+        local n = 0
+        for id in self.orig_pairs(entities) do
+            if type(id) == "number" and id == id and not set[id] then
+                set[id] = true
+                n = n + 1
+                out[n] = id
+            end
+        end
+        table.sort(out)
     end
+    self.entity_ids = out
+    self.entity_id_set = set
+end
+
+function hooks:add_entity_id(id)
+    if type(id) ~= "number" or id ~= id then return end
+    local set = self.entity_id_set
+    if not set then
+        set = {}
+        self.entity_id_set = set
+    end
+    if set[id] then return end
+    set[id] = true
+    local ids = self.entity_ids
+    local i = #ids
+    while i > 0 and ids[i] > id do
+        ids[i + 1] = ids[i]
+        i = i - 1
+    end
+    ids[i + 1] = id
 end
 
 function hooks:compact_entity_ids(entities)
     local ids = self.entity_ids
     local out = {}
+    local set = {}
     local j = 0
     local prev = nil
     for i = 1, #ids do
@@ -156,10 +182,12 @@ function hooks:compact_entity_ids(entities)
         if id ~= prev and entities[id] ~= nil then
             j = j + 1
             out[j] = id
+            set[id] = true
             prev = id
         end
     end
     self.entity_ids = out
+    self.entity_id_set = set
 end
 
 function hooks:is_mp_active()

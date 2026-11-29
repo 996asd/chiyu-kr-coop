@@ -698,6 +698,30 @@ function lockstep:on_tick_end(store)
                 self:log("!!! BLACKBOX HASH DIFF AT TICK %d !!! replay=%s report=%s", tick, snap.hash, exp_h)
                 self:log("  REPLAY SNAP: %s", self.pending_hash_snap)
                 self:log("  REPLAY ENTS: %s", tostring(self.local_hash_diags[tick] or ""))
+                if os.getenv("KR_MP_TRACE_ENTITIES") == "1" and store and store.entities then
+                    local nc_list = {}
+                    for eid, ee in pairs(store.entities) do
+                        if type(eid) == "number" and eid < 100000000 and ee and not ee._kr_mp_local then
+                            local is_c = ee.enemy or ee.soldier or ee.hero or ee.tower or ee.bullet or ee.modifier or ee.health
+                            if not is_c and not ee.particle_system then
+                                nc_list[#nc_list + 1] = { id = eid, e = ee }
+                            end
+                        end
+                    end
+                    table.sort(nc_list, function(a, b) return a.id < b.id end)
+                    local parts = {}
+                    for i = 1, #nc_list do
+                        local item = nc_list[i]
+                        local ee = item.e
+                        if item.id > 200 or ee.timed or ee.tween or ee.aura or ee.main_script then
+                            parts[#parts + 1] = string.format("#%d:%s(t=%s,tw=%s,a=%s,ms=%s)",
+                                item.id, tostring(ee.template_name),
+                                ee.timed and "1" or "0", ee.tween and "1" or "0",
+                                ee.aura and "1" or "0", ee.main_script and "1" or "0")
+                        end
+                    end
+                    self:log("  REPLAY NC_ALL (%d total, %d dynamic): %s", #nc_list, #parts, table.concat(parts, " "))
+                end
             end
         end
 

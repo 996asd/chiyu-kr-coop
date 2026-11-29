@@ -22,6 +22,32 @@ local function install_sim_field_guards(hooks, game_gui)
         end)
     end
 
+    -- Suppress top-left "新敌人!" / notification badge queue during Co-op / Replay so it never
+    -- clutters the battlefield or steals clicks (NotificationView popups are already disabled in Co-op).
+    hooks.wrap_once(game_gui, "queue_notification_icon", "gui_guard", function(orig_qni)
+        return function(self_gui, id, force)
+            if hooks:is_sync_active() then
+                return
+            end
+            return orig_qni(self_gui, id, force)
+        end
+    end)
+
+    if NotificationQueue then
+        hooks.wrap_once(NotificationQueue, "add", "gui_guard", function(orig_nq_add)
+            return function(self_nq, id, force)
+                if hooks:is_sync_active() then
+                    return
+                end
+                return orig_nq_add(self_nq, id, force)
+            end
+        end)
+    end
+
+    if hooks:is_sync_active() and game_gui.hud_noti_queue and game_gui.hud_noti_queue.remove_children then
+        pcall(game_gui.hud_noti_queue.remove_children, game_gui.hud_noti_queue)
+    end
+
     -- Preserve e.trigger_deselect across select_entity / PickView:update (prevents ray-tower lock DESYNC)
     hooks.wrap_once(game_gui, "select_entity", "td_sel", function(orig_sel_ent)
         return function(self_gui, e, ...)
