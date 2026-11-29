@@ -47,8 +47,9 @@ kr-mp-mod/
 │       ├── state_hash.lua      # 每 30 帧 32-bit FNV-1a 状态哈希（金币/血量/波次/PRNG/实体）
 │       ├── hooks.lua           # Hook 总协调器与弱表注册器（hooks.wrap_once / hooks.wrap_local_ui / 本地实体隔离判定）
 │       ├── hooks_determinism.lua # 确定性 pairs/filter/协程、SSO 空间网格、双 ID 空间、A*缓存绕过、跳过漫画、存档快照
-│       ├── hooks_sim.lua       # sim.init/update/do_tick 锁步驱动、main_script 隔离排序、医疗包确定性、game 生命周期
-│       ├── hooks_gui_actions.lua # 战斗操作拦截（技能/英雄/援军拖拽/建塔升级/换塔/打点/出怪/快捷键）
+│       ├── hooks_sim_compat.lua  # FL 8.2.0 兼容垫片（模板快照还原/视觉渲染隔离/医疗包/G5援军拖拽/战桌快退防护）
+│       ├── hooks_sim.lua         # sim.init/update/do_tick 锁步驱动、main_script 隔离排序、game 生命周期
+│       ├── hooks_gui_actions.lua # 战斗操作拦截（技能/英雄/援军拖拽/表驱动塔菜单升级/换塔/打点/出怪/快捷键）
 │       ├── hooks_gui_guards.lua  # UI 到仿真泄露隔离（trigger_deselect/menu_shown/PauseView/DragEntityView 保护）
 │       ├── commands.lua        # 表驱动指令队列与执行器（HANDLERS[op]，含单点价格/坐标量化）
 │       ├── lockstep.lua        # 60Hz 帧同步状态机（LOAD_DONE 屏障、1x/2x 倍速、对称 DESYNC_DIAG）
@@ -59,7 +60,8 @@ kr-mp-mod/
 │       ├── stage_flow.lua      # 战后自动下一关、原地重开与双人表决流转器
 │       ├── catalog.lua         # FL 8.2.0 完整中文目录（201 关 + 105 英雄 + 59 座防御塔）
 │       ├── fonts.lua           # 复用内置 HarmonyOS_Sans_SC.ttf 的字号缓存器
-│       ├── ui_assets.lua       # 皇家战桌铁皮羊皮纸/木纹/蜡封/缩略图/声波等复用 UI 组件库
+│       ├── ui_sprites.lua      # 战桌主题、坐标缩放、音效、FL 8.2.0 原生英雄/塔/关卡图集懒加载与 GPU 渐变底层
+│       ├── ui_assets.lua       # 皇家战桌铁皮羊皮纸/木纹/蜡封/按钮/卡片/声波等复用 UI 组件库（聚合导出 ui_sprites）
 │       ├── lobby_ui.lua        # 联机大厅核心状态机、房间消息路由（MSG_HANDLERS）、开局与不断线返回战桌
 │       ├── lobby_net.lua       # 局域网/樱花/公网连接动作、自动重连定时器与表驱动传输事件分发
 │       ├── lobby_prefs.lua     # 偏好与上次房间配置持久化、直连/公网重连会话、樱花电信/移动线路切换与剪贴板工具

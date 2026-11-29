@@ -1,388 +1,10 @@
 -- KR-MP Simulation & Game Lifecycle Hooks
--- Manages canonical 16:9 visible_coords, visual system isolation, deterministic main_script
--- ordering, medical kit sync, 60Hz lockstep stepping, and game init/update/destroy lifecycle.
+-- Manages 60Hz lockstep stepping, deterministic main_script isolation/sorting, and game lifecycle.
 local prng = require("kr_mp.prng")
 local commands = require("kr_mp.commands")
+local compat = require("kr_mp.hooks_sim_compat")
 
 local M = {}
-
-local function canonicalize_visible_coords(store)
-    if not store then return end
-    local ref_w = REF_W or 1024
-    local ref_h = REF_H or 768
-    local canon_w = ref_h * 16 / 9
-    local panext = store.level and store.level.pan_extension
-    store.visible_coords = {
-        top = (panext and panext.top or 0) + ref_h,
-        bottom = (panext and panext.bottom or 0),
-        left = (ref_w - canon_w) / 2,
-        right = ref_w + (canon_w - ref_w) / 2,
-    }
-end
-
-local clean_tpl_backups = nil
-
-local MAGE_BRILLIANCE_BULLETS = { "bolt_1", "bolt_2", "bolt_3", "bolt_archmage", "bolt_necromancer" }
-
-local function snapshot_clean_templates(hooks, E)
-    if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
-    local bk = {
-        _entities_ref = E.entities,
-        mage_bullets = {},
-        ashbite = {},
-        cfg_bullets = {},
-    }
-    for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
-        local t = E:get_template(bn)
-        if t and t.bullet then
-            bk.mage_bullets[bn] = {
-                min = t.bullet._orig_damage_min or t.bullet.damage_min,
-                max = t.bullet._orig_damage_max or t.bullet.damage_max,
-            }
-        end
-    end
-    local ba = E:get_template("bullet_ashbite")
-    if ba and ba.bullet then
-        bk.ashbite.bullet_mod = ba.bullet.mod
-        bk.ashbite.has_bullet = true
-    end
-    local aa = E:get_template("aura_ashbite_skill_a")
-    if aa and aa.aura then
-        bk.ashbite.aura_mod = aa.aura.mod
-        bk.ashbite.has_aura = true
-    end
-    local ma = E:get_template("mod_ashbite_skill_b_burn")
-    if ma and ma.dps then
-        bk.ashbite.armor_sunder = ma.dps.armor_sunder
-        bk.ashbite.has_mod = true
-    end
-    for name, t in hooks.orig_pairs(E.entities) do
-        if type(t) == "table" and type(t.bullet) == "table"
-            and (t.bullet.damage_min_config ~= nil or t.bullet.damage_max_config ~= nil) then
-            bk.cfg_bullets[name] = {
-                min = t.bullet.damage_min,
-                max = t.bullet.damage_max,
-            }
-        end
-    end
-    clean_tpl_backups = bk
-end
-
--- Restore pristine shared template fields before sim:init so cross-match in-place mutations
--- (mage_brilliance, hero_ashbite talents, get_info bullets) never leak across matches/restarts,
--- while never overwriting upgrades or pre-built mage towers applied during orig_init.
-local function reset_dirty_templates(hooks, E)
-    if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
-    if not clean_tpl_backups or clean_tpl_backups._entities_ref ~= E.entities then
-        snapshot_clean_templates(hooks, E)
-    end
-    if not clean_tpl_backups then return end
-    for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
-        local t = E:get_template(bn)
-        local bk = clean_tpl_backups.mage_bullets[bn]
-        if t and t.bullet and bk then
-            t.bullet.damage_min = bk.min
-            t.bullet.damage_max = bk.max
-            t.bullet._orig_damage_min = bk.min
-            t.bullet._orig_damage_max = bk.max
-        end
-    end
-    if clean_tpl_backups.ashbite.has_bullet then
-        local ba = E:get_template("bullet_ashbite")
-        if ba and ba.bullet then ba.bullet.mod = clean_tpl_backups.ashbite.bullet_mod end
-    end
-    if clean_tpl_backups.ashbite.has_aura then
-        local aa = E:get_template("aura_ashbite_skill_a")
-        if aa and aa.aura then aa.aura.mod = clean_tpl_backups.ashbite.aura_mod end
-    end
-    if clean_tpl_backups.ashbite.has_mod then
-        local ma = E:get_template("mod_ashbite_skill_b_burn")
-        if ma and ma.dps then ma.dps.armor_sunder = clean_tpl_backups.ashbite.armor_sunder end
-    end
-    for name, bk in hooks.orig_pairs(clean_tpl_backups.cfg_bullets) do
-        local t = E:get_template(name)
-        if t and t.bullet then
-            t.bullet.damage_min = bk.min
-            t.bullet.damage_max = bk.max
-        end
-    end
-end
-
--- Dedicated deterministic wrapper for sys.render:
--- 1) on_insert uses sim PRNG for non-local entities (so s.random_ts stays 100% synced), visual PRNG for local ones.
--- 2) prepare_frame runs at render FPS and must NEVER mutate simulation-read sprite fields (runs/frame_idx/sync_flag/hidden).
-local function wrap_render_system(hooks, S_sys, E)
-    local rsys = S_sys and S_sys.render
-    if not rsys then return end
-    hooks.wrap_once(rsys, "on_insert", "det_render", function(orig_ins)
-        return function(self_r, entity, store)
-            local is_loc = not entity or entity._kr_mp_local or hooks.is_isolated_main_script_entity(entity)
-            if is_loc then
-                hooks.local_entity_depth = hooks.local_entity_depth + 1
-                prng:enter_visual()
-                local ok_r, res_r = pcall(orig_ins, self_r, entity, store)
-                prng:exit_visual()
-                hooks.local_entity_depth = hooks.local_entity_depth - 1
-                if not ok_r then error(res_r) end
-                return res_r
-            end
-            return orig_ins(self_r, entity, store)
-        end
-    end)
-
-    hooks.wrap_once(rsys, "prepare_frame", "det_render", function(orig_pf)
-        return function(self_r, dt, ts, store)
-            if not (hooks:is_sync_active() and store and store.entities) then
-                return orig_pf(self_r, dt, ts, store)
-            end
-            local saved = nil
-            local sn = 0
-            for id, e in hooks.orig_pairs(store.entities) do
-                if type(id) == "number" and id < hooks.LOCAL_ID_BASE and e and not e._kr_mp_local and e.render and e.render.sprites then
-                    local sprites = e.render.sprites
-                    for i = 1, #sprites do
-                        local s = sprites[i]
-                        if s and s._render_frame_name == nil then
-                            if not saved then saved = {} end
-                            sn = sn + 1
-                            saved[sn] = {
-                                s = s,
-                                runs = s.runs,
-                                frame_idx = s.frame_idx,
-                                sync_flag = s.sync_flag,
-                                hidden = s.hidden,
-                                anim_missing = s._animation_missing,
-                                state_ts = s._render_state_ts,
-                                frame_name = s.frame_name,
-                            }
-                        end
-                    end
-                end
-            end
-            local ok_p, err_p = pcall(orig_pf, self_r, dt, ts, store)
-            if saved then
-                for i = 1, sn do
-                    local r = saved[i]
-                    local s = r.s
-                    s.runs = r.runs
-                    s.frame_idx = r.frame_idx
-                    s.sync_flag = r.sync_flag
-                    s.hidden = r.hidden
-                    s._animation_missing = r.anim_missing
-                    s._render_state_ts = r.state_ts
-                    s._render_frame_name = nil
-                    s.frame_name = r.frame_name
-                end
-            end
-            if not ok_p then error(err_p) end
-        end
-    end)
-end
-
-local function wrap_visual_systems(hooks, S_sys)
-    local cb_names = {
-        "on_insert", "on_remove", "on_insert_unconditional", "on_remove_unconditional",
-        "on_queue", "on_dequeue", "on_render_update", "prepare_frame",
-    }
-    for sname, _ in hooks.orig_pairs(hooks.VISUAL_SYSTEMS) do
-        local sys = S_sys[sname]
-        if sys then
-            for _, fn_name in ipairs(cb_names) do
-                hooks.wrap_once(sys, fn_name, "vis_sys", function(orig_fn)
-                    return function(...)
-                        hooks.local_entity_depth = hooks.local_entity_depth + 1
-                        prng:enter_visual()
-                        local ok_v, a, b = pcall(orig_fn, ...)
-                        prng:exit_visual()
-                        hooks.local_entity_depth = hooks.local_entity_depth - 1
-                        if not ok_v then error(a) end
-                        return a, b
-                    end
-                end)
-            end
-        end
-    end
-end
-
-local function wrap_medical_kit(hooks, E)
-    local med_tpl = E and E.entities and E.entities["controller_item_medical_kit"]
-    if not med_tpl or not med_tpl.main_script then return end
-    hooks.wrap_once(med_tpl.main_script, "insert", "med_kit", function(orig_med_ins)
-        return function(this_m, st_m)
-            if hooks:is_sync_active() and st_m then
-                local hcnt = tonumber(this_m.hearts) or 3
-                st_m.lives = (st_m.lives or 0) + hcnt
-                local saved_hearts = this_m.hearts
-                this_m.hearts = 0
-                local ok_m, res_m = pcall(orig_med_ins, this_m, st_m)
-                this_m.hearts = saved_hearts
-                if not ok_m then error(res_m) end
-                return res_m
-            end
-            return orig_med_ins(this_m, st_m)
-        end
-    end)
-end
-
-local function wrap_g5_reinforcements(hooks, E)
-    local g5_tpl = E and E.entities and E.entities["power_reinforcements_control_g5"]
-    if not g5_tpl or not g5_tpl.main_script then return end
-    hooks.wrap_once(g5_tpl.main_script, "insert", "g5_reinf_br", function(orig_g5_ins)
-        return function(this_g5, st_g5, script_g5)
-            local br = hooks:is_mp_active() and hooks.coop.max_tech
-                and (this_g5._mp_g5_branch or hooks.coop:get_active_g5_branch()) or nil
-            if br == "dark" or br == "royal" then
-                local saved_re1 = E.entities["re_current_1"]
-                local saved_re2 = E.entities["re_current_2"]
-                local ok_g, res_g = hooks.coop:with_g5_branch(br, function()
-                    if br == "dark" then
-                        local t_sa = E:get_template("soldier_reinforcement_shadow_archer_01")
-                        if t_sa then E:set_template("re_current_1", t_sa) end
-                    else
-                        local t_rm1 = E:get_template("soldier_reinforcement_rebel_militia_01")
-                        local t_rm2 = E:get_template("soldier_reinforcement_rebel_militia_02")
-                        if t_rm1 then E:set_template("re_current_1", t_rm1) end
-                        if t_rm2 then E:set_template("re_current_2", t_rm2) end
-                    end
-                    return orig_g5_ins(this_g5, st_g5, script_g5)
-                end)
-                if saved_re1 then E.entities["re_current_1"] = saved_re1 end
-                if saved_re2 then E.entities["re_current_2"] = saved_re2 end
-                if not ok_g then error(res_g) end
-                return res_g
-            end
-            return orig_g5_ins(this_g5, st_g5, script_g5)
-        end
-    end)
-end
-
--- Universal G1-G4 draggable reinforcements: FL 8.2.0 only gives G5/G6 reinforcements `nav_grid`,
--- `squad_id`, and `nav_rally.new` rally handling. Granting canonical `nav_grid` + deterministic
--- `squad_id` on insert and handling `nav_rally.new` via SU makes ALL G1..G6 squads draggable.
-local function preserve_tower_swap_owner(st, e)
-    if not (st and e and e.tower and not e._kr_mp_local and not e._mp_owner) then return end
-    local dom = st._dominant_entity
-    if not dom or type(dom.template_name) ~= "string" then return end
-    local dname = dom.template_name
-    if dname == "controller_tower_swap" or dname == "controller_tower_swap_overseer" then
-        local t1, t2 = dom.tower_1, dom.tower_2
-        local hid = e.tower.holder_id
-        if t1 and t2 and t1.tower and t2.tower and hid ~= nil then
-            if hid == t2.tower.holder_id and t1._mp_owner and e.tower.type ~= "holder" then
-                e._mp_owner = t1._mp_owner
-            elseif hid == t1.tower.holder_id and t2._mp_owner and e.tower.type ~= "holder" then
-                e._mp_owner = t2._mp_owner
-            end
-        end
-    elseif dname == "royal_archers_tower_combination_controller" then
-        local t1 = dom.tower_1
-        if t1 and t1._mp_owner and e.tower.type ~= "holder" then
-            e._mp_owner = t1._mp_owner
-        end
-    end
-end
-
-local function ensure_draggable_reinforcement(store, e, E)
-    if not (e and not e._kr_mp_local and e.reinforcement and e.soldier and e.nav_rally) then
-        return
-    end
-    if not e.nav_grid then
-        local ng = E and E.clone_c and E:clone_c("nav_grid") or nil
-        if ng then
-            e.nav_grid = ng
-        else
-            local ok_b, bit_mod = pcall(require, "bit")
-            local tmask = (ok_b and bit_mod and bit_mod.bor)
-                and bit_mod.bor(TERRAIN_LAND or 1, TERRAIN_ICE or 4)
-                or ((TERRAIN_LAND or 1) + (TERRAIN_ICE or 4))
-            e.nav_grid = {
-                valid_terrains = tmask,
-                valid_terrains_dest = tmask,
-                waypoints = {},
-                ignore_waypoints = nil,
-            }
-        end
-        e._kr_mp_reinf_drag = true
-        if e.sound_events and not e.sound_events.change_rally_point and e.sound_events.insert then
-            e.sound_events.change_rally_point = e.sound_events.insert
-        end
-    end
-    if not e.reinforcement.squad_id and store then
-        if store._kr_mp_active_reinf_squad_id then
-            e.reinforcement.squad_id = store._kr_mp_active_reinf_squad_id
-        else
-            local c = e.nav_rally.center or e.pos
-            local key = string.format("%d:%d:%d",
-                store.tick or 0,
-                math.floor(((c and c.x) or 0) * 100 + 0.5),
-                math.floor(((c and c.y) or 0) * 100 + 0.5))
-            if store._kr_mp_reinf_squad_key ~= key then
-                store._kr_mp_reinf_squad_seq = (store._kr_mp_reinf_squad_seq or 0) + 1
-                store._kr_mp_reinf_squad_key = key
-                store._kr_mp_reinf_squad_cur = 90000000 + store._kr_mp_reinf_squad_seq
-            end
-            e.reinforcement.squad_id = store._kr_mp_reinf_squad_cur
-        end
-    end
-end
-
-local function handle_augmented_reinf_rally(SU_mod, store, this)
-    if not (this and this._kr_mp_reinf_drag and this.nav_rally and this.nav_rally.new and this.nav_grid) then
-        return false
-    end
-    if this.health and this.health.dead then
-        this.nav_rally.new = false
-        return false
-    end
-    while this.nav_rally.new do
-        if this.health and this.health.dead then
-            this.nav_rally.new = false
-            return true
-        end
-        if this.reinforcement and this.reinforcement.duration
-            and (store.tick_ts - (this.reinforcement.ts or 0) > this.reinforcement.duration) then
-            this.nav_rally.new = false
-            return true
-        end
-        if SU_mod.y_hero_new_rally(store, this) then
-            return true
-        end
-    end
-    return true
-end
-
-local function wrap_reinf_drag_script_utils(hooks)
-    local orig_pairs = hooks.orig_pairs
-    for mod_name, SU_mod in orig_pairs(package.loaded) do
-        if type(mod_name) == "string" and mod_name:find("^script_utils")
-            and type(SU_mod) == "table" and type(SU_mod.y_hero_new_rally) == "function" then
-            hooks.wrap_once(SU_mod, "y_soldier_melee_block_and_attacks", "reinf_drag", function(orig_melee)
-                return function(store, this, ...)
-                    if handle_augmented_reinf_rally(SU_mod, store, this) then
-                        return true
-                    end
-                    return orig_melee(store, this, ...)
-                end
-            end)
-            hooks.wrap_once(SU_mod, "y_soldier_ranged_attacks", "reinf_drag", function(orig_ranged)
-                return function(store, this, ...)
-                    if handle_augmented_reinf_rally(SU_mod, store, this) then
-                        return true
-                    end
-                    return orig_ranged(store, this, ...)
-                end
-            end)
-            hooks.wrap_once(SU_mod, "soldier_go_back_step", "reinf_drag", function(orig_back)
-                return function(store, this, ...)
-                    if handle_augmented_reinf_rally(SU_mod, store, this) then
-                        return true
-                    end
-                    return orig_back(store, this, ...)
-                end
-            end)
-        end
-    end
-end
 
 local function wrap_sim_skip_local_systems(hooks, S_sys)
     local sim_skip_sys = { "sso_post", "events", "count_groups", "game_upgrades", "game_upgrades_6", "health" }
@@ -477,6 +99,76 @@ local function sort_ms_array_by_id(orig_pairs, arr, idx_map, cnt)
     end
 end
 
+local function step_ms_coro_entity(hooks, log_ms, st, mp_on, e, force_local)
+    local s = e and e.main_script
+    if not s or not s.update then return end
+    local is_loc = force_local or e._kr_mp_local or hooks.is_isolated_main_script_entity(e)
+    if is_loc then
+        hooks.local_entity_depth = hooks.local_entity_depth + 1
+        prng:enter_visual()
+    end
+    if not s.co and s.runs ~= 0 then
+        s.runs = s.runs - 1
+        s.co = coroutine.create(s.update)
+    end
+    if s.co then
+        local prev_dom = st._dominant_entity
+        st._dominant_entity = e
+        local co = s.co
+        local gold_before = (mp_on and not is_loc) and (st.player_gold or 0) or 0
+        local success, err = coroutine.resume(co, e, st, s)
+        if mp_on and not is_loc then
+            local gdelta = (st.player_gold or 0) - gold_before
+            if gdelta ~= 0 then
+                hooks.coop:on_system_gold_delta(st, gdelta, e._mp_actor or e._mp_owner or 1)
+            end
+        end
+        if (not success and s.co == co) or coroutine.status(co) == "dead" then
+            if s.co == co then s.co = nil end
+        end
+        if not success and err ~= nil and err ~= "cannot resume dead coroutine" then
+            log_ms.error("Error running coro: %s", debug.traceback(co, tostring(err)))
+            if s.on_error then
+                st._dominant_entity = e
+                local cleaned, cleanup_err = pcall(s.on_error, e, st, s)
+                if not cleaned then
+                    log_ms.error("Error cleaning up %s: %s", tostring(e.template_name), tostring(cleanup_err))
+                end
+            end
+        end
+        st._dominant_entity = prev_dom
+    end
+    if is_loc then
+        prng:exit_visual()
+        hooks.local_entity_depth = hooks.local_entity_depth - 1
+    end
+end
+
+local function step_ms_direct_entity(hooks, st, mp_on, e, force_local)
+    local s = e and e.main_script
+    if not s or not s.update then return end
+    local is_loc = force_local or e._kr_mp_local or hooks.is_isolated_main_script_entity(e)
+    if is_loc then
+        hooks.local_entity_depth = hooks.local_entity_depth + 1
+        prng:enter_visual()
+    end
+    local prev_dom = st._dominant_entity
+    st._dominant_entity = e
+    local gold_before = (mp_on and not is_loc) and (st.player_gold or 0) or 0
+    s.update(e, st, s)
+    if mp_on and not is_loc then
+        local gdelta = (st.player_gold or 0) - gold_before
+        if gdelta ~= 0 then
+            hooks.coop:on_system_gold_delta(st, gdelta, e._mp_actor or e._mp_owner or 1)
+        end
+    end
+    st._dominant_entity = prev_dom
+    if is_loc then
+        prng:exit_visual()
+        hooks.local_entity_depth = hooks.local_entity_depth - 1
+    end
+end
+
 -- Wrap sys.main_script so local UI/particle emitters never enter swap-remove sim arrays,
 -- and pure simulation main_script entities always execute in canonical ascending e.id order.
 local function wrap_main_script_system(hooks, S_sys, E)
@@ -540,77 +232,6 @@ local function wrap_main_script_system(hooks, S_sys, E)
         return function(self_ms, dt, ts, st)
             local mp_on = hooks:is_mp_active()
             local sync_on = hooks:is_sync_active()
-
-            local function step_coro_entity(e, force_local)
-                local s = e and e.main_script
-                if not s or not s.update then return end
-                local is_loc = force_local or e._kr_mp_local or hooks.is_isolated_main_script_entity(e)
-                if is_loc then
-                    hooks.local_entity_depth = hooks.local_entity_depth + 1
-                    prng:enter_visual()
-                end
-                if not s.co and s.runs ~= 0 then
-                    s.runs = s.runs - 1
-                    s.co = coroutine.create(s.update)
-                end
-                if s.co then
-                    local prev_dom = st._dominant_entity
-                    st._dominant_entity = e
-                    local co = s.co
-                    local gold_before = (mp_on and not is_loc) and (st.player_gold or 0) or 0
-                    local success, err = coroutine.resume(co, e, st, s)
-                    if mp_on and not is_loc then
-                        local gdelta = (st.player_gold or 0) - gold_before
-                        if gdelta ~= 0 then
-                            hooks.coop:on_system_gold_delta(st, gdelta, e._mp_actor or e._mp_owner or 1)
-                        end
-                    end
-                    if (not success and s.co == co) or coroutine.status(co) == "dead" then
-                        if s.co == co then s.co = nil end
-                    end
-                    if not success and err ~= nil and err ~= "cannot resume dead coroutine" then
-                        log_ms.error("Error running coro: %s", debug.traceback(co, tostring(err)))
-                        if s.on_error then
-                            st._dominant_entity = e
-                            local cleaned, cleanup_err = pcall(s.on_error, e, st, s)
-                            if not cleaned then
-                                log_ms.error("Error cleaning up %s: %s", tostring(e.template_name), tostring(cleanup_err))
-                            end
-                        end
-                    end
-                    st._dominant_entity = prev_dom
-                end
-                if is_loc then
-                    prng:exit_visual()
-                    hooks.local_entity_depth = hooks.local_entity_depth - 1
-                end
-            end
-
-            local function step_direct_entity(e, force_local)
-                local s = e and e.main_script
-                if not s or not s.update then return end
-                local is_loc = force_local or e._kr_mp_local or hooks.is_isolated_main_script_entity(e)
-                if is_loc then
-                    hooks.local_entity_depth = hooks.local_entity_depth + 1
-                    prng:enter_visual()
-                end
-                local prev_dom = st._dominant_entity
-                st._dominant_entity = e
-                local gold_before = (mp_on and not is_loc) and (st.player_gold or 0) or 0
-                s.update(e, st, s)
-                if mp_on and not is_loc then
-                    local gdelta = (st.player_gold or 0) - gold_before
-                    if gdelta ~= 0 then
-                        hooks.coop:on_system_gold_delta(st, gdelta, e._mp_actor or e._mp_owner or 1)
-                    end
-                end
-                st._dominant_entity = prev_dom
-                if is_loc then
-                    prng:exit_visual()
-                    hooks.local_entity_depth = hooks.local_entity_depth - 1
-                end
-            end
-
             if st.entities_with_main_script_on_update then
                 local cnt = st.entities_with_main_script_on_update_count or #st.entities_with_main_script_on_update
                 if sync_on and st._kr_mp_ms_dirty then
@@ -619,7 +240,7 @@ local function wrap_main_script_system(hooks, S_sys, E)
                 end
                 for i = 1, cnt do
                     local e = st.entities_with_main_script_on_update[i]
-                    if e then step_coro_entity(e, false) end
+                    if e then step_ms_coro_entity(hooks, log_ms, st, mp_on, e, false) end
                 end
                 local list1 = st.entities_with_main_script_on_update1
                 if list1 then
@@ -630,7 +251,7 @@ local function wrap_main_script_system(hooks, S_sys, E)
                     end
                     for i = 1, cnt1 do
                         local e = list1[i]
-                        if e then step_direct_entity(e, false) end
+                        if e then step_ms_direct_entity(hooks, st, mp_on, e, false) end
                     end
                 end
                 -- Run isolated local UI controllers & visual-particle scripts AFTER all sim scripts
@@ -638,19 +259,19 @@ local function wrap_main_script_system(hooks, S_sys, E)
                 if loc_list then
                     for i = 1, (st._kr_mp_local_ms_count or 0) do
                         local e = loc_list[i]
-                        if e then step_coro_entity(e, true) end
+                        if e then step_ms_coro_entity(hooks, log_ms, st, mp_on, e, true) end
                     end
                 end
                 local loc_list1 = st._kr_mp_local_ms_list1
                 if loc_list1 then
                     for i = 1, (st._kr_mp_local_ms_count1 or 0) do
                         local e = loc_list1[i]
-                        if e then step_direct_entity(e, true) end
+                        if e then step_ms_direct_entity(hooks, st, mp_on, e, true) end
                     end
                 end
             else
                 for _, e in E:filter_iter(st.entities, "main_script") do
-                    step_coro_entity(e, false)
+                    step_ms_coro_entity(hooks, log_ms, st, mp_on, e, false)
                 end
             end
         end
@@ -761,14 +382,8 @@ local function step_replay_update(hooks, self_sim, d, dt, km)
     return false
 end
 
-function M.install_simulation(hooks)
-    local sim = require("simulation")
-    if not sim then return end
-
-    local km = require("klua.macros")
-    local E = require("entity_db")
-
-    local installed = hooks.wrap_once(sim, "init", "sim_core", function(orig_init)
+local function install_sim_init_hook(hooks, sim, E)
+    return hooks.wrap_once(sim, "init", "sim_core", function(orig_init)
         return function(self_sim, store, system_names)
             hooks:ensure_game_and_gui_hooks()
             hooks.boot:log("sim:init called (level=%s, mode=%s, diff=%s)",
@@ -801,24 +416,24 @@ function M.install_simulation(hooks)
                 hooks.wrap_once(E, "load", "tpl_clean_snap", function(orig_eload)
                     return function(self_e, ...)
                         local res = orig_eload(self_e, ...)
-                        snapshot_clean_templates(hooks, self_e)
+                        compat.snapshot_clean_templates(hooks, self_e)
                         return res
                     end
                 end)
             end
 
             if hooks:is_sync_active() then
-                canonicalize_visible_coords(store)
-                reset_dirty_templates(hooks, E)
+                compat.canonicalize_visible_coords(store)
+                compat.reset_dirty_templates(hooks, E)
             end
 
             local S_sys = require("systems")
-            wrap_visual_systems(hooks, S_sys)
-            wrap_render_system(hooks, S_sys, E)
+            compat.wrap_visual_systems(hooks, S_sys)
+            compat.wrap_render_system(hooks, S_sys, E)
             hooks.wrap_local_ui(self_sim, "prepare_render")
-            wrap_medical_kit(hooks, E)
-            wrap_g5_reinforcements(hooks, E)
-            wrap_reinf_drag_script_utils(hooks)
+            compat.wrap_medical_kit(hooks, E)
+            compat.wrap_g5_reinforcements(hooks, E)
+            compat.wrap_reinf_drag_script_utils(hooks)
             wrap_sim_skip_local_systems(hooks, S_sys)
             wrap_main_script_system(hooks, S_sys, E)
 
@@ -830,9 +445,9 @@ function M.install_simulation(hooks)
             if not ok then error(err) end
 
             -- Re-attach template & script_utils hooks AFTER orig_init (E:load() creates/reloads E.entities & script_utils)
-            wrap_medical_kit(hooks, E)
-            wrap_g5_reinforcements(hooks, E)
-            wrap_reinf_drag_script_utils(hooks)
+            compat.wrap_medical_kit(hooks, E)
+            compat.wrap_g5_reinforcements(hooks, E)
+            compat.wrap_reinf_drag_script_utils(hooks)
 
             -- Rebuild initial sorted entity_ids from any entities inserted directly during init
             if hooks.reset_entity_ids then
@@ -856,8 +471,9 @@ function M.install_simulation(hooks)
             end
         end
     end)
-    if not installed then return end
+end
 
+local function install_sim_entity_hooks(hooks, sim, E)
     hooks.wrap_once(sim, "insert_entity", "sim_core", function(orig_insert)
         return function(self_sim, e)
             local is_local = e and e._kr_mp_local
@@ -868,9 +484,9 @@ function M.install_simulation(hooks)
                 hooks.local_entity_depth = hooks.local_entity_depth + 1
                 prng:enter_visual()
             else
-                ensure_draggable_reinforcement(st, e, E)
+                compat.ensure_draggable_reinforcement(st, e, E)
                 if hooks:is_mp_active() then
-                    preserve_tower_swap_owner(st, e)
+                    compat.preserve_tower_swap_owner(st, e)
                 end
                 hooks.sso_mutation_gen = (hooks.sso_mutation_gen or 0) + 1
             end
@@ -934,7 +550,9 @@ function M.install_simulation(hooks)
             if not ok_r then error(err_r) end
         end
     end)
+end
 
+local function install_sim_tick_hooks(hooks, sim, km)
     hooks.wrap_once(sim, "update", "sim_core", function(orig_update)
         return function(self_sim, dt)
             local d = self_sim.store
@@ -1030,7 +648,18 @@ function M.install_simulation(hooks)
             if not ok_tick then error(err_tick) end
         end
     end)
+end
 
+function M.install_simulation(hooks)
+    local sim = require("simulation")
+    if not sim then return end
+
+    local km = require("klua.macros")
+    local E = require("entity_db")
+
+    if not install_sim_init_hook(hooks, sim, E) then return end
+    install_sim_entity_hooks(hooks, sim, E)
+    install_sim_tick_hooks(hooks, sim, km)
     hooks.boot:log("Simulation hooks installed successfully.")
 end
 

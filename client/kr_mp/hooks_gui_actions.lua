@@ -411,9 +411,8 @@ local function can_place_free_holder_sync(deps, store, wx, wy)
     return true
 end
 
-local function install_pick_and_tower_hooks(hooks, game_gui, deps)
+local function install_pick_view_hooks(hooks, game_gui, deps)
     local S = deps.S
-
     hooks.wrap_once(PickView, "on_down", "gui_act", function(orig_pv_down)
         return function(self_pv, button, x, y)
             if not hooks:is_sync_active() then
@@ -494,7 +493,9 @@ local function install_pick_and_tower_hooks(hooks, game_gui, deps)
             return orig_pv_down(self_pv, button, x, y)
         end
     end)
+end
 
+local function install_tower_power_ui_hooks(hooks, game_gui)
     if TowerMenuTooltip then
         hooks.wrap_once(TowerMenuTooltip, "show", "gui_act_tt", function(orig_tt_show)
             return function(self_tt, entity, item, ...)
@@ -555,6 +556,146 @@ local function install_pick_and_tower_hooks(hooks, game_gui, deps)
             sync_power_button_visuals(self_btn, entity, item, power, eff_lvl, raw_gold - get_pending_power_gold(), false)
         end
     end)
+end
+
+local TOWER_MENU_HANDLERS = {}
+
+local function handle_tw_upgrade(ctx)
+    ctx.hooks:submit_command({ op = "TW_UPGRADE", id = ctx.entity.id, arg = ctx.item.action_arg })
+    ctx.game_gui:deselect_entity()
+end
+TOWER_MENU_HANDLERS.tw_upgrade = handle_tw_upgrade
+TOWER_MENU_HANDLERS.tw_unblock = handle_tw_upgrade
+
+function TOWER_MENU_HANDLERS.tw_sell(ctx)
+    ctx.hooks:submit_command({ op = "TW_SELL", id = ctx.entity.id })
+    ctx.game_gui:deselect_entity()
+end
+
+function TOWER_MENU_HANDLERS.upgrade_power(ctx)
+    local entity, item, hooks, game_gui = ctx.entity, ctx.item, ctx.hooks, ctx.game_gui
+    local power = entity.powers and entity.powers[item.action_arg]
+    local store = game_gui.game.store
+    local now = now_sec()
+    prune_pending_powers(now)
+    local eff_lvl = power and ((power.level or 0) + get_pending_power_delta(entity.id, item.action_arg)) or 0
+    if not (power and eff_lvl < (power.max_level or 0)) then
+        ctx.inhibit_sounds = true
+        return
+    end
+    local next_lvl = eff_lvl + 1
+    local cost = commands.get_tower_power_cost(entity, power, next_lvl)
+    local raw_avail = hooks:is_mp_active() and hooks.coop:get_local_display_gold() or (store.player_gold or 0)
+    local avail = raw_avail - get_pending_power_gold()
+    if avail < cost then
+        ctx.inhibit_sounds = true
+        return
+    end
+    pending_power_ops[#pending_power_ops + 1] = {
+        entity_id = entity.id,
+        arg = item.action_arg,
+        cost = cost,
+        expire_ts = now + 2.0,
+    }
+    hooks:submit_command({ op = "TW_POWER", id = entity.id, arg = item.action_arg })
+    -- Keep TowerMenu open for continuous skill upgrades or manual exit
+    sync_power_button_visuals(ctx.btn, entity, item, power, next_lvl, avail - cost, true)
+    if IS_ANDROID and next_lvl >= (power.max_level or 0) then
+        ctx.btn.android_confirm_armed = false
+    end
+end
+
+function TOWER_MENU_HANDLERS.tw_buy_soldier(ctx)
+    ctx.hooks:submit_command({ op = "TW_BUY_SOLDIER", id = ctx.entity.id, arg = ctx.item.action_arg })
+    ctx.game_gui:deselect_entity()
+end
+
+function TOWER_MENU_HANDLERS.tw_change_mode(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.tower then
+        ctx.hooks:submit_command({ op = "TW_CHANGE_MODE", id = e.id })
+        if e.tower_upgrade_persistent_data then
+            ctx.new_mode = e.tower_upgrade_persistent_data.current_mode == 0 and 1 or 0
+        end
+        ctx.game_gui:deselect_entity()
+    end
+    ctx.btn.parent:hide()
+end
+
+function TOWER_MENU_HANDLERS.tw_swap_mode(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.tower then
+        ctx.hooks:submit_command({ op = "TW_CHANGE_MODE", id = e.id })
+        ctx.game_gui:deselect_entity()
+    end
+    ctx.game_gui.swap_entity = e
+    ctx.game_gui:set_mode(GUI_MODE_SWAP_TOWER)
+    ctx.game_gui:show_ghost_hover()
+    ctx.btn.parent:hide()
+end
+
+function TOWER_MENU_HANDLERS.tw_free_action(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.user_selection then
+        ctx.hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "free", arg = ctx.item.action_arg })
+    end
+    ctx.btn.parent:hide()
+end
+
+local function handle_tw_custom(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.user_selection then
+        ctx.hooks:submit_command({
+            op = "TW_USER_SEL",
+            id = e.id,
+            phase = "custom",
+            arg = (ctx.item.action_arg ~= "" and ctx.item.action_arg or nil),
+        })
+    end
+    if ctx.item.action == "tw_custom_close" then
+        ctx.game_gui:deselect_entity()
+    elseif ctx.game_gui.towertooltip and ctx.game_gui.towertooltip.show then
+        ctx.game_gui.towertooltip:show(e, ctx.item)
+    end
+end
+TOWER_MENU_HANDLERS.tw_custom_no_close = handle_tw_custom
+TOWER_MENU_HANDLERS.tw_custom_close = handle_tw_custom
+
+function TOWER_MENU_HANDLERS.tw_repair(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.user_selection then
+        ctx.hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "repair" })
+    end
+    ctx.btn.parent:hide()
+end
+
+function TOWER_MENU_HANDLERS.tw_point(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.user_selection then
+        ctx.hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "point_start" })
+    end
+    ctx.game_gui:set_mode(GUI_MODE_SELECT_POINT)
+    ctx.btn.parent:hide()
+end
+
+function TOWER_MENU_HANDLERS.tw_buy_attack(ctx)
+    local e = ctx.game_gui.selected_entity
+    if e and e.user_selection then
+        if e.user_selection.ignore_point then
+            ctx.hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "buy_attack_instant", arg = ctx.item.action_arg })
+            ctx.game_gui:deselect_entity()
+        else
+            ctx.hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "buy_attack_start", arg = ctx.item.action_arg })
+            ctx.game_gui:set_mode(GUI_MODE_SELECT_POINT)
+            ctx.btn.parent:hide()
+        end
+    else
+        ctx.game_gui:deselect_entity()
+    end
+end
+
+local function install_tower_menu_hooks(hooks, game_gui, deps)
+    local S = deps.S
 
     hooks.wrap_once(TowerMenuButton, "on_click", "gui_act", function(orig_tmb_click)
         return function(self_btn)
@@ -602,126 +743,28 @@ local function install_pick_and_tower_hooks(hooks, game_gui, deps)
                 end
             end
 
+            local handler = TOWER_MENU_HANDLERS[item.action]
+            if not handler then
+                return orig_tmb_click(self_btn)
+            end
             if item.action ~= "upgrade_power" and item.action ~= "tw_custom_no_close" then
                 self_btn:disable()
             end
-            local inhibit_sounds = false
-            local new_mode
 
-            if item.action == "tw_upgrade" or item.action == "tw_unblock" then
-                hooks:submit_command({ op = "TW_UPGRADE", id = entity.id, arg = item.action_arg })
-                game_gui:deselect_entity()
-            elseif item.action == "tw_sell" then
-                hooks:submit_command({ op = "TW_SELL", id = entity.id })
-                game_gui:deselect_entity()
-            elseif item.action == "upgrade_power" then
-                local power = entity.powers and entity.powers[item.action_arg]
-                local store = game_gui.game.store
-                local now = now_sec()
-                prune_pending_powers(now)
-                local eff_lvl = power and ((power.level or 0) + get_pending_power_delta(entity.id, item.action_arg)) or 0
-                if power and eff_lvl < (power.max_level or 0) then
-                    local next_lvl = eff_lvl + 1
-                    local cost = commands.get_tower_power_cost(entity, power, next_lvl)
-                    local raw_avail = hooks:is_mp_active() and hooks.coop:get_local_display_gold() or (store.player_gold or 0)
-                    local avail = raw_avail - get_pending_power_gold()
-                    if avail >= cost then
-                        pending_power_ops[#pending_power_ops + 1] = {
-                            entity_id = entity.id,
-                            arg = item.action_arg,
-                            cost = cost,
-                            expire_ts = now + 2.0,
-                        }
-                        hooks:submit_command({ op = "TW_POWER", id = entity.id, arg = item.action_arg })
-                        -- Keep TowerMenu open for continuous skill upgrades or manual exit
-                        sync_power_button_visuals(self_btn, entity, item, power, next_lvl, avail - cost, true)
-                        if IS_ANDROID and next_lvl >= (power.max_level or 0) then
-                            self_btn.android_confirm_armed = false
-                        end
-                    else
-                        inhibit_sounds = true
-                    end
-                else
-                    inhibit_sounds = true
-                end
-            elseif item.action == "tw_buy_soldier" then
-                hooks:submit_command({ op = "TW_BUY_SOLDIER", id = entity.id, arg = item.action_arg })
-                game_gui:deselect_entity()
-            elseif item.action == "tw_change_mode" then
-                local e = game_gui.selected_entity
-                if e and e.tower then
-                    hooks:submit_command({ op = "TW_CHANGE_MODE", id = e.id })
-                    if e.tower_upgrade_persistent_data then
-                        new_mode = e.tower_upgrade_persistent_data.current_mode == 0 and 1 or 0
-                    end
-                    game_gui:deselect_entity()
-                end
-                self_btn.parent:hide()
-            elseif item.action == "tw_swap_mode" then
-                local e = game_gui.selected_entity
-                if e and e.tower then
-                    hooks:submit_command({ op = "TW_CHANGE_MODE", id = e.id })
-                    game_gui:deselect_entity()
-                end
-                game_gui.swap_entity = e
-                game_gui:set_mode(GUI_MODE_SWAP_TOWER)
-                game_gui:show_ghost_hover()
-                self_btn.parent:hide()
-            elseif item.action == "tw_free_action" then
-                local e = game_gui.selected_entity
-                if e and e.user_selection then
-                    hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "free", arg = item.action_arg })
-                end
-                self_btn.parent:hide()
-            elseif item.action == "tw_custom_no_close" or item.action == "tw_custom_close" then
-                local e = game_gui.selected_entity
-                if e and e.user_selection then
-                    hooks:submit_command({
-                        op = "TW_USER_SEL",
-                        id = e.id,
-                        phase = "custom",
-                        arg = (item.action_arg ~= "" and item.action_arg or nil),
-                    })
-                end
-                if item.action == "tw_custom_close" then
-                    game_gui:deselect_entity()
-                elseif game_gui.towertooltip and game_gui.towertooltip.show then
-                    game_gui.towertooltip:show(e, item)
-                end
-            elseif item.action == "tw_repair" then
-                local e = game_gui.selected_entity
-                if e and e.user_selection then
-                    hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "repair" })
-                end
-                self_btn.parent:hide()
-            elseif item.action == "tw_point" then
-                local e = game_gui.selected_entity
-                if e and e.user_selection then
-                    hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "point_start" })
-                end
-                game_gui:set_mode(GUI_MODE_SELECT_POINT)
-                self_btn.parent:hide()
-            elseif item.action == "tw_buy_attack" then
-                local e = game_gui.selected_entity
-                if e and e.user_selection then
-                    if e.user_selection.ignore_point then
-                        hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "buy_attack_instant", arg = item.action_arg })
-                        game_gui:deselect_entity()
-                    else
-                        hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "buy_attack_start", arg = item.action_arg })
-                        game_gui:set_mode(GUI_MODE_SELECT_POINT)
-                        self_btn.parent:hide()
-                    end
-                else
-                    game_gui:deselect_entity()
-                end
-            else
-                return orig_tmb_click(self_btn)
-            end
+            local ctx = {
+                hooks = hooks,
+                game_gui = game_gui,
+                btn = self_btn,
+                entity = entity,
+                item = item,
+                inhibit_sounds = false,
+                new_mode = nil,
+            }
+            handler(ctx)
 
-            if item.sounds and not inhibit_sounds then
-                if item.action == "tw_change_mode" and #item.sounds > 1 and new_mode then
-                    S:queue(item.sounds[new_mode + 1])
+            if item.sounds and not ctx.inhibit_sounds then
+                if item.action == "tw_change_mode" and #item.sounds > 1 and ctx.new_mode then
+                    S:queue(item.sounds[ctx.new_mode + 1])
                 else
                     for _, sid in hooks.orig_pairs(item.sounds) do
                         S:queue(sid)
@@ -896,7 +939,9 @@ function M.install(hooks, game_gui)
     }
     install_power_and_hero_hooks(hooks, game_gui)
     install_rally_hooks(hooks, game_gui, deps)
-    install_pick_and_tower_hooks(hooks, game_gui, deps)
+    install_pick_view_hooks(hooks, game_gui, deps)
+    install_tower_power_ui_hooks(hooks, game_gui)
+    install_tower_menu_hooks(hooks, game_gui, deps)
     install_wave_and_hotkey_hooks(hooks, game_gui)
 end
 

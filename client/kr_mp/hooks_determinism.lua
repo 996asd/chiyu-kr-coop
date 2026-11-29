@@ -663,49 +663,7 @@ local function ensure_fl_slot_defaults(hooks, slot)
     return slot
 end
 
-local function install_misc_determinism_hooks(hooks)
-    -- Isolate sound_db RNG from battle simulation PRNG
-    local S = require("sound_db")
-    hooks.wrap_once(S, "queue", "det_sound", function(orig_s_queue)
-        return function(...)
-            prng:enter_visual()
-            local r1, r2, r3 = orig_s_queue(...)
-            prng:exit_visual()
-            return r1, r2, r3
-        end
-    end)
-
-    -- Disable cell-only GR.waypoints_cache so unquantized UI hover/validate never leaks into sim pathing
-    local GR = require("grid_db")
-    hooks.wrap_once(GR, "find_waypoints", "det_grid", function(orig_find_wp)
-        return function(self_gr, from, from_fallback, to, valid_terrains, force_recalc)
-            return orig_find_wp(self_gr, from, from_fallback, to, valid_terrains, true)
-        end
-    end)
-
-    -- Auto-skip campaign intro comics in Co-op / Replay across ALL FL 8.2.0 generations (KR1..KR6)
-    for _, lu_mod in ipairs({ "level_utils", "level_utils_5", "level_utils_57", "level_utils_6" }) do
-        local ok_lu, LU = pcall(require, lu_mod)
-        if ok_lu and LU then
-            hooks.wrap_once(LU, "load_level", "det_comic", function(orig_load_level)
-                return function(store, name)
-                    local lvl = orig_load_level(store, name)
-                    if lvl then
-                        if lvl._kr_mp_orig_comic_idx == nil and lvl.show_comic_idx ~= nil then
-                            lvl._kr_mp_orig_comic_idx = lvl.show_comic_idx
-                        end
-                        if hooks:is_sync_active() then
-                            lvl.show_comic_idx = nil
-                        elseif lvl._kr_mp_orig_comic_idx ~= nil then
-                            lvl.show_comic_idx = lvl._kr_mp_orig_comic_idx
-                        end
-                    end
-                    return lvl
-                end
-            end)
-        end
-    end
-
+local function install_storage_slot_hooks(hooks)
     -- Hook storage:load_slot / save_slot so replay & Co-op inject exact initial hero/upgrade snapshot safely
     -- and active-slot lookups (idx == nil) NEVER return nil (prevents FL 8.2.0 game_gui.lua:3599 nil-slot crash!).
     local function make_fallback_slot()
@@ -778,7 +736,9 @@ local function install_misc_determinism_hooks(hooks)
             return orig_save_slot(self_s, data_table, idx, should_sync)
         end
     end)
+end
 
+local function install_coop_loadout_hooks(hooks)
     -- Co-op per-player Slot 2 Reinforcements, dual-peer asset preloading & dual G5 branch templates
     local loadout = require("kr_mp.coop_loadout")
     local ok_ps, psel = pcall(require, "power_selection")
@@ -855,86 +815,54 @@ local function install_misc_determinism_hooks(hooks)
             end
         end)
     end
-    -- Guard FL 8.2.0's screen_credits:destroy() & screen_comics:destroy() against nil self.window.
-    -- Original screen_kr1_end / kr2_end / kr3_end / kr5_end / kr1_fa unconditionally call both
-    -- screen_comics:destroy() and screen_credits:destroy() even when unloaded during the comic phase
-    -- before screen_credits:init() ran, crashing at all/screen_credits.lua:620 (`self.window:destroy()`).
-    local function guard_screen_destroy(mod_name)
-        local scr = package.loaded[mod_name]
-        if type(scr) ~= "table" then return end
-        hooks.wrap_once(scr, "destroy", "safe_destroy", function(orig_destroy)
-            return function(self_s, ...)
-                if not self_s or self_s.window == nil then
-                    return
-                end
-                return orig_destroy(self_s, ...)
-            end
-        end)
-    end
-    guard_screen_destroy("screen_credits")
-    guard_screen_destroy("screen_comics")
+end
 
-    -- Fast batch game unload + safe non-game screen destroy guard + Co-op director escape guard.
-    -- FL 8.2.0's 'slots' screen has show_loading=false, so returning from 'game' -> 'slots' calls
-    -- director:unload_item(game, nil) synchronously (~130 purge_atlas + GC cycles = ~14s freeze).
-    -- Deferring purge/GC to a single pass cuts War Table return from ~14s to <0.4s.
-    local dir = director or package.loaded["director"]
-    if type(dir) == "table" then
-        hooks.wrap_once(dir, "item_done_callback", "coop_done_guard", function(orig_done_cb)
-            return function(self_d, item_name, outcome, ...)
-                if hooks:is_mp_active() and item_name == "game" and type(outcome) == "table" then
-                    local nxt = tostring(outcome.next_item_name or "")
-                    if nxt == "map" or nxt == "kr1_fa" or nxt:sub(-4) == "_end" then
-                        if hooks.boot and hooks.boot.log then
-                            hooks.boot:log("[COOP] Blocked unexpected game->%s escape in Co-op; keeping match in game screen", nxt)
-                        end
-                        local st = game and game.store
-                        if st and st.game_outcome and st.game_outcome.victory then
-                            local ok_sf, sf = pcall(require, "kr_mp.stage_flow")
-                            if ok_sf and sf and sf.on_victory_view_shown then
-                                pcall(sf.on_victory_view_shown, sf)
-                            end
-                        end
-                        return
-                    end
-                end
-                return orig_done_cb(self_d, item_name, outcome, ...)
-            end
-        end)
+local function install_misc_determinism_hooks(hooks)
+    -- Isolate sound_db RNG from battle simulation PRNG
+    local S = require("sound_db")
+    hooks.wrap_once(S, "queue", "det_sound", function(orig_s_queue)
+        return function(...)
+            prng:enter_visual()
+            local r1, r2, r3 = orig_s_queue(...)
+            prng:exit_visual()
+            return r1, r2, r3
+        end
+    end)
 
-        hooks.wrap_once(dir, "unload_item", "fast_unload", function(orig_unload)
-            return function(self_d, item, async)
-                guard_screen_destroy("screen_credits")
-                guard_screen_destroy("screen_comics")
-                if not async and type(item) == "table" and item.item_name == "game" then
-                    local ok_idb, I_db = pcall(require, "klove.image_db")
-                    local ok_sdb, S_db = pcall(require, "sound_db")
-                    local orig_ua = ok_idb and type(I_db) == "table" and I_db.unload_atlas or nil
-                    local orig_ug = ok_sdb and type(S_db) == "table" and S_db.unload_group or nil
-                    if orig_ua then
-                        I_db.unload_atlas = function(self_i, name, ref_scale)
-                            return orig_ua(self_i, name, ref_scale, true)
+    -- Disable cell-only GR.waypoints_cache so unquantized UI hover/validate never leaks into sim pathing
+    local GR = require("grid_db")
+    hooks.wrap_once(GR, "find_waypoints", "det_grid", function(orig_find_wp)
+        return function(self_gr, from, from_fallback, to, valid_terrains, force_recalc)
+            return orig_find_wp(self_gr, from, from_fallback, to, valid_terrains, true)
+        end
+    end)
+
+    -- Auto-skip campaign intro comics in Co-op / Replay across ALL FL 8.2.0 generations (KR1..KR6)
+    for _, lu_mod in ipairs({ "level_utils", "level_utils_5", "level_utils_57", "level_utils_6" }) do
+        local ok_lu, LU = pcall(require, lu_mod)
+        if ok_lu and LU then
+            hooks.wrap_once(LU, "load_level", "det_comic", function(orig_load_level)
+                return function(store, name)
+                    local lvl = orig_load_level(store, name)
+                    if lvl then
+                        if lvl._kr_mp_orig_comic_idx == nil and lvl.show_comic_idx ~= nil then
+                            lvl._kr_mp_orig_comic_idx = lvl.show_comic_idx
+                        end
+                        if hooks:is_sync_active() then
+                            lvl.show_comic_idx = nil
+                        elseif lvl._kr_mp_orig_comic_idx ~= nil then
+                            lvl.show_comic_idx = lvl._kr_mp_orig_comic_idx
                         end
                     end
-                    if orig_ug then
-                        S_db.unload_group = function(self_s, name)
-                            return orig_ug(self_s, name, true)
-                        end
-                    end
-                    local ok_u, res_u = pcall(orig_unload, self_d, item, async)
-                    if orig_ua then I_db.unload_atlas = orig_ua end
-                    if orig_ug then S_db.unload_group = orig_ug end
-                    if ok_idb and type(I_db) == "table" and I_db.purge_atlas then
-                        pcall(I_db.purge_atlas, I_db)
-                    end
-                    collectgarbage()
-                    if not ok_u then error(res_u) end
-                    return res_u
+                    return lvl
                 end
-                return orig_unload(self_d, item, async)
-            end
-        end)
+            end)
+        end
     end
+
+    install_storage_slot_hooks(hooks)
+    install_coop_loadout_hooks(hooks)
+    require("kr_mp.hooks_sim_compat").install_director_unload_guards(hooks)
 end
 
 function M.install(hooks)
