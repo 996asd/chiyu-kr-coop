@@ -6,21 +6,44 @@ local prng = require("kr_mp.prng")
 local M = {}
 
 local function sorted_entities_pairs(hooks, entities)
-    local ids = hooks.entity_ids
-    local idx = 0
-    local n = #ids
-    local function iter()
-        while idx < n do
-            idx = idx + 1
-            local id = ids[idx]
-            local e = entities[id]
-            if e ~= nil then
-                return id, e
-            end
-        end
-        return nil
+    return hooks:iter_entities(entities)
+end
+
+local function cmp_ent_by_id(a, b)
+    return (a and a.id or 0) < (b and b.id or 0)
+end
+
+local function cmp_sso_key(a, b)
+    local ta, tb = type(a), type(b)
+    if ta == "number" and tb == "number" then
+        return a < b
     end
-    return iter, entities, nil
+    return tostring(a) < tostring(b)
+end
+
+local function insertion_sort_lt(arr, n, lt)
+    for i = 2, n do
+        local v = arr[i]
+        local j = i - 1
+        while j >= 1 and lt(v, arr[j]) do
+            arr[j + 1] = arr[j]
+            j = j - 1
+        end
+        arr[j + 1] = v
+    end
+end
+
+local function insertion_sort_slice_by_id(arr, lo, hi)
+    for i = lo + 1, hi do
+        local v = arr[i]
+        local vid = v and v.id or 0
+        local j = i - 1
+        while j >= lo and ((arr[j] and arr[j].id or 0) > vid) do
+            arr[j + 1] = arr[j]
+            j = j - 1
+        end
+        arr[j + 1] = v
+    end
 end
 
 local function sorted_waves_pairs(hooks, waves_tbl)
@@ -191,11 +214,16 @@ local function sorted_generic_pairs(hooks, tbl, det_key_lt)
         end
     end
     hooks._in_det_pairs = true
-    local ok_s = pcall(table.sort, list, det_key_lt)
-    hooks._in_det_pairs = false
-    if not ok_s then
-        table.sort(list, function(a, b) return safe_key_str(a) < safe_key_str(b) end)
+    if n == 2 then
+        if det_key_lt(list[2], list[1]) then
+            list[1], list[2] = list[2], list[1]
+        end
+    elseif n <= 16 then
+        insertion_sort_lt(list, n, det_key_lt)
+    else
+        table.sort(list, det_key_lt)
     end
+    hooks._in_det_pairs = false
     local idx = 0
     local function iter()
         while idx < n do
@@ -380,8 +408,9 @@ local function install_signal_hooks(hooks)
     end)
 end
 
-local function sorted_sso_pairs(hooks, tbl)
-    local gen = hooks.sso_mutation_gen or 0
+local function sorted_sso_pairs(hooks, tbl, list_name)
+    local gen = (hooks.sso_list_gen and list_name and hooks.sso_list_gen[list_name])
+        or hooks.sso_mutation_gen or 0
     local rec = sso_sorted_cache[tbl]
     local list, n
     if rec and rec.gen == gen then
@@ -394,14 +423,14 @@ local function sorted_sso_pairs(hooks, tbl)
             n = n + 1
             list[n] = k
         end
-        if n > 1 then
-            table.sort(list, function(a, b)
-                local ta, tb = type(a), type(b)
-                if ta == "number" and tb == "number" then
-                    return a < b
-                end
-                return tostring(a) < tostring(b)
-            end)
+        if n == 2 then
+            if cmp_sso_key(list[2], list[1]) then
+                list[1], list[2] = list[2], list[1]
+            end
+        elseif n <= 16 then
+            insertion_sort_lt(list, n, cmp_sso_key)
+        elseif n > 1 then
+            table.sort(list, cmp_sso_key)
         end
         sso_sorted_cache[tbl] = { gen = gen, keys = list, n = n }
     end
@@ -431,6 +460,11 @@ local function install_sso_hooks(hooks)
     hooks.wrap_once(SSO, "reset_p_lists", "det_sso", function(orig_reset_p)
         return function(self_s, ...)
             hooks.sso_mutation_gen = (hooks.sso_mutation_gen or 0) + 1
+            if hooks.sso_list_gen then
+                for k in hooks.orig_pairs(hooks.sso_list_gen) do
+                    hooks.sso_list_gen[k] = hooks.sso_list_gen[k] + 1
+                end
+            end
             return orig_reset_p(self_s, ...)
         end
     end)
@@ -450,20 +484,19 @@ local function install_sso_hooks(hooks)
             local r = orig_sso_filter(self_s, out, name, x, y, range, filter_fn)
             if hooks:is_sync_active() and type(out) == "table" then
                 local new_n = #out
-                if new_n - prev_n > 1 then
-                    if prev_n == 0 then
-                        table.sort(out, function(a, b)
-                            return (a and a.id or 0) < (b and b.id or 0)
-                        end)
+                local delta = new_n - prev_n
+                if delta > 1 then
+                    if delta <= 16 then
+                        insertion_sort_slice_by_id(out, prev_n + 1, new_n)
+                    elseif prev_n == 0 then
+                        table.sort(out, cmp_ent_by_id)
                     else
                         local slice = {}
                         for i = prev_n + 1, new_n do
-                            slice[#slice + 1] = out[i]
+                            slice[i - prev_n] = out[i]
                         end
-                        table.sort(slice, function(a, b)
-                            return (a and a.id or 0) < (b and b.id or 0)
-                        end)
-                        for i = 1, #slice do
+                        table.sort(slice, cmp_ent_by_id)
+                        for i = 1, delta do
                             out[prev_n + i] = slice[i]
                         end
                     end
@@ -893,6 +926,8 @@ function M.install(hooks)
         if st ~= nil then
             if t == st.entities then
                 return sorted_entities_pairs(hooks, t)
+            elseif t == st._kr_mp_enemies or t == st._kr_mp_alive_cands then
+                return orig_pairs(t)
             elseif t == st.waves_active then
                 return sorted_waves_pairs(hooks, t)
             elseif t == st.manual_wave_cos then
@@ -901,8 +936,14 @@ function M.install(hooks)
             local sso = hooks.sso_ref
             if sso and sso.persistent_lists then
                 local pl = sso.persistent_lists
-                if t == pl.alive_enemies or t == pl.graveyards or t == pl.modifiers or t == pl.towers then
-                    return sorted_sso_pairs(hooks, t)
+                if t == pl.alive_enemies then
+                    return sorted_sso_pairs(hooks, t, "alive_enemies")
+                elseif t == pl.modifiers then
+                    return sorted_sso_pairs(hooks, t, "modifiers")
+                elseif t == pl.graveyards then
+                    return sorted_sso_pairs(hooks, t, "graveyards")
+                elseif t == pl.towers then
+                    return sorted_sso_pairs(hooks, t, "towers")
                 end
             end
             if hooks.sim_exec_depth > 0 and hooks.local_entity_depth == 0 and hooks:is_sync_active() then
@@ -912,8 +953,9 @@ function M.install(hooks)
         return orig_pairs(t)
     end
 
-    -- 3b. Native-speed raw table.clone/deepclone + deterministic hump.signal dispatch order
+    -- 3b. Native-speed raw table.clone/deepclone, table.filter(store.entities) & deterministic hump.signal dispatch
     install_fast_table_clone_hooks(hooks)
+    require("kr_mp.hooks_perf").install_core(hooks)
     install_signal_hooks(hooks)
 
     -- 4. Entity DB dual ID space + deterministic filter

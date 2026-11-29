@@ -73,6 +73,8 @@ function state_hash.compute(store, prng, coop)
     local sim_ent_count = 0
     local ids = {}
     local n = 0
+    local prev_id = -1
+    local need_sort = false
     for id, e in pairs(store.entities) do
         if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
             local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
@@ -82,12 +84,16 @@ function state_hash.compute(store, prng, coop)
                 sim_ent_count = sim_ent_count + 1
             end
             if is_combat then
+                if id < prev_id then need_sort = true end
+                prev_id = id
                 n = n + 1
                 ids[n] = id
             end
         end
     end
-    table.sort(ids)
+    if need_sort then
+        table.sort(ids)
+    end
 
     h = fnv_int(h, tick)
     h = fnv_int(h, gold)

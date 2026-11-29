@@ -47,6 +47,7 @@ kr-mp-mod/
 │       ├── state_hash.lua      # 每 30 帧 32-bit FNV-1a 状态哈希（金币/血量/波次/PRNG/实体）
 │       ├── hooks.lua           # Hook 总协调器与弱表注册器（hooks.wrap_once / hooks.wrap_local_ui / 本地实体隔离判定）
 │       ├── hooks_determinism.lua # 确定性 pairs/filter/协程、SSO 空间网格、双 ID 空间、A*缓存绕过、跳过漫画、存档快照
+│       ├── hooks_perf.lua      # 确定性 O(1) 仿真索引（按目标 modifier 索引、紧凑活怪索引、LU 零分配活怪检测、table.filter 直扫）
 │       ├── hooks_sim_compat.lua  # FL 8.2.0 兼容垫片（模板快照还原/视觉渲染隔离/医疗包/G5援军拖拽/战桌快退防护）
 │       ├── hooks_sim.lua         # sim.init/update/do_tick 锁步驱动、main_script 隔离排序、game 生命周期
 │       ├── hooks_gui_actions.lua # 战斗操作拦截（技能/英雄/援军拖拽/表驱动塔菜单升级/换塔/打点/出怪/快捷键）

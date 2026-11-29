@@ -60,8 +60,16 @@ local hooks = {
     active_store = nil,
     sso_ref = nil,
     sso_mutation_gen = 0,
+    sso_list_gen = {
+        alive_enemies = 0,
+        graveyards = 0,
+        modifiers = 0,
+        towers = 0,
+    },
     entity_ids = {},
     entity_id_set = {},
+    entity_pos = {},
+    entity_tombstones = 0,
     co_seq = setmetatable({}, { __mode = "k" }),
     co_counter = 0,
     sim_exec_depth = 0,
@@ -138,6 +146,7 @@ end
 function hooks:reset_entity_ids(entities)
     local out = {}
     local set = {}
+    local pos = {}
     if type(entities) == "table" then
         local n = 0
         for id in self.orig_pairs(entities) do
@@ -147,10 +156,17 @@ function hooks:reset_entity_ids(entities)
                 out[n] = id
             end
         end
-        table.sort(out)
+        if n > 1 then
+            table.sort(out)
+        end
+        for i = 1, n do
+            pos[out[i]] = i
+        end
     end
     self.entity_ids = out
     self.entity_id_set = set
+    self.entity_pos = pos
+    self.entity_tombstones = 0
 end
 
 function hooks:add_entity_id(id)
@@ -163,31 +179,95 @@ function hooks:add_entity_id(id)
     if set[id] then return end
     set[id] = true
     local ids = self.entity_ids
-    local i = #ids
+    local pos = self.entity_pos
+    if not pos then
+        pos = {}
+        self.entity_pos = pos
+    end
+    local n = #ids
+    if n == 0 or ids[n] < id then
+        local idx = n + 1
+        ids[idx] = id
+        pos[id] = idx
+        return
+    end
+    local i = n
     while i > 0 and ids[i] > id do
-        ids[i + 1] = ids[i]
+        local moved = ids[i]
+        ids[i + 1] = moved
+        pos[moved] = i + 1
         i = i - 1
     end
     ids[i + 1] = id
+    pos[id] = i + 1
 end
 
 function hooks:compact_entity_ids(entities)
     local ids = self.entity_ids
-    local out = {}
+    local n = #ids
     local set = {}
+    local pos = {}
     local j = 0
     local prev = nil
-    for i = 1, #ids do
+    for i = 1, n do
         local id = ids[i]
         if id ~= prev and entities[id] ~= nil then
             j = j + 1
-            out[j] = id
+            if j ~= i then
+                ids[j] = id
+            end
             set[id] = true
+            pos[id] = j
             prev = id
         end
     end
-    self.entity_ids = out
+    for i = j + 1, n do
+        ids[i] = nil
+    end
     self.entity_id_set = set
+    self.entity_pos = pos
+    self.entity_tombstones = 0
+end
+
+-- Zero-allocation stateless iterator for pairs(store.entities) in canonical ascending e.id order.
+local function next_entity_sorted(entities, prev_id)
+    local ids = hooks.entity_ids
+    local n = #ids
+    local idx
+    if prev_id == nil then
+        idx = 1
+    else
+        local pos = hooks.entity_pos
+        local p = pos and pos[prev_id]
+        if p and ids[p] == prev_id then
+            idx = p + 1
+        else
+            -- Fallback binary search for first id > prev_id (guards against mid-iteration compact/reorder)
+            local lo, hi = 1, n + 1
+            while lo < hi do
+                local mid = math.floor((lo + hi) * 0.5)
+                if ids[mid] <= prev_id then
+                    lo = mid + 1
+                else
+                    hi = mid
+                end
+            end
+            idx = lo
+        end
+    end
+    while idx <= n do
+        local id = ids[idx]
+        local e = entities[id]
+        if e ~= nil then
+            return id, e
+        end
+        idx = idx + 1
+    end
+    return nil
+end
+
+function hooks:iter_entities(entities)
+    return next_entity_sorted, entities, nil
 end
 
 function hooks:is_mp_active()

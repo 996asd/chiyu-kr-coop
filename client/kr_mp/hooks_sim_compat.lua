@@ -128,49 +128,77 @@ local function wrap_render_system(hooks, S_sys, E)
         end
     end)
 
+    -- Reusable Structure-of-Arrays buffers for prepare_frame sprite-state guard (zero per-frame table GC)
+    local sav_s, sav_runs, sav_fi, sav_sf = {}, {}, {}, {}
+    local sav_hid, sav_am, sav_ts, sav_fn = {}, {}, {}, {}
+
     hooks.wrap_once(rsys, "prepare_frame", "det_render", function(orig_pf)
         return function(self_r, dt, ts, store)
             if not (hooks:is_sync_active() and store and store.entities) then
                 return orig_pf(self_r, dt, ts, store)
             end
-            local saved = nil
             local sn = 0
-            for id, e in hooks.orig_pairs(store.entities) do
-                if type(id) == "number" and id < hooks.LOCAL_ID_BASE and e and not e._kr_mp_local and e.render and e.render.sprites then
-                    local sprites = e.render.sprites
-                    for i = 1, #sprites do
-                        local s = sprites[i]
-                        if s and s._render_frame_name == nil then
-                            if not saved then saved = {} end
-                            sn = sn + 1
-                            saved[sn] = {
-                                s = s,
-                                runs = s.runs,
-                                frame_idx = s.frame_idx,
-                                sync_flag = s.sync_flag,
-                                hidden = s.hidden,
-                                anim_missing = s._animation_missing,
-                                state_ts = s._render_state_ts,
-                                frame_name = s.frame_name,
-                            }
+            local entities = store.entities
+            local local_base = hooks.LOCAL_ID_BASE
+            local ids = (store == hooks.active_store) and hooks.entity_ids or nil
+            if ids then
+                local n = #ids
+                for k = 1, n do
+                    local id = ids[k]
+                    if id >= local_base then break end
+                    local e = entities[id]
+                    local r = e and not e._kr_mp_local and e.render
+                    local sprites = r and r.sprites
+                    if sprites then
+                        for i = 1, #sprites do
+                            local s = sprites[i]
+                            if s and s._render_frame_name == nil then
+                                sn = sn + 1
+                                sav_s[sn] = s
+                                sav_runs[sn] = s.runs
+                                sav_fi[sn] = s.frame_idx
+                                sav_sf[sn] = s.sync_flag
+                                sav_hid[sn] = s.hidden
+                                sav_am[sn] = s._animation_missing
+                                sav_ts[sn] = s._render_state_ts
+                                sav_fn[sn] = s.frame_name
+                            end
+                        end
+                    end
+                end
+            else
+                for id, e in hooks.orig_pairs(entities) do
+                    if type(id) == "number" and id < local_base and e and not e._kr_mp_local and e.render and e.render.sprites then
+                        local sprites = e.render.sprites
+                        for i = 1, #sprites do
+                            local s = sprites[i]
+                            if s and s._render_frame_name == nil then
+                                sn = sn + 1
+                                sav_s[sn] = s
+                                sav_runs[sn] = s.runs
+                                sav_fi[sn] = s.frame_idx
+                                sav_sf[sn] = s.sync_flag
+                                sav_hid[sn] = s.hidden
+                                sav_am[sn] = s._animation_missing
+                                sav_ts[sn] = s._render_state_ts
+                                sav_fn[sn] = s.frame_name
+                            end
                         end
                     end
                 end
             end
             local ok_p, err_p = pcall(orig_pf, self_r, dt, ts, store)
-            if saved then
-                for i = 1, sn do
-                    local r = saved[i]
-                    local s = r.s
-                    s.runs = r.runs
-                    s.frame_idx = r.frame_idx
-                    s.sync_flag = r.sync_flag
-                    s.hidden = r.hidden
-                    s._animation_missing = r.anim_missing
-                    s._render_state_ts = r.state_ts
-                    s._render_frame_name = nil
-                    s.frame_name = r.frame_name
-                end
+            for i = 1, sn do
+                local s = sav_s[i]
+                s.runs = sav_runs[i]
+                s.frame_idx = sav_fi[i]
+                s.sync_flag = sav_sf[i]
+                s.hidden = sav_hid[i]
+                s._animation_missing = sav_am[i]
+                s._render_state_ts = sav_ts[i]
+                s._render_frame_name = nil
+                s.frame_name = sav_fn[i]
+                sav_s[i] = nil
             end
             if not ok_p then error(err_p) end
         end

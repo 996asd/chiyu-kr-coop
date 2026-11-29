@@ -3,8 +3,22 @@
 local prng = require("kr_mp.prng")
 local commands = require("kr_mp.commands")
 local compat = require("kr_mp.hooks_sim_compat")
+local perf = require("kr_mp.hooks_perf")
 
 local M = {}
+
+local function cmp_ent_id(a, b)
+    return (a and a.id or 0) < (b and b.id or 0)
+end
+
+local function bump_sso_gen_for_entity(hooks, e)
+    local lg = hooks.sso_list_gen
+    if not lg or not e then return end
+    if e.modifier then lg.modifiers = lg.modifiers + 1 end
+    if e.graveyard then lg.graveyards = lg.graveyards + 1 end
+    if e.tower then lg.towers = lg.towers + 1 end
+    if e.main_script then lg.alive_enemies = lg.alive_enemies + 1 end
+end
 
 local function wrap_sim_skip_local_systems(hooks, S_sys)
     local sim_skip_sys = { "sso_post", "events", "count_groups", "game_upgrades", "game_upgrades_6", "health" }
@@ -87,11 +101,37 @@ end
 local function sort_ms_array_by_id(orig_pairs, arr, idx_map, cnt)
     if not arr or not cnt or cnt <= 1 then return end
     arr[cnt + 1] = nil
-    table.sort(arr, function(a, b)
-        return (a and a.id or 0) < (b and b.id or 0)
-    end)
+    -- Count out-of-order steps: typical swap-remove leaves array nearly sorted (insertion sort is O(N) & JIT-compiled!)
+    local inversions = 0
+    for i = 2, cnt do
+        local a, b = arr[i - 1], arr[i]
+        if (a and a.id or 0) > (b and b.id or 0) then
+            inversions = inversions + 1
+            if inversions > 8 then break end
+        end
+    end
+    if inversions == 0 then
+        return
+    elseif inversions <= 8 then
+        for i = 2, cnt do
+            local v = arr[i]
+            local vid = v and v.id or 0
+            local j = i - 1
+            if j >= 1 and ((arr[j] and arr[j].id or 0) > vid) then
+                while j >= 1 and ((arr[j] and arr[j].id or 0) > vid) do
+                    local moved = arr[j]
+                    arr[j + 1] = moved
+                    if idx_map and moved and moved.id then idx_map[moved.id] = j + 1 end
+                    j = j - 1
+                end
+                arr[j + 1] = v
+                if idx_map and v and v.id then idx_map[v.id] = j + 1 end
+            end
+        end
+        return
+    end
+    table.sort(arr, cmp_ent_id)
     if idx_map then
-        for k in orig_pairs(idx_map) do idx_map[k] = nil end
         for i = 1, cnt do
             local e = arr[i]
             if e and e.id then idx_map[e.id] = i end
@@ -203,9 +243,17 @@ local function wrap_main_script_system(hooks, S_sys, E)
             local s = entity and entity.main_script
             if s and s.update then
                 if s.type == 1 then
-                    st._kr_mp_ms1_dirty = true
+                    local c = st.entities_with_main_script_on_update_count1 or 0
+                    local arr = st.entities_with_main_script_on_update1
+                    if c > 1 and arr and arr[c - 1] and arr[c] and (arr[c - 1].id or 0) > (arr[c].id or 0) then
+                        st._kr_mp_ms1_dirty = true
+                    end
                 else
-                    st._kr_mp_ms_dirty = true
+                    local c = st.entities_with_main_script_on_update_count or 0
+                    local arr = st.entities_with_main_script_on_update
+                    if c > 1 and arr and arr[c - 1] and arr[c] and (arr[c - 1].id or 0) > (arr[c].id or 0) then
+                        st._kr_mp_ms_dirty = true
+                    end
                 end
             end
         end
@@ -217,11 +265,19 @@ local function wrap_main_script_system(hooks, S_sys, E)
                 return
             end
             local s = entity and entity.main_script
-            if s and s.update then
+            if s and s.update and entity and entity.id then
                 if s.type == 1 then
-                    st._kr_mp_ms1_dirty = true
+                    local idx = st.entities_with_main_script_on_update_index1 and st.entities_with_main_script_on_update_index1[entity.id]
+                    local c = st.entities_with_main_script_on_update_count1 or 0
+                    if idx and idx < c then
+                        st._kr_mp_ms1_dirty = true
+                    end
                 else
-                    st._kr_mp_ms_dirty = true
+                    local idx = st.entities_with_main_script_on_update_index and st.entities_with_main_script_on_update_index[entity.id]
+                    local c = st.entities_with_main_script_on_update_count or 0
+                    if idx and idx < c then
+                        st._kr_mp_ms_dirty = true
+                    end
                 end
             end
             return orig_ms_rem_u(self_ms, entity, st)
@@ -316,10 +372,11 @@ local function step_mp_update(hooks, self_sim, d, dt)
         return
     end
     local spd = hooks.lockstep.game_speed or 1
+    local max_steps = math.min(spd + 1, 3)
     d.dt = TICK_LENGTH
     d.to = d.to + dt * spd
     local stepped = 0
-    while d.to >= TICK_LENGTH and stepped < spd do
+    while d.to >= TICK_LENGTH and stepped < max_steps do
         if d.paused or not hooks.lockstep:is_running() then break end
         if hooks.lockstep:can_step_tick((d.tick or 0) + 1) then
             d.to = d.to - TICK_LENGTH
@@ -332,8 +389,9 @@ local function step_mp_update(hooks, self_sim, d, dt)
             break
         end
     end
-    if d.to > TICK_LENGTH then
-        d.to = TICK_LENGTH
+    local max_acc = TICK_LENGTH * max_steps
+    if d.to > max_acc then
+        d.to = max_acc
     end
 end
 
@@ -436,6 +494,8 @@ local function install_sim_init_hook(hooks, sim, E)
             compat.wrap_reinf_drag_script_utils(hooks)
             wrap_sim_skip_local_systems(hooks, S_sys)
             wrap_main_script_system(hooks, S_sys, E)
+            if store then store._kr_mp_perf_ready = false end
+            perf.install_sim(hooks, S_sys)
 
             hooks.sim_exec_depth = hooks.sim_exec_depth + 1
             prng:enter_sim()
@@ -448,6 +508,7 @@ local function install_sim_init_hook(hooks, sim, E)
             compat.wrap_medical_kit(hooks, E)
             compat.wrap_g5_reinforcements(hooks, E)
             compat.wrap_reinf_drag_script_utils(hooks)
+            perf.install_sim(hooks, S_sys)
 
             -- Rebuild initial sorted entity_ids from any entities inserted directly during init
             if hooks.reset_entity_ids then
@@ -463,6 +524,7 @@ local function install_sim_init_hook(hooks, sim, E)
                 end
                 table.sort(hooks.entity_ids)
             end
+            perf.reset(store, hooks.orig_pairs)
 
             if hooks:is_mp_active() then
                 hooks.coop:on_after_sim_init(store)
@@ -488,7 +550,6 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 if hooks:is_mp_active() then
                     compat.preserve_tower_swap_owner(st, e)
                 end
-                hooks.sso_mutation_gen = (hooks.sso_mutation_gen or 0) + 1
             end
             local ok_i, err_i = pcall(orig_insert, self_sim, e)
             if is_local then
@@ -498,12 +559,14 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 end
                 prng:exit_visual()
                 hooks.local_entity_depth = hooks.local_entity_depth - 1
-            else
-                hooks.sso_mutation_gen = (hooks.sso_mutation_gen or 0) + 1
             end
             if not ok_i then error(err_i) end
             if self_sim.store == hooks.active_store and e and e.id and self_sim.store.entities[e.id] == e then
                 hooks:add_entity_id(e.id)
+                if not is_local then
+                    bump_sso_gen_for_entity(hooks, e)
+                    perf.on_insert(self_sim.store, e)
+                end
                 if hooks:is_mp_active() and e.hero then
                     hooks.coop:on_entity_inserted(e)
                 end
@@ -533,8 +596,6 @@ local function install_sim_entity_hooks(hooks, sim, E)
             if is_local then
                 hooks.local_entity_depth = hooks.local_entity_depth + 1
                 prng:enter_visual()
-            else
-                hooks.sso_mutation_gen = (hooks.sso_mutation_gen or 0) + 1
             end
             local ok_r, err_r = pcall(orig_remove, self_sim, e)
             if is_local then
@@ -544,12 +605,90 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 end
                 prng:exit_visual()
                 hooks.local_entity_depth = hooks.local_entity_depth - 1
-            else
-                hooks.sso_mutation_gen = (hooks.sso_mutation_gen or 0) + 1
             end
             if not ok_r then error(err_r) end
+            if st == hooks.active_store and e and e.id and st.entities[e.id] == nil then
+                hooks.entity_tombstones = (hooks.entity_tombstones or 0) + 1
+                if not is_local then
+                    bump_sso_gen_for_entity(hooks, e)
+                    perf.on_remove(st, e)
+                end
+            end
         end
     end)
+end
+
+local function run_do_tick_body(hooks, self_sim, d)
+    local mp_on = hooks:is_mp_active()
+    local tl = TICK_LENGTH
+    d.tick = d.tick + 1
+    d.tick_ts = d.tick * tl
+    d.ts = d.tick_ts
+
+    if mp_on then
+        hooks.coop:on_tick_begin(d)
+    end
+
+    -- 1. Flush tick-synchronized player commands BEFORE pending_inserts/systems
+    commands:flush_tick(d.tick, game, hooks.boot)
+
+    -- 2. Standard entity insert/remove flush
+    if self_sim.flush_pending_entities then
+        self_sim:flush_pending_entities()
+    else
+        while #d.pending_inserts > 0 do
+            self_sim:insert_entity(table.remove(d.pending_inserts, 1))
+        end
+        while #d.pending_removals > 0 do
+            self_sim:remove_entity(table.remove(d.pending_removals, 1))
+        end
+    end
+
+    -- Compact entity_ids right after batch removals so every system & filter scans zero tombstones
+    if (hooks.entity_tombstones or 0) >= 16 and hooks.compact_entity_ids then
+        hooks:compact_entity_ids(d.entities)
+    end
+
+    -- 3. Run all simulation systems in exact order; isolate visual systems & account Co-op gold deltas
+    local sys_cnt = self_sim.systems_on_update_count or #self_sim.systems_on_update
+    for i = 1, sys_cnt do
+        local sys = self_sim.systems_on_update[i]
+        if hooks.VISUAL_SYSTEMS[sys.name] then
+            hooks.local_entity_depth = hooks.local_entity_depth + 1
+            prng:enter_visual()
+            local ok_vs, err_vs = pcall(sys.on_update, sys, tl, d.tick_ts, d)
+            prng:exit_visual()
+            hooks.local_entity_depth = hooks.local_entity_depth - 1
+            if not ok_vs then error(err_vs) end
+        elseif mp_on and sys.name == "tower_upgrade" then
+            hooks.coop:before_tower_upgrade(d)
+            sys:on_update(tl, d.tick_ts, d)
+            hooks.coop:after_tower_upgrade(d)
+        elseif mp_on and sys.name ~= "main_script" then
+            local gold_before = d.player_gold or 0
+            sys:on_update(tl, d.tick_ts, d)
+            local gdelta = (d.player_gold or 0) - gold_before
+            if gdelta ~= 0 then
+                hooks.coop:on_system_gold_delta(d, gdelta, nil)
+            end
+        else
+            sys:on_update(tl, d.tick_ts, d)
+        end
+    end
+
+    -- 4. Keep entity_ids compact if any direct removals happened during systems
+    if ((hooks.entity_tombstones or 0) >= 32 or #hooks.entity_ids > (d.entity_count or 0) + 64)
+        and hooks.compact_entity_ids then
+        hooks:compact_entity_ids(d.entities)
+    end
+
+    -- 5. Record / Verify checksum every 30 ticks (while store.player_gold is still canonical!)
+    if mp_on and hooks.lockstep then
+        hooks.lockstep:on_tick_end(d)
+        hooks.coop:on_tick_end(d)
+    elseif hooks.replay then
+        hooks.replay:on_tick_end(d)
+    end
 end
 
 local function install_sim_tick_hooks(hooks, sim, km)
@@ -575,74 +714,7 @@ local function install_sim_tick_hooks(hooks, sim, km)
             local d = self_sim.store
             hooks.sim_exec_depth = hooks.sim_exec_depth + 1
             prng:enter_sim()
-
-            local ok_tick, err_tick = pcall(function()
-                local mp_on = hooks:is_mp_active()
-                local tl = TICK_LENGTH
-                d.tick = d.tick + 1
-                d.tick_ts = d.tick * tl
-                d.ts = d.tick_ts
-
-                if mp_on then
-                    hooks.coop:on_tick_begin(d)
-                end
-
-                -- 1. Flush tick-synchronized player commands BEFORE pending_inserts/systems
-                commands:flush_tick(d.tick, game, hooks.boot)
-
-                -- 2. Standard entity insert/remove flush
-                if self_sim.flush_pending_entities then
-                    self_sim:flush_pending_entities()
-                else
-                    while #d.pending_inserts > 0 do
-                        self_sim:insert_entity(table.remove(d.pending_inserts, 1))
-                    end
-                    while #d.pending_removals > 0 do
-                        self_sim:remove_entity(table.remove(d.pending_removals, 1))
-                    end
-                end
-
-                -- 3. Run all simulation systems in exact order; isolate visual systems & account Co-op gold deltas
-                local sys_cnt = self_sim.systems_on_update_count or #self_sim.systems_on_update
-                for i = 1, sys_cnt do
-                    local sys = self_sim.systems_on_update[i]
-                    if hooks.VISUAL_SYSTEMS[sys.name] then
-                        hooks.local_entity_depth = hooks.local_entity_depth + 1
-                        prng:enter_visual()
-                        local ok_vs, err_vs = pcall(sys.on_update, sys, tl, d.tick_ts, d)
-                        prng:exit_visual()
-                        hooks.local_entity_depth = hooks.local_entity_depth - 1
-                        if not ok_vs then error(err_vs) end
-                    elseif mp_on and sys.name == "tower_upgrade" then
-                        hooks.coop:before_tower_upgrade(d)
-                        sys:on_update(tl, d.tick_ts, d)
-                        hooks.coop:after_tower_upgrade(d)
-                    elseif mp_on and sys.name ~= "main_script" then
-                        local gold_before = d.player_gold or 0
-                        sys:on_update(tl, d.tick_ts, d)
-                        local gdelta = (d.player_gold or 0) - gold_before
-                        if gdelta ~= 0 then
-                            hooks.coop:on_system_gold_delta(d, gdelta, nil)
-                        end
-                    else
-                        sys:on_update(tl, d.tick_ts, d)
-                    end
-                end
-
-                -- 4. Lazy compact entity_ids if too many deleted tombstones accumulated
-                if #hooks.entity_ids > (d.entity_count or 0) * 2 + 128 then
-                    hooks:compact_entity_ids(d.entities)
-                end
-
-                -- 5. Record / Verify checksum every 30 ticks (while store.player_gold is still canonical!)
-                if mp_on and hooks.lockstep then
-                    hooks.lockstep:on_tick_end(d)
-                    hooks.coop:on_tick_end(d)
-                elseif hooks.replay then
-                    hooks.replay:on_tick_end(d)
-                end
-            end)
-
+            local ok_tick, err_tick = pcall(run_do_tick_body, hooks, self_sim, d)
             prng:exit_sim()
             hooks.sim_exec_depth = hooks.sim_exec_depth - 1
             if not ok_tick then error(err_tick) end
