@@ -3,7 +3,7 @@
   "protocol": 3,
   "fl_version": "8.2.0",
   "released_at": "2026-11-30",
-  "notes": "v2.5.7 热更新链路全面修复与架构模块化升级（零协议破坏，PC/安卓无缝热更，全面修复国内玩家更新失败问题）：1)【彻底解决 Gitee Raw HTTP 451 更新失败】对 catalog.lua 内 387 条关卡/英雄/塔专有名词做 WAF 安全编码（运行期逐字节还原），推送后连 v2.2.0~v2.5.6 老版本也可直接走国内 Gitee 200 无梯子热更；2)【新增 Gitee API v5 国内 Base64 兜底源】在热更新器与一键安装器中增加 Gitee Raw -> Gitee API v5 -> GitHub 三级自动容灾与瞬断重试；3)【修复 Windows 中文安装路径与 UAC 目录写入失败】PC 端热更全面改用 Win32 WideChar API（CreateDirectoryW/CreateFileW），支持任意中文文件夹与新子目录，若安装目录只读自动无感回落存档目录；4)【WinINet 连接池与残留代理自动旁路】补齐真实 HTTP 状态码检查、12 秒超时、Keep-Alive 复用提速及异常残留系统代理自动直连回退；5)【P0/P1/P2 模块化清理与单测加固】收口旧服 VOICE(l=-1) 兼容隧道、拆分 5 个高内聚子模块与全部超 150 行函数（0 文件超千行 / 0 函数超 150 行 / 27 套单测全绿）。",
+  "notes": "v2.5.7 热更新链路全面修复与架构模块化升级（零协议破坏，PC/安卓无缝热更，全面修复国内玩家更新失败问题）：1)【彻底解决 Gitee Raw HTTP 451 更新失败】对 catalog.lua 内 387 条关卡/英雄/塔专有名词做 WAF 安全编码（运行期逐字节还原），推送后连 v2.2.0~v2.5.6 老版本也可直接走国内 Gitee 200 直连热更；2)【新增 Gitee API v5 国内 Base64 兜底源】在热更新器与一键安装器中增加 Gitee Raw -> Gitee API v5 -> GitHub 三级自动容灾与瞬断重试；3)【修复 Windows 中文安装路径与 UAC 目录写入失败】PC 端热更全面改用 Win32 WideChar API（CreateDirectoryW/CreateFileW），支持任意中文文件夹与新子目录，若安装目录只读自动无感回落存档目录；4)【WinINet 连接池与残留代理自动旁路】补齐真实 HTTP 状态码检查、12 秒超时、Keep-Alive 复用提速及异常残留系统代理自动直连回退；5)【P0/P1/P2 模块化清理与单测加固】收口旧服 VOICE(l=-1) 兼容隧道、拆分 5 个高内聚子模块与全部超 150 行函数（0 文件超千行 / 0 函数超 150 行 / 27 套单测全绿）。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "9E96CCFD039870189AC5CC7297DABDA6553112175E8DAC1B3CDBFA5D407A736E",

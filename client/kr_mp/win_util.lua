@@ -472,7 +472,7 @@ local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
         st.wininet, st.hNet = wi, hNet
     end
     local body, tag, status = kr_wininet_fetch_once(st.wininet, st.hNet, url, max_bytes)
-    -- If PRECONFIG (system proxy) failed to connect (e.g. closed Clash/v2rayN leftover proxy), retry DIRECT once!
+    -- If PRECONFIG (system proxy) failed to connect (e.g. stale/closed local proxy), retry DIRECT once!
     if not body and tag == "wininet_openurl_fail" and not st.direct then
         local wi2, hNet2 = kr_wininet_open(ua, to, 1)
         if wi2 and hNet2 ~= nil then
