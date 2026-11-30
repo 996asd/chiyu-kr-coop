@@ -8,54 +8,20 @@ local proto = require("kr_mp.proto")
 local fonts = require("kr_mp.fonts")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
+local transport = require("kr_mp.transport")
 local updater = require("kr_mp.updater")
 local lobby_prefs = require("kr_mp.lobby_prefs")
 local lobby_net = require("kr_mp.lobby_net")
+local lobby_room = require("kr_mp.lobby_room")
 local lobby_input = require("kr_mp.lobby_input")
 local lobby_draw = require("kr_mp.lobby_draw")
 local autotest = require("kr_mp.autotest")
 local stage_flow = require("kr_mp.stage_flow")
 
-local DELAY_LABELS = {
-    [2] = "缓冲:局域网100ms",
-    [3] = "缓冲:低抖150ms",
-    [4] = "缓冲:樱花200ms",
-    [6] = "缓冲:抗抖300ms",
-}
-
-local function normalize_delay_turns(v)
-    local n = tonumber(v) or proto.INPUT_DELAY_TURNS
-    if n >= 6 then return 6 end
-    if n >= 4 then return 4 end
-    if n >= 3 then return 3 end
-    return 2
-end
-
-local function copy_array(t)
-    local out = {}
-    for i = 1, #(t or {}) do out[i] = t[i] end
-    return out
-end
-
-local function ensure_room_defaults(r)
-    if not r then return end
-    if not r.heroes then r.heroes = { catalog.DEFAULT_HERO_1 or 53, catalog.DEFAULT_HERO_2 or 54 } end
-    r.heroes[1] = catalog.sanitize_hero_idx(r.heroes[1], catalog.DEFAULT_HERO_1 or 53)
-    r.heroes[2] = catalog.sanitize_hero_idx(r.heroes[2], catalog.DEFAULT_HERO_2 or 54)
-    if not r.towers or #r.towers == 0 then
-        r.towers = copy_array(catalog.DEFAULT_TOWERS)
-    end
-    r.level_idx = tonumber(r.level_idx) or 101
-    r.level_mode = tonumber(r.level_mode) or 1
-    local d = tonumber(r.level_difficulty) or 2
-    if d < 1 or d > 4 then d = 2 end
-    r.level_difficulty = math.floor(d)
-    r.econ_mode = r.econ_mode or "independent"
-    r.tower_mode = r.tower_mode or "owned"
-    r.input_delay_turns = normalize_delay_turns(r.input_delay_turns)
-    if r.auto_next_stage == nil then r.auto_next_stage = true end
-    loadout.normalize_room_loadout(r)
-end
+local DELAY_LABELS = lobby_room.DELAY_LABELS
+local normalize_delay_turns = lobby_room.normalize_delay_turns
+local copy_array = lobby_room.copy_array
+local ensure_room_defaults = lobby_room.ensure_room_defaults
 
 local lobby = {
     DELAY_LABELS = DELAY_LABELS,
@@ -310,228 +276,37 @@ function lobby:send_reconnect_online(sess, silent) return lobby_net.send_reconne
 function lobby:reconnect_online_session(sess) return lobby_net.reconnect_online_session(self, sess) end
 function lobby:leave_room() return lobby_net.leave_room(self) end
 
-function lobby:return_to_lobby()
-    if not self.transport or not self.transport:is_connected()
-        or (self.lockstep and self.lockstep.phase == "DISCONNECTED") then
-        self:leave_room()
-        self.open = true
-        return false
-    end
-    local sent = self.transport:send({ t = "RETURN_LOBBY", pid = self.local_pid })
-    if not sent then
-        self:leave_room()
-        self.open = true
-        return false
-    end
-    if not self.transport:is_online() then
-        self:on_return_lobby(self.local_pid)
-    end
-    return true
-end
-
-function lobby:on_return_lobby(by_pid, room_data, msg)
-    self.direct_auto_retry = nil
-    self.online_reconnecting_room = false
-    self._pending_lobby_reconnect = false
-    if self.overlay then self.overlay.voice_panel_open = false end
-    -- Old online server fallback: Host silently bounces through RETURN_LOBBY -> UPDATE_ROOM -> START_MATCH without flashing War Table
-    if self.role == "host" and self._pending_chain_stage then
-        local pending = self._pending_chain_stage
-        self._pending_chain_stage = nil
-        if room_data then self.room = room_data; ensure_room_defaults(self.room) end
-        self.room.level_idx = pending.level_idx
-        ensure_room_defaults(self.room)
-        local peer_ok = (msg == nil or msg.peer_connected == nil) and true or (msg.peer_connected == true)
-        self.peer_connected = peer_ok
-        self.local_ready = true
-        self.peer_ready = peer_ok
-        self.open = false
-        self.sub_modal = nil
-        self:save_prefs()
-        if peer_ok and self:is_room_link_alive() then
-            self:broadcast_room_state()
-            if self:host_start_match(true) then
-                return
-            end
-        end
-    end
-    self._pending_chain_stage = nil
-    stage_flow:reset()
-    if self.coop and self.coop:is_active() then
-        self.coop:leave_match()
-    end
-    if not self.transport:is_online() then
-        self:clear_saved_session()
-    end
-    if room_data then
-        self.room = room_data
-        ensure_room_defaults(self.room)
-    end
-    if main and main.handler and main.handler.active_item then
-        local ai = main.handler.active_item
-        local nm = ai.item_name
-        if ai == game or (nm ~= "slots" and nm ~= "splash" and not ai.is_transition) then
-            main.handler.next_item_name = "slots"
-            main.handler.next_item_args = {}
-        end
-    end
-    local peer_ok = true
-    if msg and msg.peer_connected ~= nil then
-        peer_ok = (msg.peer_connected == true)
-    end
-    local rdy_ok = peer_ok
-    if msg and msg.peer_ready ~= nil then
-        rdy_ok = peer_ok and (msg.peer_ready == true)
-    end
-    self.peer_connected = peer_ok
-    self.local_ready = true
-    self.peer_ready = rdy_ok
-    self.view = "room"
-    self.sub_modal = nil
-    self.open = true
-    if self.role == "host" and not self.transport:is_online() then
-        self:broadcast_room_state()
-    end
-    self.boot:log("[LOBBY] Returned to War Table without disconnecting (by P%d, peer=%s)", tonumber(by_pid) or 0, tostring(peer_ok))
-    self.overlay:show_toast(string.format("%dP 返回战桌（连接保持不断），可直接换关或再次出征！", tonumber(by_pid) or 0), 3.0)
-end
-
+function lobby:return_to_lobby() return lobby_room.return_to_lobby(self) end
+function lobby:on_return_lobby(by_pid, room_data, msg) return lobby_room.on_return_lobby(self, by_pid, room_data, msg) end
 function lobby:launch_chain_stage(target_level_idx, reason, requested_by_pid)
-    if self.role ~= "host" then return false end
-    local target = math.floor(tonumber(target_level_idx) or 0)
-    if target < 1 or target > 999 then return false end
-    if self.transport:is_online() and not self:is_room_link_alive() then
-        self.overlay:show_toast("与公网服务器连接已断开，无法切换关卡！", 3.5)
-        return false
-    end
-    if not self.peer_connected then
-        self.overlay:show_toast("2P 队友未在线，无法切换关卡！", 3.5)
-        return false
-    end
-    ensure_room_defaults(self.room)
-    self.room.level_idx = target
-    local label = catalog.get_stage_label(target)
-    local prefix = (reason == "restart") and "正在原地重开：" or "正在自动进入下一关："
-    if self.overlay then self.overlay:show_toast(prefix .. label, 2.5) end
-    if self.transport:is_online() and self.server_direct_next_ok ~= true then
-        self._pending_chain_stage = { level_idx = target, reason = reason or "next" }
-        self.boot:log("[LOBBY] Old online server -> silent chain bounce to level=%d (reason=%s)", target, tostring(reason))
-        local sent = self.transport:send({ t = "RETURN_LOBBY", pid = 1 })
-        if not sent then self._pending_chain_stage = nil; return false end
-        return true
-    end
-    self.boot:log("[LOBBY] Direct chaining to level=%d (reason=%s, by=P%d, online=%s)",
-        target, tostring(reason), tonumber(requested_by_pid) or 1, tostring(self.transport:is_online()))
-    return self:host_start_match(true)
+    return lobby_room.launch_chain_stage(self, target_level_idx, reason, requested_by_pid)
 end
-
-function lobby:host_start_match(is_chain)
-    if self.role ~= "host" then return false end
-    if self.transport:is_online() and not self:is_room_link_alive() then
-        self.overlay:show_toast("与公网服务器连接已断开，无法发车！请等待自动重连或关闭重开房间。", 4.0)
-        return false
-    end
-    if not self.peer_connected then
-        self.overlay:show_toast("请等待 2P 队友加入后再开局！", 3)
-        return false
-    end
-    ensure_room_defaults(self.room)
-    if #self.room.towers < 1 then
-        self.overlay:show_toast("请至少选择 1 座防御塔！", 3)
-        return false
-    end
-
-    local seed = (os.time() % 900000) + 100000
-    local match_id = string.format("%06d-%06d", os.time() % 1000000, math.random(100000, 999999))
-    local slot_snap = self.coop:build_host_slot_snapshot(self.room.heroes, self.room.towers, self.room)
-    local delay_turns = normalize_delay_turns(self.room.input_delay_turns)
-    local measured_rtt = (self.transport and self.transport:get_rtt_ms()) or 0
-    if not autotest:is_active() then
-        if delay_turns < 6 and measured_rtt >= 110 then
-            delay_turns = 6
-            self.room.input_delay_turns = 6
-            self.overlay:show_toast(string.format("检测到较高延迟 (%dms)，已自动启用【抗抖300ms】缓冲！", measured_rtt), 2.8)
-        elseif delay_turns < 4 and measured_rtt >= 25 then
-            delay_turns = 4
-            self.room.input_delay_turns = 4
-            self.overlay:show_toast(string.format("检测到跨网延迟 (%dms)，已自动启用【樱花200ms】防卡顿缓冲！", measured_rtt), 2.8)
-        end
-    end
-    local cfg = {
-        match_id = match_id,
-        level_idx = self.room.level_idx,
-        level_mode = self.room.level_mode or 1,
-        level_difficulty = self.room.level_difficulty or 2,
-        seed = seed,
-        tick_len = TICK_LENGTH or (1 / 60),
-        turn_ticks = proto.TURN_TICKS,
-        input_delay_turns = delay_turns,
-        econ_mode = self.room.econ_mode,
-        tower_mode = self.room.tower_mode,
-        heroes = { self.room.heroes[1], self.room.heroes[2] },
-        hero_skills = proto.deep_copy(self.room.hero_skills),
-        towers = copy_array(self.room.towers),
-        tower_era = loadout.normalize_tower_era(self.room.tower_era),
-        cataclysm = self.room.cataclysm,
-        reinforcements = { self.room.reinforcements[1], self.room.reinforcements[2] },
-        max_tech = (self.room.max_tech ~= false),
-        auto_next_stage = (self.room.auto_next_stage ~= false),
-        slot_snapshot = slot_snap,
-    }
-
-    self.boot:log("[LOBBY] Host launching 2P Co-op match (online=%s, chain=%s, level=%d, seed=%d, delay=%d, econ=%s, tower=%s, deck=%d)",
-        tostring(self.transport:is_online()), tostring(is_chain == true), cfg.level_idx, cfg.seed, cfg.input_delay_turns, cfg.econ_mode, cfg.tower_mode, #cfg.towers)
-    local sent_ok = self.transport:send({ t = "START_MATCH", cfg = cfg, direct_chain = (is_chain == true) })
-    if not sent_ok then
-        self.overlay:show_toast("发送开局指令失败：网络连接已断开！请等待重连或退出重开房间。", 4.0)
-        return false
-    end
-    self:save_prefs()
-
-    if not self.transport:is_online() then
-        if self.chat then self.chat:close_input(true) end
-        self.open = false
-        self.sub_modal = nil
-        self.coop:prepare_match(1, cfg)
-    end
-    return true
-end
-
-function lobby:toggle_ready(force_ready)
-    if self.view ~= "room" or self.role ~= "client" then return false end
-    if not self:is_room_link_alive() then
-        self.overlay:show_toast("与房间连接已断开，请等待自动重连或退出重新进房！", 3.5)
-        return false
-    end
-    local next_state = (type(force_ready) == "boolean") and force_ready or (not self.local_ready)
-    if self.local_ready == next_state then return self.local_ready end
-    self.local_ready = next_state
-    local sent_ok = self.transport:send({
-        t = "SET_GUEST",
-        ready = self.local_ready,
-        hero_idx = self.room and self.room.heroes and self.room.heroes[2] or (catalog.DEFAULT_HERO_2 or 54),
-        reinf = self.room and self.room.reinforcements and self.room.reinforcements[2] or loadout.DEFAULT_REINF,
-    })
-    if not sent_ok then
-        self.local_ready = not next_state
-        self.overlay:show_toast("同步准备状态失败：网络连接已中断！", 3.5)
-        return false
-    end
-    return self.local_ready
-end
+function lobby:host_start_match(is_chain) return lobby_room.host_start_match(self, is_chain) end
+function lobby:toggle_ready(force_ready) return lobby_room.toggle_ready(self, force_ready) end
 
 -- === Incoming Network Message Router (Table-Driven) ===
 
 local MSG_HANDLERS = {}
 
-function MSG_HANDLERS.VOICE(self, msg)
-    if lobby_input.try_handle_voice_relay(self, msg) then return end
-    if type(msg) == "table" and msg.l == -1 and type(msg.d) == "string" then
-        if self.boot and self.boot.ping_wheel and self.boot.ping_wheel:try_handle_voice_ping(msg) then
-            return
+local COMPAT_VOICE_HANDLERS = {
+    stage = function(self, _, lvl) if lvl then lobby_input.apply_guest_stage(self, lvl) end end,
+    patch = function(self, _, patch)
+        if type(patch) == "table" and self.role == "host" and self.view == "room"
+            and not (self.coop and self.coop:is_active()) and lobby_input.apply_guest_patch(self, patch) then
+            self:broadcast_room_state()
         end
+    end,
+    ping  = function(self, _, data) if data and self.boot and self.boot.ping_wheel then self.boot.ping_wheel:on_remote_ping(data) end end,
+    chat  = function(self, msg, text) if text and self.chat then self.chat:on_remote_message(msg.pid, text) end end,
+}
+
+function MSG_HANDLERS.VOICE(self, msg)
+    local kind, payload = transport.decode_compat(msg)
+    if kind then
+        local fn = COMPAT_VOICE_HANDLERS[kind]
+        if fn then fn(self, msg, payload) end
+        return
     end
-    if self.chat and self.chat:try_handle_legacy_voice_chat(msg) then return end
     if self.voice then self.voice:on_voice_message(msg) end
 end
 

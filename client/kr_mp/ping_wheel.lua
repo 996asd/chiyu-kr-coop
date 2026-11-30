@@ -10,9 +10,9 @@
 -- (works instantly even while PAUSED and across ALL Go server versions v2.3.0+, zero DESYNC risk).
 local fonts = require("kr_mp.fonts")
 local prng = require("kr_mp.prng")
+local transport = require("kr_mp.transport")
 local ui = require("kr_mp.ui_assets")
 
-local PING_PREFIX = "!PING:"
 local DEADZONE_PX = 24
 local WHEEL_OUTER_R = 84
 local WHEEL_INNER_R = 26
@@ -255,11 +255,7 @@ function ping_wheel:send_ping(kind, wx, wy)
     if tr and tr:is_connected() then
         if tr:is_online() then
             if not self.lobby or self.lobby.server_voice_ok ~= false then
-                tr:send({
-                    t = "VOICE",
-                    d = string.format("%s%s:%.1f:%.1f", PING_PREFIX, k, qx, qy),
-                    l = -1,
-                })
+                transport.send_compat(tr, "ping", { kind = k, wx = qx, wy = qy })
             end
         else
             tr:send({ t = "MAP_PING", pid = pid, kind = k, wx = qx, wy = qy })
@@ -287,16 +283,9 @@ function ping_wheel:on_remote_ping(msg)
 end
 
 function ping_wheel:try_handle_voice_ping(msg)
-    if type(msg) ~= "table" or msg.l ~= -1 or type(msg.d) ~= "string" then
-        return false
-    end
-    if msg.d:sub(1, #PING_PREFIX) ~= PING_PREFIX then
-        return false
-    end
-    local kind, wxs, wys = msg.d:match("^!PING:([a-z]+):([%-]?%d+%.?%d*):([%-]?%d+%.?%d*)$")
-    if kind and wxs and wys then
-        self:on_remote_ping({ pid = msg.pid, kind = kind, wx = tonumber(wxs), wy = tonumber(wys) })
-    end
+    local kind, data = transport.decode_compat(msg)
+    if kind ~= "ping" then return false end
+    if data then self:on_remote_ping(data) end
     return true
 end
 

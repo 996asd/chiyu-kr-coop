@@ -10,7 +10,7 @@ local M = {}
 
 local ignored_td_eid = setmetatable({}, { __mode = "k" })
 
-local function install_sim_field_guards(hooks, game_gui)
+local function install_notification_guards(hooks, game_gui)
     if NotificationView then
         hooks.wrap_once(NotificationView, "show", "gui_guard", function(orig_noti_show)
             return function(self_nv, id, no_transition, force_show)
@@ -47,7 +47,9 @@ local function install_sim_field_guards(hooks, game_gui)
     if hooks:is_sync_active() and game_gui.hud_noti_queue and game_gui.hud_noti_queue.remove_children then
         pcall(game_gui.hud_noti_queue.remove_children, game_gui.hud_noti_queue)
     end
+end
 
+local function install_selection_guards(hooks, game_gui)
     -- Preserve e.trigger_deselect across select_entity / PickView:update (prevents ray-tower lock DESYNC)
     hooks.wrap_once(game_gui, "select_entity", "td_sel", function(orig_sel_ent)
         return function(self_gui, e, ...)
@@ -102,7 +104,9 @@ local function install_sim_field_guards(hooks, game_gui)
             if not ok_u then error(err_u) end
         end
     end)
+end
 
+local function install_tower_menu_field_guards(hooks, game_gui)
     -- Preserve entity.ui.hover_active & entity.ui.args across TowerMenuButton:on_enter/on_exit
     -- Prevents local mouse hover on Arcane Wizard (empowerment), Crossbow Fort (eagle), and KR6 aura towers
     -- from spawning simulation preview decals inside sim:do_tick on only one peer (causes immediate DESYNC!).
@@ -190,6 +194,12 @@ local function install_sim_field_guards(hooks, game_gui)
             return r1
         end
     end)
+end
+
+local function install_sim_field_guards(hooks, game_gui)
+    install_notification_guards(hooks, game_gui)
+    install_selection_guards(hooks, game_gui)
+    install_tower_menu_field_guards(hooks, game_gui)
 end
 
 local function wrap_ui_info_query(hooks, tbl, method_name)

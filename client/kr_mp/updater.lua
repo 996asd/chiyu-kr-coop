@@ -8,10 +8,12 @@
 local proto = require("kr_mp.proto")
 
 local updater = {
-    GITEE_VERSION_URL   = "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/version.json",
-    GITHUB_VERSION_URL  = "https://raw.githubusercontent.com/996asd/chiyu-kr-coop/main/version.json",
-    GITEE_CLIENT_BASE   = "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/client/",
-    GITHUB_CLIENT_BASE  = "https://raw.githubusercontent.com/996asd/chiyu-kr-coop/main/client/",
+    GITEE_VERSION_URL     = "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/version.json",
+    GITEE_API_VERSION_URL = "gitee_api://chiyu-studio/chiyu-kr-coop/main/version.json",
+    GITHUB_VERSION_URL    = "https://raw.githubusercontent.com/996asd/chiyu-kr-coop/main/version.json",
+    GITEE_CLIENT_BASE     = "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/client/",
+    GITEE_API_CLIENT_BASE = "gitee_api://chiyu-studio/chiyu-kr-coop/main/client/",
+    GITHUB_CLIENT_BASE    = "https://raw.githubusercontent.com/996asd/chiyu-kr-coop/main/client/",
     DEFAULT_DOWNLOAD_GITEE  = "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
     DEFAULT_DOWNLOAD_GITHUB = "https://github.com/996asd/chiyu-kr-coop/releases",
 
@@ -39,6 +41,9 @@ local updater = {
     ota_manifest_raw = nil,
     ota_manifest_ver = nil,
     ota_base_urls = nil,
+    ota_manifest_tried_manual = false,
+    auto_apply_on_ready = false,
+    last_ota_err = nil,
 
     _thread = nil,
     _channel = nil,
@@ -125,27 +130,84 @@ updater.sha256_hex = sha256_hex
 
 local win_util = require("kr_mp.win_util")
 
-local HTTP_FETCH_SRC = win_util.WININET_THREAD_GET_SRC .. [===[
-local function kr_http_fetch(url, max_bytes)
-    max_bytes = max_bytes or (2 * 1024 * 1024)
+local GITEE_API_DECODE_SRC = [===[
+local KR_B64_MAP = {}
+do
+    local alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for i = 1, #alpha do KR_B64_MAP[alpha:byte(i)] = i - 1 end
+end
+local function kr_b64_decode(s)
+    if type(s) ~= "string" then return nil end
+    local clean = s:gsub("\\/", "/"):gsub("\\[nrt]", ""):gsub("[^A-Za-z0-9+/=]", "")
+    local n = #clean
+    if n == 0 or (n % 4) ~= 0 then return nil end
+    local out = {}
+    local i = 1
+    while i <= n do
+        local a = KR_B64_MAP[clean:byte(i)]
+        local b = KR_B64_MAP[clean:byte(i + 1)]
+        local c3 = clean:byte(i + 2)
+        local c4 = clean:byte(i + 3)
+        if not a or not b then return nil end
+        local c = (c3 == 61) and 0 or KR_B64_MAP[c3]
+        local d = (c4 == 61) and 0 or KR_B64_MAP[c4]
+        if not c or not d then return nil end
+        local v = a * 262144 + b * 4096 + c * 64 + d
+        out[#out + 1] = string.char(math.floor(v / 65536) % 256)
+        if c3 ~= 61 then out[#out + 1] = string.char(math.floor(v / 256) % 256) end
+        if c4 ~= 61 then out[#out + 1] = string.char(v % 256) end
+        i = i + 4
+    end
+    return table.concat(out)
+end
+local function kr_decode_gitee_api_json(body)
+    if type(body) ~= "string" or #body < 16 then return nil, "gitee_api_empty" end
+    local enc = body:match('"encoding"%s*:%s*"([^"]+)"')
+    if enc ~= "base64" then return nil, "gitee_api_no_b64" end
+    local raw_b64 = body:match('"content"%s*:%s*"([^"]*)"')
+    if not raw_b64 then return nil, "gitee_api_no_content" end
+    local decoded = kr_b64_decode(raw_b64)
+    if not decoded or #decoded == 0 then return nil, "gitee_api_b64_fail" end
+    return decoded, nil
+end
+]===]
+
+updater._decode_gitee_api_json = assert(loadstring(GITEE_API_DECODE_SRC .. "\nreturn kr_decode_gitee_api_json"))()
+
+local HTTP_FETCH_SRC = win_util.WININET_THREAD_GET_SRC .. "\n" .. GITEE_API_DECODE_SRC .. [===[
+local function kr_with_bust(u, bust)
+    if not bust or bust == "" then return u end
+    return u .. (u:find("?", 1, true) and "&" or "?") .. "t=" .. bust
+end
+
+local function kr_http_fetch_raw(url, max_bytes, net_state)
+    max_bytes = max_bytes or (3 * 1024 * 1024)
     local errs = {}
 
-    -- 1. Windows WinINet (zero console popup, native TLS)
-    local w_body, w_tag = kr_wininet_get(url, max_bytes, "KR-MP-Updater/2.4", 6000)
-    if w_body then return w_body, "wininet" end
+    -- 1. Windows WinINet (zero console popup, native TLS, Keep-Alive pool, stale-proxy bypass)
+    local w_body, w_tag, w_status = kr_wininet_get(url, max_bytes, "KR-MP-Updater/2.5", 12000, net_state)
+    if w_body then return w_body, w_tag, w_status or 200 end
     if w_tag then errs[#errs + 1] = w_tag end
 
     -- 2. Android / LÖVE 12 built-in LuaHTTPS
     local ok_hs, https = pcall(require, "https")
     if ok_hs and https and https.request then
-        local ok_req, code, body = pcall(https.request, url, { method = "GET" })
+        local ok_req, code, body = pcall(https.request, url, {
+            method = "GET",
+            headers = { ["User-Agent"] = "KR-MP-Updater/2.5" },
+        })
+        if not ok_req then
+            ok_req, code, body = pcall(https.request, url, { method = "GET" })
+        end
         if not ok_req then
             ok_req, code, body = pcall(https.request, url)
         end
-        if ok_req and tonumber(code) == 200 and type(body) == "string" and #body > 0 then
-            return body, "luahttps"
+        local num_code = tonumber(code) or 0
+        if ok_req and num_code == 200 and type(body) == "string" and #body > 0 then
+            return body, "luahttps", 200
         end
         errs[#errs + 1] = "https_" .. tostring(code)
+        return nil, table.concat(errs, "|"), num_code
     end
 
     -- 3. Plain HTTP fallback (local test server / LAN mirror)
@@ -153,61 +215,101 @@ local function kr_http_fetch(url, max_bytes)
         local ok_h, http = pcall(require, "socket.http")
         local ok_l, ltn12 = pcall(require, "ltn12")
         if ok_h and ok_l then
-            http.TIMEOUT = 5
+            http.TIMEOUT = 8
             local resp = {}
             local ok, code = http.request({ url = url, sink = ltn12.sink.table(resp) })
-            if ok and tonumber(code) == 200 then
-                return table.concat(resp), "socket.http"
+            local num_code = tonumber(code) or 0
+            if ok and num_code == 200 then
+                return table.concat(resp), "socket.http", 200
             end
             errs[#errs + 1] = "http_" .. tostring(code)
+            return nil, table.concat(errs, "|"), num_code
         end
     end
 
-    return nil, table.concat(errs, "|")
+    return nil, table.concat(errs, "|"), w_status or 0
+end
+
+local function kr_http_fetch(spec, max_bytes, bust, net_state)
+    local is_gitee_api = (spec:sub(1, 12) == "gitee_api://")
+    local url = spec
+    if is_gitee_api then
+        local owner, repo, ref, fpath = spec:match("^gitee_api://([^/]+)/([^/]+)/([^/]+)/(.+)$")
+        if not (owner and repo and ref and fpath) then
+            return nil, "bad_gitee_api_url", 0
+        end
+        url = string.format("https://gitee.com/api/v5/repos/%s/%s/contents/%s?ref=%s", owner, repo, fpath, ref)
+    end
+    local req_url = kr_with_bust(url, bust)
+    local fetch_limit = is_gitee_api and math.max(max_bytes or 0, 3 * 1024 * 1024) or max_bytes
+    local last_err, last_code = "fetch_failed", 0
+    for attempt = 1, 2 do
+        local body, be, code = kr_http_fetch_raw(req_url, fetch_limit, net_state)
+        if body then
+            if is_gitee_api then
+                local decoded, derr = kr_decode_gitee_api_json(body)
+                if decoded then
+                    return decoded, "gitee_api+" .. tostring(be), 200
+                end
+                return nil, tostring(derr), 200
+            end
+            return body, be, code
+        end
+        last_err, last_code = tostring(be), tonumber(code) or 0
+        -- Deterministic HTTP rejection (403/404/451): immediately fail over to next mirror without sleeping
+        if last_code == 403 or last_code == 404 or last_code == 451 then
+            break
+        end
+        if attempt == 1 and love and love.timer and love.timer.sleep then
+            pcall(love.timer.sleep, 0.35)
+        end
+    end
+    return nil, last_err, last_code
 end
 ]===]
 
--- Worker 1: Check version.json + client/kr_mp/manifest.json
+-- Worker 1: Check version.json + client/kr_mp/manifest.json (with Gitee raw -> Gitee API v5 -> GitHub failover)
 local CHECK_WORKER_CODE = HTTP_FETCH_SRC .. [===[
 local channel_name, ver_urls_str, base_urls_str, bust = ...
 local ch = love.thread.getChannel(channel_name)
+local net_state = {}
 
-local function with_bust(u)
-    if not bust or bust == "" then return u end
-    return u .. (u:find("?", 1, true) and "&" or "?") .. "t=" .. bust
-end
-
-local ver_body, ver_url, ver_backend, last_err = nil, nil, nil, "no_urls"
+local ver_body, ver_url, ver_backend = nil, nil, nil
+local ver_errs = {}
 for url in (ver_urls_str or ""):gmatch("[^\n]+") do
     if #url > 7 then
-        local body, be = kr_http_fetch(with_bust(url), 65536)
+        local body, be = kr_http_fetch(url, 65536, bust, net_state)
         if body and body:match("^%s*{") then
             ver_body, ver_url, ver_backend = body, url, be
             break
         end
-        last_err = tostring(be)
+        ver_errs[#ver_errs + 1] = tostring(be)
     end
 end
 
 if not ver_body then
-    ch:push({ ok = false, err = last_err })
+    kr_wininet_close(net_state)
+    ch:push({ ok = false, err = (#ver_errs > 0) and table.concat(ver_errs, ";") or "no_urls" })
     return
 end
 
--- Also fetch manifest.json for incremental OTA diff (best-effort, non-fatal if absent)
+-- Also fetch manifest.json for incremental OTA diff (best-effort across all mirrors)
 local mf_body, mf_base = nil, nil
+local mf_errs = {}
 for base in (base_urls_str or ""):gmatch("[^\n]+") do
     if #base > 7 then
         local mu = base .. "kr_mp/manifest.json"
-        local body = kr_http_fetch(with_bust(mu), 131072)
+        local body, be = kr_http_fetch(mu, 131072, bust, net_state)
         if body and body:match("^%s*{") and body:find('"files"', 1, true) then
             mf_body = body
             mf_base = base
             break
         end
+        mf_errs[#mf_errs + 1] = tostring(be)
     end
 end
 
+kr_wininet_close(net_state)
 ch:push({
     ok = true,
     url = ver_url,
@@ -215,6 +317,7 @@ ch:push({
     backend = ver_backend,
     manifest_body = mf_body,
     manifest_base = mf_base,
+    manifest_err = (not mf_body and #mf_errs > 0) and table.concat(mf_errs, ";") or nil,
 })
 ]===]
 
@@ -241,17 +344,14 @@ if #items == 0 or #bases == 0 then
     return
 end
 
+local net_state = {}
 local results = {}
 for idx, it in ipairs(items) do
     ch:push({ kind = "progress", done = idx - 1, total = #items, file = it.rel })
     local fetched = nil
-    local last_err = "fetch_failed"
+    local mirror_errs = {}
     for _, base in ipairs(bases) do
-        local u = base .. it.rel
-        if bust and bust ~= "" then
-            u = u .. (u:find("?", 1, true) and "&" or "?") .. "t=" .. bust
-        end
-        local body, be = kr_http_fetch(u, 2 * 1024 * 1024)
+        local body, be = kr_http_fetch(base .. it.rel, 2 * 1024 * 1024, bust, net_state)
         if body and #body > 0 then
             local actual = kr_sha256_hex(body)
             if actual == it.sha then
@@ -262,28 +362,30 @@ for idx, it in ipairs(items) do
                         fetched = body
                         break
                     else
-                        last_err = "lua_syntax:" .. tostring(lerr)
+                        mirror_errs[#mirror_errs + 1] = "lua_syntax:" .. tostring(lerr)
                     end
                 else
                     fetched = body
                     break
                 end
             else
-                last_err = string.format("sha_mismatch(%s!=%s)", actual:sub(1, 8), it.sha:sub(1, 8))
+                mirror_errs[#mirror_errs + 1] = string.format("sha(%s!=%s)", actual:sub(1, 8), it.sha:sub(1, 8))
             end
         else
-            last_err = tostring(be)
+            mirror_errs[#mirror_errs + 1] = tostring(be)
         end
     end
 
     if not fetched then
-        ch:push({ kind = "error", file = it.rel, err = last_err })
+        kr_wininet_close(net_state)
+        ch:push({ kind = "error", file = it.rel, err = (#mirror_errs > 0) and table.concat(mirror_errs, ";") or "fetch_failed" })
         return
     end
     results[it.rel] = fetched
     ch:push({ kind = "progress", done = idx, total = #items, file = it.rel })
 end
 
+kr_wininet_close(net_state)
 ch:push({ kind = "done", files = results })
 ]===]
 
@@ -304,33 +406,75 @@ function updater.is_newer(remote_ver, local_ver)
     return rc > lc
 end
 
+local function has_savedir_ota_marker()
+    local FS = love and love.filesystem
+    if not FS then return false end
+    if FS.getInfo then
+        local ok, info = pcall(FS.getInfo, "kr_mp_ota_active.txt")
+        if ok and info ~= nil then return true end
+    elseif FS.isFile then
+        local ok, isf = pcall(FS.isFile, "kr_mp_ota_active.txt")
+        if ok and isf then return true end
+    end
+    return false
+end
+
+local function clear_stale_savedir_ota()
+    if proto.is_android() or not has_savedir_ota_marker() then return end
+    local FS = love and love.filesystem
+    if not FS then return end
+    local function rm_dir(dir)
+        local ok, items = pcall(FS.getDirectoryItems, dir)
+        if not ok or type(items) ~= "table" then return end
+        for _, name in ipairs(items) do
+            pcall(FS.remove, dir .. "/" .. name)
+        end
+    end
+    rm_dir("kr_mp/assets")
+    rm_dir("kr_mp")
+    pcall(FS.remove, "kr_mp/assets")
+    pcall(FS.remove, "kr_mp")
+    pcall(FS.remove, "kr_mp_ota_active.txt")
+end
+
+local function pc_client_path(rel)
+    local base = win_util.get_base_dir()
+    return base:gsub("[/\\]+$", "") .. "\\" .. rel:gsub("/", "\\")
+end
+
+local function probe_pc_gamedir_writable()
+    local probe = pc_client_path("kr_mp/.ota_write_probe")
+    local dir = probe:match("^(.+)\\[^\\]+$")
+    if dir then win_util.ensure_dir(dir) end
+    local ok = win_util.write_file_utf8(probe, "ok")
+    if ok then
+        win_util.delete_file_utf8(probe)
+        return true
+    end
+    return false
+end
+
 local function read_local_client_file(rel)
-    -- Android reads through love.filesystem (checks SaveDir OTA first, then game.love)
-    if proto.is_android() then
+    -- Android (or PC using SaveDir fallback OTA) reads through love.filesystem first
+    if proto.is_android() or has_savedir_ota_marker() then
         if love and love.filesystem and love.filesystem.read then
             local ok, data = pcall(love.filesystem.read, rel)
             if ok and type(data) == "string" then return data end
         end
-        return nil
+        if proto.is_android() then return nil end
     end
-    -- PC reads directly from source base directory
-    local base = (love and love.filesystem and love.filesystem.getSourceBaseDirectory and love.filesystem.getSourceBaseDirectory()) or "."
-    local p = base:gsub("[/\\]+$", "") .. "\\" .. rel:gsub("/", "\\")
-    local f = io.open(p, "rb")
-    if f then
-        local d = f:read("*a")
-        f:close()
-        return d
-    end
+    -- PC reads directly from source base directory using Win32 CreateFileW (handles Chinese paths!)
+    local data = win_util.read_file_utf8(pc_client_path(rel))
+    if type(data) == "string" then return data end
     if love and love.filesystem and love.filesystem.read then
-        local ok, data = pcall(love.filesystem.read, rel)
-        if ok and type(data) == "string" then return data end
+        local ok, ldata = pcall(love.filesystem.read, rel)
+        if ok and type(ldata) == "string" then return ldata end
     end
     return nil
 end
 
-local function write_local_client_file(rel, bytes)
-    if proto.is_android() then
+local function write_local_client_file(rel, bytes, use_savedir)
+    if proto.is_android() or use_savedir then
         local FS = love and love.filesystem
         if not FS or not FS.write then return false, "no_love_fs" end
         local dir = rel:match("^(.+)/[^/]+$")
@@ -340,16 +484,17 @@ local function write_local_client_file(rel, bytes)
         local ok, err = FS.write(rel, bytes)
         return ok == true, err
     end
-    -- PC writes directly into source base directory (no shadowing in %APPDATA%)
-    local base = (love and love.filesystem and love.filesystem.getSourceBaseDirectory and love.filesystem.getSourceBaseDirectory()) or "."
-    local p = base:gsub("[/\\]+$", "") .. "\\" .. rel:gsub("/", "\\")
-    local f, err = io.open(p, "wb")
-    if not f then return false, err end
-    f:write(bytes)
-    f:flush()
-    f:close()
-    return true, nil
+    -- PC writes directly into source base directory via Win32 WideChar APIs (supports Chinese paths & new subdirs!)
+    local p = pc_client_path(rel)
+    local dir = p:match("^(.+)\\[^\\]+$")
+    if dir and dir ~= "" then
+        win_util.ensure_dir(dir)
+    end
+    return win_util.write_file_utf8(p, bytes)
 end
+
+updater._read_local_client_file = read_local_client_file
+updater._write_local_client_file = write_local_client_file
 
 function updater:init(boot, overlay)
     self.boot = boot
@@ -369,6 +514,9 @@ function updater:get_candidate_urls()
     if self.GITEE_VERSION_URL and #self.GITEE_VERSION_URL > 7 then
         urls[#urls + 1] = self.GITEE_VERSION_URL
     end
+    if self.GITEE_API_VERSION_URL and #self.GITEE_API_VERSION_URL > 7 then
+        urls[#urls + 1] = self.GITEE_API_VERSION_URL
+    end
     if self.GITHUB_VERSION_URL and #self.GITHUB_VERSION_URL > 7 then
         urls[#urls + 1] = self.GITHUB_VERSION_URL
     end
@@ -384,6 +532,9 @@ function updater:get_client_base_urls()
     end
     if self.GITEE_CLIENT_BASE and #self.GITEE_CLIENT_BASE > 7 then
         bases[#bases + 1] = self.GITEE_CLIENT_BASE
+    end
+    if self.GITEE_API_CLIENT_BASE and #self.GITEE_API_CLIENT_BASE > 7 then
+        bases[#bases + 1] = self.GITEE_API_CLIENT_BASE
     end
     if self.GITHUB_CLIENT_BASE and #self.GITHUB_CLIENT_BASE > 7 then
         bases[#bases + 1] = self.GITHUB_CLIENT_BASE
@@ -564,6 +715,33 @@ function updater:note_server_version(server_ver)
                 5.5
             )
         end
+        -- Automatically refresh manifest.json so 1-click OTA becomes ready without opening a browser!
+        if not self.checking and not self.ota_ready and not self.ota_updating and not self.ota_applied then
+            self:start_check(false)
+        end
+    end
+end
+
+-- Unified handler for the lobby top-right update button
+function updater:request_update_action()
+    if self.ota_applied then
+        return self:restart_game()
+    elseif self.ota_updating then
+        if self.overlay then
+            self.overlay:show_toast("正在下载并校验热更新补丁，请稍候几秒...", 2.0)
+        end
+        return false
+    elseif self.ota_ready then
+        return self:start_ota_apply()
+    elseif self.has_update then
+        if not self.ota_manifest_tried_manual and not self.checking then
+            self.ota_manifest_tried_manual = true
+            self.auto_apply_on_ready = true
+            return self:start_check(true)
+        end
+        return self:open_download_page()
+    else
+        return self:start_check(true)
     end
 end
 
@@ -589,6 +767,59 @@ function updater:open_download_page()
     return false
 end
 
+function updater:_commit_ota_files(files_map)
+    local use_savedir = proto.is_android()
+    if not use_savedir and not probe_pc_gamedir_writable() then
+        use_savedir = true
+        if self.boot then
+            self.boot:log("[UPDATER] GameDir read-only/UAC; committing OTA to SaveDir fallback")
+        end
+    end
+    local written = 0
+    for rel, bytes in pairs(files_map) do
+        local ok_w, werr = write_local_client_file(rel, bytes, use_savedir)
+        if not ok_w then
+            if self.boot then
+                self.boot:log("[UPDATER] OTA write failed for %s (savedir=%s): %s", tostring(rel), tostring(use_savedir), tostring(werr))
+            end
+            if self.overlay then
+                self.overlay:show_toast("写入热更新文件失败：" .. tostring(werr), 4.5)
+            end
+            return false
+        end
+        written = written + 1
+    end
+    if self.ota_manifest_raw then
+        write_local_client_file("kr_mp/manifest.json", self.ota_manifest_raw, use_savedir)
+    end
+    if use_savedir then
+        if love and love.filesystem and love.filesystem.write then
+            pcall(love.filesystem.write, "kr_mp_ota_active.txt",
+                tostring(self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION) .. "\n" .. tostring(os.time()))
+        end
+    else
+        clear_stale_savedir_ota()
+    end
+    self.ota_applied = true
+    self.ota_applied_ver = self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION
+    self.ota_ready = false
+    self.has_update = false
+    self.ota_changed_files = nil
+    self.last_ota_err = nil
+    if self.boot then
+        self.boot:log("[UPDATER] OTA hot-update applied! (%d files -> v%s, savedir=%s)",
+            written, tostring(self.ota_applied_ver), tostring(use_savedir))
+    end
+    if self.overlay then
+        self.overlay:show_toast(
+            string.format("热更新完成（共更新 %d 个文件至 v%s）！点击右上角「重启生效」或重开游戏即可！",
+                written, tostring(self.ota_applied_ver)),
+            6.0
+        )
+    end
+    return true
+end
+
 function updater:_poll_ota()
     if not self.ota_updating or not self._ota_channel then return end
     while true do
@@ -599,53 +830,23 @@ function updater:_poll_ota()
         elseif ev.kind == "error" then
             self.ota_updating = false
             self.ota_progress_text = nil
+            self.last_ota_err = string.format("%s: %s", tostring(ev.file or "?"), tostring(ev.err or "network"))
             if self.boot then
                 self.boot:log("[UPDATER] OTA failed on %s: %s", tostring(ev.file), tostring(ev.err))
             end
             if self.overlay then
-                self.overlay:show_toast("热更新校验失败（未改动原文件），请稍后重试或检查网络。", 3.8)
+                local short_file = tostring(ev.file or ""):match("([^/]+)$") or tostring(ev.file or "?")
+                local short_err = tostring(ev.err or "network"):sub(1, 36)
+                self.overlay:show_toast(
+                    string.format("热更新失败（%s: %s），未改动原文件，点按钮可重试。", short_file, short_err),
+                    5.0
+                )
             end
             return
         elseif ev.kind == "done" and type(ev.files) == "table" then
             self.ota_updating = false
             self.ota_progress_text = nil
-            -- Atomic commit: all files already passed SHA-256 + Lua syntax verification!
-            local written = 0
-            for rel, bytes in pairs(ev.files) do
-                local ok_w, werr = write_local_client_file(rel, bytes)
-                if not ok_w then
-                    if self.boot then
-                        self.boot:log("[UPDATER] OTA write failed for %s: %s", tostring(rel), tostring(werr))
-                    end
-                    if self.overlay then
-                        self.overlay:show_toast("写入热更新文件失败：" .. tostring(werr), 4.0)
-                    end
-                    return
-                end
-                written = written + 1
-            end
-            if self.ota_manifest_raw then
-                write_local_client_file("kr_mp/manifest.json", self.ota_manifest_raw)
-            end
-            if proto.is_android() and love and love.filesystem and love.filesystem.write then
-                pcall(love.filesystem.write, "kr_mp_ota_active.txt",
-                    tostring(self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION) .. "\n" .. tostring(os.time()))
-            end
-            self.ota_applied = true
-            self.ota_applied_ver = self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION
-            self.ota_ready = false
-            self.has_update = false
-            self.ota_changed_files = nil
-            if self.boot then
-                self.boot:log("[UPDATER] OTA hot-update applied successfully! (%d files -> v%s)", written, tostring(self.ota_applied_ver))
-            end
-            if self.overlay then
-                self.overlay:show_toast(
-                    string.format("热更新完成（共更新 %d 个文件至 v%s）！点击右上角「重启生效」或重开游戏即可！",
-                        written, tostring(self.ota_applied_ver)),
-                    6.0
-                )
-            end
+            self:_commit_ota_files(ev.files)
             return
         end
     end
@@ -659,6 +860,8 @@ function updater:update(dt)
     if not res then return end
 
     self.checking = false
+    local want_auto_apply = self.auto_apply_on_ready
+    self.auto_apply_on_ready = false
     if not res.ok then
         self.status_text = "检查失败"
         if self.boot then self.boot:log("[UPDATER] Check failed: %s", tostring(res.err)) end
@@ -703,7 +906,6 @@ function updater:update(dt)
         local mf_obj = proto.decode(res.manifest_body)
         if type(mf_obj) == "table" and type(mf_obj.files) == "table" then
             mf_ver = tostring(mf_obj.version or remote_ver)
-            -- Only offer OTA when remote manifest is >= local version (prevents downgrading local dev builds!)
             if not updater.is_newer(proto.MOD_VERSION, mf_ver) then
                 mf_changed = self:_compute_ota_diff(mf_obj)
                 if mf_changed and #mf_changed > 0 then
@@ -715,6 +917,8 @@ function updater:update(dt)
                 end
             end
         end
+    elseif res.manifest_err and self.boot then
+        self.boot:log("[UPDATER] Manifest fetch failed: %s", tostring(res.manifest_err))
     end
 
     local ver_newer = updater.is_newer(remote_ver, proto.MOD_VERSION)
@@ -727,13 +931,18 @@ function updater:update(dt)
             self.boot:log("[UPDATER] Update available: remote=v%s local=v%s ota_files=%d via %s",
                 remote_ver, proto.MOD_VERSION, mf_changed and #mf_changed or 0, tostring(res.backend))
         end
+        if want_auto_apply and self.ota_ready then
+            self.manual_notify = false
+            self:start_ota_apply()
+            return
+        end
         if self.overlay then
             local msg
             if self.ota_ready then
                 msg = string.format("发现联机补丁更新 v%s（仅需增量更新 %d 个文件），点击右上角绿色按钮一键热更新，无需重装！",
                     mf_ver, #self.ota_changed_files)
             else
-                msg = string.format("发现联机补丁新版本 v%s！点击大厅右上角绿色按钮即可打开下载页。", remote_ver)
+                msg = string.format("发现联机补丁新版本 v%s！再点一次右上角绿色按钮可打开下载页。", remote_ver)
             end
             self.overlay:show_toast(msg, 6.0)
         end

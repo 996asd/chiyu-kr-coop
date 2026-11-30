@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	ServerVersion = "2.5.6"
+	ServerVersion = "2.5.7"
 	ProtocolVer   = 3
 )
 

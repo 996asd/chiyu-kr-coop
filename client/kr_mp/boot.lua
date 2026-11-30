@@ -73,10 +73,7 @@ function boot:check_luasocket()
     return self.socket_ok
 end
 
-function boot:wrap_love_callbacks()
-    if self._love_wrapped then return end
-    self._love_wrapped = true
-
+local function wrap_render_update_callbacks(self)
     local orig_draw = love.draw
     love.draw = function(...)
         if orig_draw then orig_draw(...) end
@@ -122,7 +119,9 @@ function boot:wrap_love_callbacks()
         if orig_update then orig_update(dt, ...) end
         self:on_update(dt)
     end
+end
 
+local function wrap_keyboard_callbacks(self)
     local orig_keypressed = love.keypressed
     love.keypressed = function(key, scancode, isrepeat, ...)
         if self:on_keypressed(key, isrepeat) then
@@ -168,24 +167,16 @@ function boot:wrap_love_callbacks()
             return orig_textedited(text, start, length, ...)
         end
     end
+end
 
+local function wrap_pointer_callbacks(self)
     local orig_mousepressed = love.mousepressed
     love.mousepressed = function(x, y, button, istouch, ...)
-        if self.chat and self.chat:mousepressed(x, y, button) then
-            return
-        end
-        if self.lobby and self.lobby:mousepressed(x, y, button) then
-            return
-        end
-        if overlay:mousepressed(x, y, button) then
-            return
-        end
-        if self.stage_flow and self.stage_flow:mousepressed(x, y, button) then
-            return
-        end
-        if self.ping_wheel and self.ping_wheel:mousepressed(x, y, button) then
-            return
-        end
+        if self.chat and self.chat:mousepressed(x, y, button) then return end
+        if self.lobby and self.lobby:mousepressed(x, y, button) then return end
+        if overlay:mousepressed(x, y, button) then return end
+        if self.stage_flow and self.stage_flow:mousepressed(x, y, button) then return end
+        if self.ping_wheel and self.ping_wheel:mousepressed(x, y, button) then return end
         if orig_mousepressed then
             return orig_mousepressed(x, y, button, istouch, ...)
         end
@@ -193,12 +184,8 @@ function boot:wrap_love_callbacks()
 
     local orig_mousemoved = love.mousemoved
     love.mousemoved = function(x, y, dx, dy, istouch, ...)
-        if self.ping_wheel and self.ping_wheel:mousemoved(x, y) then
-            return
-        end
-        if not (self.lobby and self.lobby.open) and overlay:mousemoved(x, y, dx, dy) then
-            return
-        end
+        if self.ping_wheel and self.ping_wheel:mousemoved(x, y) then return end
+        if not (self.lobby and self.lobby.open) and overlay:mousemoved(x, y, dx, dy) then return end
         if orig_mousemoved then
             return orig_mousemoved(x, y, dx, dy, istouch, ...)
         end
@@ -206,21 +193,11 @@ function boot:wrap_love_callbacks()
 
     local orig_mousereleased = love.mousereleased
     love.mousereleased = function(x, y, button, istouch, ...)
-        if self.chat and self.chat:mousereleased(x, y, button) then
-            return
-        end
-        if self.lobby and self.lobby:mousereleased(x, y, button) then
-            return
-        end
-        if overlay:mousereleased(x, y, button) then
-            return
-        end
-        if self.stage_flow and self.stage_flow:mousereleased(x, y, button) then
-            return
-        end
-        if self.ping_wheel and self.ping_wheel:mousereleased(x, y, button) then
-            return
-        end
+        if self.chat and self.chat:mousereleased(x, y, button) then return end
+        if self.lobby and self.lobby:mousereleased(x, y, button) then return end
+        if overlay:mousereleased(x, y, button) then return end
+        if self.stage_flow and self.stage_flow:mousereleased(x, y, button) then return end
+        if self.ping_wheel and self.ping_wheel:mousereleased(x, y, button) then return end
         if orig_mousereleased then
             return orig_mousereleased(x, y, button, istouch, ...)
         end
@@ -229,12 +206,8 @@ function boot:wrap_love_callbacks()
     -- Android touchscreen safety: swallow raw touch gestures while Lobby/Chat is open or HUD consumed a touch press
     local orig_touchpressed = love.touchpressed
     love.touchpressed = function(id, x, y, dx, dy, pressure, ...)
-        if (self.chat and self.chat:is_typing()) or (self.lobby and self.lobby.open) then
-            return
-        end
-        if overlay:is_point_over_hud(x, y) or (self.stage_flow and self.stage_flow:is_point_over(x, y)) then
-            return
-        end
+        if (self.chat and self.chat:is_typing()) or (self.lobby and self.lobby.open) then return end
+        if overlay:is_point_over_hud(x, y) or (self.stage_flow and self.stage_flow:is_point_over(x, y)) then return end
         if orig_touchpressed then
             return orig_touchpressed(id, x, y, dx, dy, pressure, ...)
         end
@@ -254,9 +227,7 @@ function boot:wrap_love_callbacks()
             overlay:mousemoved(px, py, dx or 0, dy or 0)
             return
         end
-        if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then
-            return
-        end
+        if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then return end
         if orig_touchmoved then
             return orig_touchmoved(id, x, y, dx, dy, pressure, ...)
         end
@@ -267,36 +238,24 @@ function boot:wrap_love_callbacks()
         if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
             return
         end
-        if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then
-            return
-        end
+        if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then return end
         if orig_touchreleased then
             return orig_touchreleased(id, x, y, dx, dy, pressure, ...)
         end
     end
+end
 
+local function wrap_lifecycle_callbacks(self)
     local orig_quit = love.quit
     love.quit = function(...)
         self:log("Shutting down KR-MP...")
-        if self.sakura then
-            self.sakura:shutdown()
-        end
-        if self.server_host then
-            self.server_host:shutdown()
-        end
-        if self.voice then
-            self.voice:shutdown()
-        end
-        if self.diagnostics and self.diagnostics.shutdown then
-            self.diagnostics:shutdown()
-        end
+        if self.sakura then self.sakura:shutdown() end
+        if self.server_host then self.server_host:shutdown() end
+        if self.voice then self.voice:shutdown() end
+        if self.diagnostics and self.diagnostics.shutdown then self.diagnostics:shutdown() end
         -- Do NOT send LEAVE_ROOM on window close so Online matches retain their 300s reconnect window!
-        if self.transport then
-            self.transport:close()
-        end
-        if self.lockstep then
-            self.lockstep:close_hash_log()
-        end
+        if self.transport then self.transport:close() end
+        if self.lockstep then self.lockstep:close_hash_log() end
         if self.log_file then
             self.log_file:flush()
             self.log_file:close()
@@ -333,6 +292,15 @@ function boot:wrap_love_callbacks()
         end
         if orig_errhand then return orig_errhand(crash_banner .. tostring(msg)) end
     end
+end
+
+function boot:wrap_love_callbacks()
+    if self._love_wrapped then return end
+    self._love_wrapped = true
+    wrap_render_update_callbacks(self)
+    wrap_keyboard_callbacks(self)
+    wrap_pointer_callbacks(self)
+    wrap_lifecycle_callbacks(self)
 end
 
 function boot:on_update(dt)

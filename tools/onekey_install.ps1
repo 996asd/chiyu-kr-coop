@@ -170,15 +170,53 @@ function New-DesktopShortcut([string]$GameDir, [string]$ExeFullPath) {
     return $lnkPath
 }
 
+function Get-PatchFileBytes([string]$RelPath, [string]$PreferredMirror) {
+    $ordered = New-Object System.Collections.Generic.List[string]
+    if ($PreferredMirror) { $ordered.Add($PreferredMirror) }
+    foreach ($m in $Mirrors) {
+        if (-not $ordered.Contains($m)) { $ordered.Add($m) }
+    }
+    $giteeApiUrl = "https://gitee.com/api/v5/repos/chiyu-studio/chiyu-kr-coop/contents/client/$RelPath?ref=main"
+    $lastErr = "unknown"
+    foreach ($m in $ordered) {
+        $url = "$m/$RelPath"
+        for ($try = 1; $try -le 2; $try++) {
+            try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers @{ "User-Agent" = "KR-MP-OneKeyInstaller/2.5" } -TimeoutSec 20
+                if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300 -and $resp.RawContentStream) {
+                    return $resp.RawContentStream.ToArray()
+                }
+            } catch {
+                $lastErr = $_.Exception.Message
+                if ($lastErr -match '\(403\)|\(404\)|\(451\)') { break }
+                if ($try -eq 1) { Start-Sleep -Milliseconds 350 }
+            }
+        }
+        # If Gitee raw rejected with WAF 451 / transient error, try Gitee API v5 Base64 immediately (domestic, no VPN)
+        if ($m -like "*gitee.com*") {
+            try {
+                $apiObj = Invoke-RestMethod -Uri $giteeApiUrl -Headers @{ "User-Agent" = "KR-MP-OneKeyInstaller/2.5" } -TimeoutSec 20
+                if ($apiObj -and $apiObj.encoding -eq "base64" -and $apiObj.content) {
+                    $clean = ([string]$apiObj.content) -replace '\s+', ''
+                    return [Convert]::FromBase64String($clean)
+                }
+            } catch {
+                $lastErr = $_.Exception.Message
+            }
+        }
+    }
+    throw "下载文件失败 ($RelPath): $lastErr"
+}
+
 function Download-OnlinePatch([string]$StageDir) {
-    $mfText = $null
+    $mfBytes = $null
     $activeMirror = $null
     foreach ($m in $Mirrors) {
         try {
             Write-Host "[下载] 正在连接官方源: $m" -ForegroundColor Cyan
-            $resp = Invoke-WebRequest -UseBasicParsing -Uri "$m/kr_mp/manifest.json" -TimeoutSec 15
-            if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300 -and $resp.Content) {
-                $mfText = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri "$m/kr_mp/manifest.json" -Headers @{ "User-Agent" = "KR-MP-OneKeyInstaller/2.5" } -TimeoutSec 15
+            if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300 -and $resp.RawContentStream) {
+                $mfBytes = $resp.RawContentStream.ToArray()
                 $activeMirror = $m
                 break
             }
@@ -186,13 +224,23 @@ function Download-OnlinePatch([string]$StageDir) {
             Write-Host "  源暂不可达，尝试备用源..." -ForegroundColor Yellow
         }
     }
-    if (-not $mfText -or -not $activeMirror) {
+    if (-not $mfBytes) {
+        try {
+            $apiObj = Invoke-RestMethod -Uri "https://gitee.com/api/v5/repos/chiyu-studio/chiyu-kr-coop/contents/client/kr_mp/manifest.json?ref=main" -Headers @{ "User-Agent" = "KR-MP-OneKeyInstaller/2.5" } -TimeoutSec 15
+            if ($apiObj -and $apiObj.encoding -eq "base64" -and $apiObj.content) {
+                $mfBytes = [Convert]::FromBase64String((([string]$apiObj.content) -replace '\s+', ''))
+                $activeMirror = $Mirrors[0]
+            }
+        } catch {}
+    }
+    if (-not $mfBytes -or -not $activeMirror) {
         throw "无法连接 Gitee/GitHub 官方更新源，请检查网络或下载离线压缩包安装。"
     }
+    $mfText = [System.Text.Encoding]::UTF8.GetString($mfBytes)
     $mf = $mfText | ConvertFrom-Json
     $mfDest = Join-Path $StageDir "kr_mp\manifest.json"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mfDest) | Out-Null
-    [System.IO.File]::WriteAllText($mfDest, $mfText, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllBytes($mfDest, $mfBytes)
 
     $props = New-Object System.Collections.Generic.List[object]
     if ($mf.files) {
@@ -204,8 +252,6 @@ function Download-OnlinePatch([string]$StageDir) {
     $total = $props.Count
     Write-Host ("[下载] 发现官方最新版 KR-MP v{0}（共 {1} 个文件），正在下载并逐个校验 SHA-256..." -f $mf.version, $total) -ForegroundColor Green
 
-    $wc = New-Object System.Net.WebClient
-    $wc.Headers.Add("User-Agent", "KR-MP-OneKeyInstaller/2.3")
     $idx = 0
     foreach ($prop in $props) {
         $idx++
@@ -216,14 +262,13 @@ function Download-OnlinePatch([string]$StageDir) {
         $expectSha = ([string]$prop.Value).ToLowerInvariant()
         $dest = Join-Path $StageDir ($rel -replace '/', '\')
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
-        $url = "$activeMirror/$rel"
-        $wc.DownloadFile($url, $dest)
+        $bytes = Get-PatchFileBytes -RelPath $rel -PreferredMirror $activeMirror
+        [System.IO.File]::WriteAllBytes($dest, $bytes)
         $gotSha = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($gotSha -ne $expectSha) {
             throw "文件完整性校验失败 (SHA-256 不一致): $rel"
         }
     }
-    $wc.Dispose()
     return [string]$mf.version
 }
 
@@ -348,7 +393,7 @@ if ($detVer -and $detVer -ne $TargetFlVersion) {
 
 $StageDir = $null
 $PatchSource = $null
-$ModVer = "2.4.7"
+$ModVer = "2.5.7"
 try {
     if ($SourceDir -and (Test-Path -LiteralPath (Join-Path $SourceDir "UH.lua"))) {
         $PatchSource = (Resolve-Path -LiteralPath $SourceDir).Path

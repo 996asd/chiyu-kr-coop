@@ -49,7 +49,8 @@ kr-mp-mod/
 │       ├── hooks_determinism.lua # 确定性 pairs/filter/协程、SSO 空间网格、双 ID 空间、A*缓存绕过、跳过漫画、存档快照
 │       ├── hooks_perf.lua      # 确定性 O(1) 仿真索引（modifier/光环/活怪/单位/塔/紧凑组件桶、全量 utils*/script_utils*/LU 加速）
 │       ├── hooks_perf_sys.lua  # 热系统与底层加速（零 GC SSO 网格池、sys.render/tween/sso 直扫、动画帧名缓存、AABB 预过滤、快速浅克隆）
-│       ├── hooks_sim_compat.lua  # FL 8.2.0 兼容垫片（模板快照还原/视觉渲染隔离/医疗包/G5援军拖拽/战桌快退防护）
+│       ├── hooks_sim_compat.lua  # FL 8.2.0 兼容垫片（模板快照还原/视觉渲染隔离/医疗包/G5援军拖拽/战桌快退与 Timer 防护）
+│       ├── hooks_cross_arch.lua  # 跨架构确定性护栏（Windows x86_64 <-> Android ARM64 1-ULP 预判、纯 IEEE-754 移动与排序平局决胜）
 │       ├── hooks_sim.lua         # sim.init/update/do_tick 锁步驱动、main_script 隔离排序、game 生命周期
 │       ├── hooks_gui_actions.lua # 战斗操作拦截（技能/英雄/援军拖拽/表驱动塔菜单升级/换塔/打点/出怪/快捷键）
 │       ├── hooks_gui_guards.lua  # UI 到仿真泄露隔离（trigger_deselect/menu_shown/PauseView/DragEntityView 保护）
@@ -57,6 +58,7 @@ kr-mp-mod/
 │       ├── lockstep.lua        # 60Hz 帧同步状态机（LOAD_DONE 屏障、1x/2x 倍速、对称 DESYNC_DIAG）
 │       ├── lockstep_reconnect.lua # 断线保局、樱花热续传、公网/直连高速追帧重连与离线黑匣子复现
 │       ├── coop.lua            # 2P 合作层（双英雄归属、独立/共享经济账本、红蓝塔权、上下文护栏）
+│       ├── coop_snapshot.lua   # 房主存档槽安全定位与内存联机快照构造器（双英雄/塔盘/科技/技能注入）
 │       ├── coop_draw.lua       # 2P 战场世界叠加层纯渲染（红蓝底座光弧、双英雄头顶标、地图打点波纹）
 │       ├── coop_loadout.lua    # 2P 战前军械配置（天灾/援军/满科技补丁、G4/G5 分支模板与双端资源预加载）
 │       ├── hero_skills.lua     # 全105英雄技能自由加点与取消引擎（1代/2~5代/6代科技树、大招关闭与双端确定性生效）
@@ -65,11 +67,13 @@ kr-mp-mod/
 │       ├── fonts.lua           # 复用内置 HarmonyOS_Sans_SC.ttf 的字号缓存器
 │       ├── ui_sprites.lua      # 战桌主题、坐标缩放、音效、FL 8.2.0 原生英雄/塔/关卡图集懒加载与 GPU 渐变底层
 │       ├── ui_assets.lua       # 皇家战桌铁皮羊皮纸/木纹/蜡封/按钮/卡片/声波等复用 UI 组件库（聚合导出 ui_sprites）
-│       ├── lobby_ui.lua        # 联机大厅核心状态机、房间消息路由（MSG_HANDLERS）、开局与不断线返回战桌
+│       ├── lobby_ui.lua        # 联机大厅核心状态机与房间消息路由（MSG_HANDLERS）
+│       ├── lobby_room.lua      # 战桌房间默认值、2P 配置热补丁同步、开局与不断线返回战桌流转器
 │       ├── lobby_net.lua       # 局域网/樱花/公网连接动作、自动重连定时器与表驱动传输事件分发
 │       ├── lobby_prefs.lua     # 偏好与上次房间配置持久化、直连/公网重连会话、樱花电信/移动线路切换与剪贴板工具
 │       ├── lobby_input.lua     # 大厅键盘/鼠标输入与表驱动按钮分发（BTN_HANDLERS）
-│       ├── lobby_draw.lua      # 皇家战桌首页与备战房间主渲染器
+│       ├── lobby_draw.lua      # 皇家战桌主框架与备战房间渲染器
+│       ├── lobby_draw_home.lua # 联机酒馆首页渲染器（樱花联机 / 局域网 / 公网大厅三页签）
 │       ├── lobby_draw_modals.lua # 新手教程 / 201 关 / 105 英雄 / 59 选 12 塔 / 战前军械 / 语音调音弹窗渲染器
 │       ├── lobby_draw_skills.lua # 英雄技能自由加点与取消弹窗（支持 1/2~5/6 代全105英雄，悬停实时中文详情）
 │       ├── lobby_draw_sakura.lua # 樱花映射专属助手弹窗（免密钥感知/官方下载进度/4步新手向导/翻页节点/防窥打码）
@@ -82,13 +86,14 @@ kr-mp-mod/
 │       ├── sakura_workers.lua  # 樱花后台 love.thread 线程脚本（三线测速 / OpenAPI v4 / 官方安装器流式下载与 MD5 校验）
 │       ├── server_host.lua     # 本机公网中继服一键下载校验、无窗托管启停（退游戏保活）与樱花 17780 联动
 │       ├── autotest.lua        # M1/M2 多进程自动化联机回归测试驱动（与正式 UI 完全解耦）
-│       ├── overlay.lua         # 顶部居中紧凑中文 HUD（金币/延迟/校验/倍速/暂停/转50金/语音调音/队聊入口/追帧进度条）
+│       ├── overlay.lua         # 顶部居中紧凑中文战地 HUD 主栏与交互处理
+│       ├── overlay_widgets.lua # HUD 次级浮窗组件（折叠小标、语音调音浮窗、说话波纹、单机回放条与语义 Toast）
 │       ├── chat.lua            # 双人实时文字队聊（战桌Enter/局内T或Shift+Enter、中文IME候框跟随、快捷短语、旧服透明兼容）
 │       ├── ping_wheel.lua      # LOL 风格战场信号轮盘（Alt+左键拖动/按住G 4方向信号、零延迟暂停可发、专属光柱与边缘指向）
 │       ├── voice.lua           # 内置低延迟双向连麦语音控制状态机与安卓 LÖVE Audio 后端
 │       ├── voice_codec.lua     # 共享 RFC 4648 Base64 与 16kHz IMA-ADPCM 编解码（PC/安卓逐位互通单点实现）
 │       ├── voice_winmm.lua     # Windows WinMM 独立采集/播放 love.thread 线程脚本
-│       ├── transport.lua       # 局域网与公网统一传输层抽象
+│       ├── transport.lua       # 局域网与公网统一传输层抽象 + 单点旧服 VOICE(l=-1) 兼容信令编解码中心
 │       ├── tcp_stream.lua      # 共享非阻塞 DNS + TCP 行协议流引擎（防 HoL 语音队列、O(N) 分帧、心跳与 12s 看门狗）
 │       ├── net_lan.lua         # 局域网/樱花直连 TCP + UDP 17778 广播自动发现
 │       ├── net_online.lua      # 公网 Go 中继服 TCP 客户端
@@ -108,7 +113,7 @@ kr-mp-mod/
 │   └── main.go                 # 非阻塞 TCP 连接循环 + 可选 HTTP /health 探针
 ├── tools/                      # 构建、测试、安装、社区报错与修复脚本
 │   ├── run_unit_tests.py       # 统一 LuaJIT 语法检查 + tests/ 全量单元测试入口
-├── tests/                      # 24 套客户端 LuaJIT 自动化单元测试（含 TCP 扫描器防崩、UTF-8 防崩溃、PC/安卓跨端浮点与排序确定性、英雄技能加点取消、2P全配置自由、hump.timer安全快照、信号轮盘、键位无冲突、前3代塔开关、队聊、确定性与换塔竞态）
+├── tests/                      # 27 套客户端 LuaJIT 自动化单元测试（含热更新/中文路径/Gitee API兜底、重连状态机、传输门面与兼容隧道、TCP 扫描器防崩、UTF-8 防崩溃、PC/安卓跨端浮点与排序确定性、英雄技能加点取消、2P全配置自由、hump.timer安全快照、信号轮盘、键位无冲突、前3代塔开关、队聊、确定性与换塔竞态）
 │   ├── sync_client.ps1         # 同步 client/ -> D:\FL8.2.0\（本机 FL 8.2.0 测试目录）
 │   ├── generate_manifest.ps1   # 生成 client/kr_mp/manifest.json
 │   ├── build_server.ps1        # 编译 Windows + Linux 静态单文件服务端

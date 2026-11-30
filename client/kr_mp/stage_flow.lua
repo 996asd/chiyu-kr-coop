@@ -369,6 +369,86 @@ function stage_flow:mousereleased(x, y, button)
     return false
 end
 
+local function draw_transition_cover(self, G, T, scale, vsw, vsh, fm, pending)
+    self._last_panel = nil
+    self.buttons = {}
+    G.push("all")
+    G.origin()
+    G.setScissor()
+    G.setShader()
+    G.setBlendMode("alpha")
+    ui.begin_transform(scale, 0, 0)
+    G.setColor(16, 10, 6, 245)
+    G.rectangle("fill", 0, 0, vsw, vsh)
+    local cw, ch = math.min(430, vsw - 40), 92
+    local cx, cy = math.floor((vsw - cw) * 0.5), math.floor((vsh - ch) * 0.5)
+    ui.draw_vgrad_rect(cx, cy, cw, ch, T.wood_top, T.wood_bot, 12)
+    G.setColor(T.gold_mid[1], T.gold_mid[2], T.gold_mid[3], 235)
+    G.setLineWidth(2.2)
+    G.rectangle("line", cx, cy, cw, ch, 12, 12)
+    local title = (self.launching_reason == "restart") and "正在原地重开本关..." or "正在自动前往下一关..."
+    ui.print_shadow(title, cx, cy + 18, T.gold_bright, cw, "center", nil, fm.title)
+    ui.print_shadow(catalog.get_stage_label(pending.level_idx), cx, cy + 50,
+        { 246, 232, 198, 245 }, cw, "center", nil, fm.small_bold)
+    ui.end_transform()
+    G.pop()
+end
+
+local function build_stage_flow_buttons(self, px, py, pw, has_next, counting)
+    local btns = {}
+    local function add_btn(id, label, bx, by, bw, bh, style)
+        btns[#btns + 1] = { id = id, label = label, x = bx, y = by, w = bw, h = bh, style = style or "wood", tiny = true, radius = 6 }
+    end
+    local by, bh = py + 11, 26
+    local right_x = px + pw - 18
+    if self.launching then
+        add_btn("sf_lobby", "返回战桌", right_x - 66, by, 66, bh, "azure")
+        right_x = right_x - 74
+    elseif has_next then
+        add_btn("sf_lobby", "返回战桌", right_x - 66, by, 66, bh, "azure")
+        right_x = right_x - 72
+        if counting then
+            add_btn("sf_cancel", "取消自动", right_x - 66, by, 66, bh, "wood")
+            right_x = right_x - 72
+            add_btn("sf_next", "立即下一关", right_x - 78, by, 78, bh, "battle")
+            right_x = right_x - 86
+        else
+            add_btn("sf_next", "进入下一关", right_x - 78, by, 78, bh, "battle")
+            right_x = right_x - 86
+        end
+    else
+        add_btn("sf_lobby", "返回战桌", right_x - 66, by, 66, bh, "azure")
+        right_x = right_x - 72
+        add_btn("sf_restart", "重开本关", right_x - 72, by, 72, bh, "battle")
+        right_x = right_x - 80
+    end
+    return btns, right_x
+end
+
+local function resolve_stage_flow_status(self, T, has_next, counting)
+    if self.launching then
+        local lbl = (self.launching_reason == "restart")
+            and ("正在原地重开：" .. catalog.get_stage_label(self.cur_level_idx))
+            or ("正在同步进入下一关：" .. catalog.get_stage_label(self.next_level_idx))
+        return lbl, T.ok_bright
+    elseif has_next then
+        local nxt_lbl = catalog.get_stage_label(self.next_level_idx)
+        if counting and self.auto_paused_stats then
+            return "已暂停倒计时（查看统计中）· 下一关：" .. nxt_lbl, T.gold_bright
+        elseif counting and not is_link_ready(self) then
+            return "连接波动，等待恢复后自动进入：" .. nxt_lbl, T.gold_bright
+        elseif counting then
+            local sec = math.max(1, math.ceil(self.countdown or 0))
+            return string.format("通关连战！%ds 后自动下一关：%s", sec, nxt_lbl), T.gold_bright
+        else
+            return "通关胜利！下一关：" .. nxt_lbl, { 246, 234, 202, 255 }
+        end
+    elseif self.outcome == "victory" then
+        return "恭喜通关本代全部战役！可重开本关或回战桌换世代", T.gold_bright
+    end
+    return "防线失守！可直接原地重开本关，或返回战桌换阵", { 255, 212, 186, 255 }
+end
+
 function stage_flow:draw()
     if not love or not love.graphics then return end
     if self.lobby and self.lobby.open then
@@ -385,28 +465,7 @@ function stage_flow:draw()
     -- 1. Smooth dark-oak transition cover during the 1-frame game -> slots -> game bounce (zero save-slots flash!)
     local pending = self.coop and self.coop:is_active() and self.coop._pending_launch_args or nil
     if pending and main and main.handler and main.handler.active_item ~= game then
-        self._last_panel = nil
-        self.buttons = {}
-        G.push("all")
-        G.origin()
-        G.setScissor()
-        G.setShader()
-        G.setBlendMode("alpha")
-        ui.begin_transform(scale, 0, 0)
-        G.setColor(16, 10, 6, 245)
-        G.rectangle("fill", 0, 0, vsw, vsh)
-        local cw, ch = math.min(430, vsw - 40), 92
-        local cx, cy = math.floor((vsw - cw) * 0.5), math.floor((vsh - ch) * 0.5)
-        ui.draw_vgrad_rect(cx, cy, cw, ch, T.wood_top, T.wood_bot, 12)
-        G.setColor(T.gold_mid[1], T.gold_mid[2], T.gold_mid[3], 235)
-        G.setLineWidth(2.2)
-        G.rectangle("line", cx, cy, cw, ch, 12, 12)
-        local title = (self.launching_reason == "restart") and "正在原地重开本关..." or "正在自动前往下一关..."
-        ui.print_shadow(title, cx, cy + 18, T.gold_bright, cw, "center", nil, fm.title)
-        ui.print_shadow(catalog.get_stage_label(pending.level_idx), cx, cy + 50,
-            { 246, 232, 198, 245 }, cw, "center", nil, fm.small_bold)
-        ui.end_transform()
-        G.pop()
+        draw_transition_cover(self, G, T, scale, vsw, vsh, fm, pending)
         return
     end
 
@@ -427,10 +486,6 @@ function stage_flow:draw()
 
     local has_next = (self.outcome == "victory" and self.next_level_idx ~= nil)
     local counting = has_next and self.auto_enabled and not self.auto_canceled and not self.launching
-    local btns = {}
-    local function add_btn(id, label, bx, by, bw, bh, style)
-        btns[#btns + 1] = { id = id, label = label, x = bx, y = by, w = bw, h = bh, style = style or "wood", tiny = true, radius = 6 }
-    end
 
     local pw = math.min(has_next and 568 or 472, vsw - 24)
     local ph = counting and 56 or 48
@@ -457,57 +512,10 @@ function stage_flow:draw()
     ui.draw_brass_rivet(px + 9, py + 24, 3.0)
     ui.draw_brass_rivet(px + pw - 9, py + 24, 3.0)
 
-    local by = py + 11
-    local bh = 26
-    local right_x = px + pw - 18
-    if self.launching then
-        add_btn("sf_lobby", "返回战桌", right_x - 66, by, 66, bh, "azure")
-        right_x = right_x - 74
-    elseif has_next then
-        add_btn("sf_lobby", "返回战桌", right_x - 66, by, 66, bh, "azure")
-        right_x = right_x - 72
-        if counting then
-            add_btn("sf_cancel", "取消自动", right_x - 66, by, 66, bh, "wood")
-            right_x = right_x - 72
-            add_btn("sf_next", "立即下一关", right_x - 78, by, 78, bh, "battle")
-            right_x = right_x - 86
-        else
-            add_btn("sf_next", "进入下一关", right_x - 78, by, 78, bh, "battle")
-            right_x = right_x - 86
-        end
-    else
-        add_btn("sf_lobby", "返回战桌", right_x - 66, by, 66, bh, "azure")
-        right_x = right_x - 72
-        add_btn("sf_restart", "重开本关", right_x - 72, by, 72, bh, "battle")
-        right_x = right_x - 80
-    end
-
+    local btns, right_x = build_stage_flow_buttons(self, px, py, pw, has_next, counting)
+    local msg, col = resolve_stage_flow_status(self, T, has_next, counting)
     local tx = px + 18
     local tw = math.max(80, right_x - tx)
-    local msg, col
-    if self.launching then
-        local lbl = (self.launching_reason == "restart")
-            and ("正在原地重开：" .. catalog.get_stage_label(self.cur_level_idx))
-            or ("正在同步进入下一关：" .. catalog.get_stage_label(self.next_level_idx))
-        msg, col = lbl, T.ok_bright
-    elseif has_next then
-        local nxt_lbl = catalog.get_stage_label(self.next_level_idx)
-        if counting and self.auto_paused_stats then
-            msg, col = "已暂停倒计时（查看统计中）· 下一关：" .. nxt_lbl, T.gold_bright
-        elseif counting and not is_link_ready(self) then
-            msg, col = "连接波动，等待恢复后自动进入：" .. nxt_lbl, T.gold_bright
-        elseif counting then
-            local sec = math.max(1, math.ceil(self.countdown or 0))
-            msg, col = string.format("通关连战！%ds 后自动下一关：%s", sec, nxt_lbl), T.gold_bright
-        else
-            msg, col = "通关胜利！下一关：" .. nxt_lbl, { 246, 234, 202, 255 }
-        end
-    elseif self.outcome == "victory" then
-        msg, col = "恭喜通关本代全部战役！可重开本关或回战桌换世代", T.gold_bright
-    else
-        msg, col = "防线失守！可直接原地重开本关，或返回战桌换阵", { 255, 212, 186, 255 }
-    end
-
     local ty = py + (48 - ui.font_h(fm.small_bold)) * 0.5
     ui.print_shadow(msg, tx, ty, col, tw, "left", nil, fm.small_bold)
 

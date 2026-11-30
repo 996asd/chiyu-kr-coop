@@ -3,7 +3,7 @@
 local bit = require("bit")
 
 local proto = {
-    MOD_VERSION = "2.5.6",
+    MOD_VERSION = "2.5.7",
     PROTOCOL_VER = 3,
     DEFAULT_TCP_PORT = 17777,
     LAN_DISCOVERY_PORT = 17778,
@@ -227,187 +227,192 @@ local function codepoint_to_utf8(cp)
     end
 end
 
--- Pure-Lua safe JSON decoder (no loadstring / arbitrary execution)
+-- Pure-Lua safe JSON decoder (no loadstring / arbitrary execution; zero per-call closure allocation)
+local json_parse_value
+
+local function json_skip_ws(st)
+    local str, pos, len = st.str, st.pos, st.len
+    while pos <= len do
+        local c = str:byte(pos)
+        if c == 32 or c == 9 or c == 10 or c == 13 then
+            pos = pos + 1
+        else
+            break
+        end
+    end
+    st.pos = pos
+end
+
+local function json_parse_string(st)
+    local str, len = st.str, st.len
+    local pos = st.pos + 1 -- skip opening "
+    local buf = {}
+    while pos <= len do
+        local c = str:byte(pos)
+        if c == 34 then -- "
+            st.pos = pos + 1
+            return table.concat(buf)
+        elseif c == 92 then -- \
+            pos = pos + 1
+            local esc = str:sub(pos, pos)
+            pos = pos + 1
+            if esc == '"' or esc == '\\' or esc == '/' then
+                buf[#buf + 1] = esc
+            elseif esc == 'n' then
+                buf[#buf + 1] = '\n'
+            elseif esc == 'r' then
+                buf[#buf + 1] = '\r'
+            elseif esc == 't' then
+                buf[#buf + 1] = '\t'
+            elseif esc == 'b' then
+                buf[#buf + 1] = '\b'
+            elseif esc == 'f' then
+                buf[#buf + 1] = '\f'
+            elseif esc == 'u' then
+                local hex4 = str:sub(pos, pos + 3)
+                local cp = tonumber(hex4, 16)
+                if cp then
+                    pos = pos + 4
+                    buf[#buf + 1] = codepoint_to_utf8(cp)
+                else
+                    buf[#buf + 1] = 'u'
+                end
+            else
+                buf[#buf + 1] = esc
+            end
+        else
+            local start = pos
+            while pos <= len do
+                local b = str:byte(pos)
+                if b == 34 or b == 92 then break end
+                pos = pos + 1
+            end
+            buf[#buf + 1] = str:sub(start, pos - 1)
+        end
+    end
+    st.pos = pos
+    return nil, "unterminated string"
+end
+
+local function json_parse_number(st)
+    local str, pos, len = st.str, st.pos, st.len
+    local start = pos
+    while pos <= len do
+        local c = str:byte(pos)
+        if (c >= 48 and c <= 57) or c == 45 or c == 43 or c == 46 or c == 101 or c == 69 then
+            pos = pos + 1
+        else
+            break
+        end
+    end
+    st.pos = pos
+    local num = tonumber(str:sub(start, pos - 1))
+    if not num then return nil, "bad number" end
+    return num
+end
+
+local function json_parse_array(st)
+    st.pos = st.pos + 1 -- skip [
+    local arr = {}
+    json_skip_ws(st)
+    if st.pos <= st.len and st.str:byte(st.pos) == 93 then
+        st.pos = st.pos + 1
+        return arr
+    end
+    while st.pos <= st.len do
+        local val, err = json_parse_value(st)
+        if err then return nil, err end
+        arr[#arr + 1] = val
+        json_skip_ws(st)
+        local c = st.str:byte(st.pos)
+        if c == 44 then -- ,
+            st.pos = st.pos + 1
+        elseif c == 93 then -- ]
+            st.pos = st.pos + 1
+            return arr
+        else
+            return nil, "expected , or ] at " .. st.pos
+        end
+    end
+    return nil, "unterminated array"
+end
+
+local function json_parse_object(st)
+    st.pos = st.pos + 1 -- skip {
+    local obj = {}
+    json_skip_ws(st)
+    if st.pos <= st.len and st.str:byte(st.pos) == 125 then
+        st.pos = st.pos + 1
+        return obj
+    end
+    while st.pos <= st.len do
+        json_skip_ws(st)
+        if st.str:byte(st.pos) ~= 34 then
+            return nil, "expected string key at " .. st.pos
+        end
+        local key, kerr = json_parse_string(st)
+        if kerr then return nil, kerr end
+        json_skip_ws(st)
+        if st.str:byte(st.pos) ~= 58 then -- :
+            return nil, "expected : at " .. st.pos
+        end
+        st.pos = st.pos + 1
+        local val, verr = json_parse_value(st)
+        if verr then return nil, verr end
+        -- Restore numeric keys when string is pure non-negative integer (for sparse Lua tables like slot.levels)
+        local nk = key:match("^%d+$")
+        if nk and #nk <= 9 then
+            obj[tonumber(nk)] = val
+        else
+            obj[key] = val
+        end
+        json_skip_ws(st)
+        local c = st.str:byte(st.pos)
+        if c == 44 then -- ,
+            st.pos = st.pos + 1
+        elseif c == 125 then -- }
+            st.pos = st.pos + 1
+            return obj
+        else
+            return nil, "expected , or } at " .. st.pos
+        end
+    end
+    return nil, "unterminated object"
+end
+
+json_parse_value = function(st)
+    json_skip_ws(st)
+    if st.pos > st.len then return nil, "unexpected eof" end
+    local str, pos = st.str, st.pos
+    local c = str:byte(pos)
+    if c == 34 then
+        return json_parse_string(st)
+    elseif c == 123 then
+        return json_parse_object(st)
+    elseif c == 91 then
+        return json_parse_array(st)
+    elseif c == 116 and str:sub(pos, pos + 3) == "true" then
+        st.pos = pos + 4
+        return true
+    elseif c == 102 and str:sub(pos, pos + 4) == "false" then
+        st.pos = pos + 5
+        return false
+    elseif c == 110 and str:sub(pos, pos + 3) == "null" then
+        st.pos = pos + 4
+        return nil
+    elseif c == 45 or (c >= 48 and c <= 57) then
+        return json_parse_number(st)
+    end
+    return nil, "unexpected char at " .. pos
+end
+
 local function decode_json(str)
     if type(str) ~= "string" then return nil, "not a string" end
-    local pos = 1
-    local len = #str
-
-    local function skip_ws()
-        while pos <= len do
-            local c = str:byte(pos)
-            if c == 32 or c == 9 or c == 10 or c == 13 then
-                pos = pos + 1
-            else
-                break
-            end
-        end
-    end
-
-    local parse_value
-
-    local function parse_string()
-        pos = pos + 1 -- skip opening "
-        local buf = {}
-        while pos <= len do
-            local c = str:byte(pos)
-            if c == 34 then -- "
-                pos = pos + 1
-                return table.concat(buf)
-            elseif c == 92 then -- \
-                pos = pos + 1
-                local esc = str:sub(pos, pos)
-                pos = pos + 1
-                if esc == '"' or esc == '\\' or esc == '/' then
-                    buf[#buf + 1] = esc
-                elseif esc == 'n' then
-                    buf[#buf + 1] = '\n'
-                elseif esc == 'r' then
-                    buf[#buf + 1] = '\r'
-                elseif esc == 't' then
-                    buf[#buf + 1] = '\t'
-                elseif esc == 'b' then
-                    buf[#buf + 1] = '\b'
-                elseif esc == 'f' then
-                    buf[#buf + 1] = '\f'
-                elseif esc == 'u' then
-                    local hex4 = str:sub(pos, pos + 3)
-                    local cp = tonumber(hex4, 16)
-                    if cp then
-                        pos = pos + 4
-                        buf[#buf + 1] = codepoint_to_utf8(cp)
-                    else
-                        buf[#buf + 1] = 'u'
-                    end
-                else
-                    buf[#buf + 1] = esc
-                end
-            else
-                local start = pos
-                while pos <= len do
-                    local b = str:byte(pos)
-                    if b == 34 or b == 92 then break end
-                    pos = pos + 1
-                end
-                buf[#buf + 1] = str:sub(start, pos - 1)
-            end
-        end
-        return nil, "unterminated string"
-    end
-
-    local function parse_number()
-        local start = pos
-        while pos <= len do
-            local c = str:byte(pos)
-            if (c >= 48 and c <= 57) or c == 45 or c == 43 or c == 46 or c == 101 or c == 69 then
-                pos = pos + 1
-            else
-                break
-            end
-        end
-        local num = tonumber(str:sub(start, pos - 1))
-        if not num then return nil, "bad number" end
-        return num
-    end
-
-    local function parse_array()
-        pos = pos + 1 -- skip [
-        local arr = {}
-        skip_ws()
-        if pos <= len and str:byte(pos) == 93 then
-            pos = pos + 1
-            return arr
-        end
-        while pos <= len do
-            local val, err = parse_value()
-            if err then return nil, err end
-            arr[#arr + 1] = val
-            skip_ws()
-            local c = str:byte(pos)
-            if c == 44 then -- ,
-                pos = pos + 1
-            elseif c == 93 then -- ]
-                pos = pos + 1
-                return arr
-            else
-                return nil, "expected , or ] at " .. pos
-            end
-        end
-        return nil, "unterminated array"
-    end
-
-    local function parse_object()
-        pos = pos + 1 -- skip {
-        local obj = {}
-        skip_ws()
-        if pos <= len and str:byte(pos) == 125 then
-            pos = pos + 1
-            return obj
-        end
-        while pos <= len do
-            skip_ws()
-            if str:byte(pos) ~= 34 then
-                return nil, "expected string key at " .. pos
-            end
-            local key, kerr = parse_string()
-            if kerr then return nil, kerr end
-            skip_ws()
-            if str:byte(pos) ~= 58 then -- :
-                return nil, "expected : at " .. pos
-            end
-            pos = pos + 1
-            local val, verr = parse_value()
-            if verr then return nil, verr end
-            -- Restore numeric keys when string is pure non-negative integer (for sparse Lua tables like slot.levels)
-            local nk = key:match("^%d+$")
-            if nk and #nk <= 9 then
-                obj[tonumber(nk)] = val
-            else
-                obj[key] = val
-            end
-            skip_ws()
-            local c = str:byte(pos)
-            if c == 44 then -- ,
-                pos = pos + 1
-            elseif c == 125 then -- }
-                pos = pos + 1
-                return obj
-            else
-                return nil, "expected , or } at " .. pos
-            end
-        end
-        return nil, "unterminated object"
-    end
-
-    parse_value = function()
-        skip_ws()
-        if pos > len then return nil, "unexpected eof" end
-        local c = str:byte(pos)
-        if c == 34 then
-            return parse_string()
-        elseif c == 123 then
-            return parse_object()
-        elseif c == 91 then
-            return parse_array()
-        elseif c == 116 and str:sub(pos, pos + 3) == "true" then
-            pos = pos + 4
-            return true
-        elseif c == 102 and str:sub(pos, pos + 4) == "false" then
-            pos = pos + 5
-            return false
-        elseif c == 110 and str:sub(pos, pos + 3) == "null" then
-            pos = pos + 4
-            return nil
-        elseif c == 45 or (c >= 48 and c <= 57) then
-            return parse_number()
-        end
-        return nil, "unexpected char at " .. pos
-    end
-
-    local ok_val, err = parse_value()
+    local st = { str = str, pos = 1, len = #str }
+    local ok_val, err = json_parse_value(st)
     if err then return nil, err end
-    skip_ws()
-    if pos <= len then return nil, "trailing char at " .. pos end
+    json_skip_ws(st)
+    if st.pos <= st.len then return nil, "trailing char at " .. st.pos end
     return ok_val, nil
 end
 

@@ -1,10 +1,9 @@
 -- KR-MP Hero Skill Customization & Cancellation Modal (War Table Sub-Modal)
 -- Renders per-hero skill level controls (auto / off / 1 / 2 / 3) for all 105 heroes
 -- (KR1, KR2..5, and KR6 upgrade trees) with live Chinese hover descriptions.
-local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
-local loadout = require("kr_mp.coop_loadout")
 local hero_skills = require("kr_mp.hero_skills")
+local lobby_room = require("kr_mp.lobby_room")
 local ui = require("kr_mp.ui_assets")
 
 local M = {}
@@ -23,39 +22,8 @@ local function sync_skill_change(lobby, pid, toast_msg)
         if toast_msg and lobby.overlay then lobby.overlay:show_toast(toast_msg, 2.0) end
         return true
     elseif lobby.role == "client" and tonumber(pid) == 2 then
-        if lobby.is_room_link_alive and not lobby:is_room_link_alive() then
-            if lobby.overlay then
-                lobby.overlay:show_toast("与房间连接已断开，技能改动未能同步！", 3.2)
-            end
-            return false
-        end
         local p2_cfg = lobby.room.hero_skills and lobby.room.hero_skills.p2 or { mode = "auto" }
-        local sent = false
-        if lobby.transport and lobby.transport:is_online() and lobby.server_guest_patch_ok ~= true then
-            -- Legacy online server (v2.3.0~v2.5.5) fallback via reliable VOICE l=-1 relay
-            if lobby.server_voice_ok == true then
-                sent = lobby.transport:send({
-                    t = "VOICE",
-                    d = "!PATCH:" .. proto.encode({ hero_skills_p2 = p2_cfg }),
-                    l = -1,
-                })
-            end
-        else
-            sent = lobby.transport:send({
-                t = "SET_GUEST",
-                hero_idx = lobby.room.heroes and lobby.room.heroes[2] or (catalog.DEFAULT_HERO_2 or 54),
-                reinf = lobby.room.reinforcements and lobby.room.reinforcements[2] or loadout.DEFAULT_REINF,
-                ready = lobby.local_ready,
-                hero_skills_p2 = p2_cfg,
-                room_patch = { hero_skills_p2 = p2_cfg },
-            })
-        end
-        if sent then
-            if toast_msg and lobby.overlay then lobby.overlay:show_toast(toast_msg, 2.0) end
-        elseif lobby.overlay then
-            lobby.overlay:show_toast("同步英雄技能失败：网络连接已中断或服务端版本过旧！", 3.2)
-        end
-        return sent == true
+        return lobby_room.send_guest_room_patch(lobby, { hero_skills_p2 = p2_cfg }, toast_msg, { hero_skills_p2 = p2_cfg })
     end
     return false
 end

@@ -4,15 +4,14 @@
 -- context-aware quick-chat chips, LAN/Sakura direct CHAT, new Go server native CHAT,
 -- and transparent fallback on legacy v2.3.0~v2.5.5 online servers via VOICE l=-1 envelope.
 local proto = require("kr_mp.proto")
+local transport = require("kr_mp.transport")
 local ui = require("kr_mp.ui_assets")
-local voice_codec = require("kr_mp.voice_codec")
 
 local MAX_HISTORY = 40
 local MAX_DRAFT_BYTES = 180
 local PASSIVE_HOLD_SEC = 7.5
 local PASSIVE_FADE_SEC = 1.5
 local SEND_COOLDOWN_SEC = 0.25
-local LEGACY_PREFIX = "!CHAT:"
 
 local QUICK_CHIPS_BATTLE = {
     "缺钱!",
@@ -331,12 +330,9 @@ function chat:send_text(raw_text)
             pkt = { t = "CHAT", text = clean }
         elseif lb and lb.server_voice_ok == true then
             -- Transparent compatibility relay for legacy v2.3.0~v2.5.5 kr-mp-server binaries
-            local b64 = voice_codec.b64_encode(clean)
-            if #b64 + #LEGACY_PREFIX > 1900 then
-                clean = chat.trim_text(chat.sanitize_text(clean, 120))
-                b64 = voice_codec.b64_encode(clean)
-            end
-            pkt = { t = "VOICE", d = LEGACY_PREFIX .. b64, l = -1 }
+            pkt, clean = transport.encode_compat("chat", clean, {
+                shrink_fn = function(s) return chat.trim_text(chat.sanitize_text(s, 120)) end,
+            })
         else
             if self.overlay then
                 self.overlay:show_toast("当前公网中继服版本过旧，不支持队聊转发。", 3.0)
@@ -359,17 +355,9 @@ end
 
 -- Returns true if the VOICE message was a legacy chat envelope (and thus consumed before voice.lua).
 function chat:try_handle_legacy_voice_chat(msg)
-    if type(msg) ~= "table" or msg.l ~= -1 or type(msg.d) ~= "string" then
-        return false
-    end
-    if msg.d:sub(1, #LEGACY_PREFIX) ~= LEGACY_PREFIX then
-        return false
-    end
-    local b64 = msg.d:sub(#LEGACY_PREFIX + 1)
-    local decoded = voice_codec.b64_decode(b64)
-    if type(decoded) == "string" and #decoded > 0 then
-        self:on_remote_message(msg.pid, decoded)
-    end
+    local kind, decoded = transport.decode_compat(msg)
+    if kind ~= "chat" then return false end
+    if decoded then self:on_remote_message(msg.pid, decoded) end
     return true
 end
 

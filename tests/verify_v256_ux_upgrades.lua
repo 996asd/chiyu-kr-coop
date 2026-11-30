@@ -310,8 +310,9 @@ check(out1 == true, "server_host detects running legacy v2.3.0 server as outdate
 local out2 = server_host:is_binary_outdated({ server_connected = false })
 check(out2 == true, "server_host detects outdated local binary by file size mismatch")
 server_host.local_binary_size = server_host.BUILTIN_WIN_SIZE
-local out3 = server_host:is_binary_outdated({ server_connected = true, server_ver = "2.5.6", server_input = "127.0.0.1:17780" })
-check(out3 == false, "server_host recognizes up-to-date v2.5.6 server binary")
+local proto = require("kr_mp.proto")
+local out3 = server_host:is_binary_outdated({ server_connected = true, server_ver = proto.MOD_VERSION, server_input = "127.0.0.1:17780" })
+check(out3 == false, "server_host recognizes up-to-date server binary (" .. tostring(proto.MOD_VERSION) .. ")")
 
 -- Render War Table Room, Towers Modal (all 3 packs including 22-tower 4代 pack!), and Server Host Modal (outdated state)
 local lobby = require("kr_mp.lobby_ui")

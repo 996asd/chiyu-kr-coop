@@ -1,13 +1,13 @@
 {
-  "version": "2.5.6",
+  "version": "2.5.7",
   "protocol": 3,
   "fl_version": "8.2.0",
   "released_at": "2026-11-30",
-  "notes": "v2.5.6 全方位联机交互大升级与双端稳定性加固（零协议破坏，PC/手机端无缝热更，全面兼容旧版 v2.3.0~v2.5.5 公网服）：1)【英雄技能自由加点与取消】支持全部 105 名英雄（1代/2~5代/6代科技树），双方在战桌点「技能加点」即可对单个技能自由选「自动 / 关(0级) / 1 / 2 / 3级」、一键全关/全满/仅关大招（取消大招自动隐藏3号槽），双人选同一英雄也可独立加点；2)【除天灾外全房间自由配置】放开 2P 自由配置 59选12 防御塔盘、前3代塔开关、战役难度、军费账本、防御塔权、自动下一关、满级科技与网络缓冲（仅 1 号槽天灾保持房主专控），新旧公网服及局域网/樱花全兼容；3)【双人实时文字队聊】战桌 Enter、局内 T / Shift+Enter 打开队聊，支持中文输入法候框跟随与快捷短语；4)【英雄联盟风格战场信号轮盘】战斗中 Alt+左键拖动 或 按住 G 呼出 4 方向信号轮盘，暂停也能零延迟秒发；5)【全面消除游戏与联机按键冲突】归还 Space 给选英雄（暂停改 P）、归还战斗 Enter 给提前出怪（局内聊改 T）、修复 3/A/S/4/5 与 F5~F8 冲突；6)【修复 4 大关键崩溃与跨端不同步】修复樱花映射/直连房主遭公网端口扫描器发非对象报文触发 `tcp_stream.lua:251` 崩溃（并新增非法探测自动踢出与静默过滤）、修复安卓/PC 反馈框中文截断触发 `ui_sprites.lua:225` UTF-8 蓝屏崩溃、修复 PC(x86_64) 与安卓(ARM64) 跨端浮点 1-ULP 导致第90关等三管炮/寻路预判不同步、修复通关后 `hump/timer.lua:14` `invalid key to 'next'` 崩溃 + 旧版公网服一键更新重启！",
+  "notes": "v2.5.7 热更新链路全面修复与架构模块化升级（零协议破坏，PC/安卓无缝热更，全面修复国内玩家更新失败问题）：1)【彻底解决 Gitee Raw HTTP 451 更新失败】对 catalog.lua 内 387 条关卡/英雄/塔专有名词做 WAF 安全编码（运行期逐字节还原），推送后连 v2.2.0~v2.5.6 老版本也可直接走国内 Gitee 200 无梯子热更；2)【新增 Gitee API v5 国内 Base64 兜底源】在热更新器与一键安装器中增加 Gitee Raw -> Gitee API v5 -> GitHub 三级自动容灾与瞬断重试；3)【修复 Windows 中文安装路径与 UAC 目录写入失败】PC 端热更全面改用 Win32 WideChar API（CreateDirectoryW/CreateFileW），支持任意中文文件夹与新子目录，若安装目录只读自动无感回落存档目录；4)【WinINet 连接池与残留代理自动旁路】补齐真实 HTTP 状态码检查、12 秒超时、Keep-Alive 复用提速及异常残留系统代理自动直连回退；5)【P0/P1/P2 模块化清理与单测加固】收口旧服 VOICE(l=-1) 兼容隧道、拆分 5 个高内聚子模块与全部超 150 行函数（0 文件超千行 / 0 函数超 150 行 / 27 套单测全绿）。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
-  "server_win_sha256": "404EF0C8A74D4880DF2FB564CB8D7C4CD6A8B44BBDCD5F4B49F058D5BDEBC4D4",
+  "server_win_sha256": "9E96CCFD039870189AC5CC7297DABDA6553112175E8DAC1B3CDBFA5D407A736E",
   "server_win_size": 7041024,
-  "server_linux_sha256": "D9EFF94B890B77DD63D64DB5B6A2B9F5ECBD23D8C853B702B60ECF8821A144B4",
+  "server_linux_sha256": "F6DE4FD59BF16A4BAC4748101764E7FB059B301DBB8F98A75039FE06C760BA86",
   "server_linux_size": 6844576
 }

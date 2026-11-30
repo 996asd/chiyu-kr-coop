@@ -388,49 +388,107 @@ function M.wininet_get_text(wi, hNet, flags, url, headers, max_bytes)
 end
 
 -- Embeddable WinINet GET snippet for standalone love.thread workers without package.path (e.g. updater.lua)
+-- Features: real HTTP status check (HttpQueryInfoA), HTTPS SECURE flag, reusable Keep-Alive hNet session,
+-- and automatic PRECONFIG -> DIRECT fallback when a stale/closed local proxy breaks WinINet.
 M.WININET_THREAD_GET_SRC = [===[
-local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms)
+local function kr_wininet_open(user_agent, timeout_ms, access_type)
     local ok_ffi, ffi = pcall(require, "ffi")
-    if not ok_ffi or not ffi or ffi.os ~= "Windows" then return nil, nil end
+    if not ok_ffi or not ffi or ffi.os ~= "Windows" then return nil, nil, nil end
     local ok_bit, bit = pcall(require, "bit")
-    if not ok_bit then return nil, nil end
+    if not ok_bit then return nil, nil, nil end
     pcall(ffi.cdef, [=[
         void* InternetOpenA(const char* lpszAgent, uint32_t dwAccessType, const char* lpszProxy, const char* lpszProxyBypass, uint32_t dwFlags);
         void* InternetOpenUrlA(void* hInternet, const char* lpszUrl, const char* lpszHeaders, uint32_t dwHeadersLength, uint32_t dwFlags, uintptr_t dwContext);
+        int32_t HttpQueryInfoA(void* hRequest, uint32_t dwInfoLevel, void* lpBuffer, uint32_t* lpdwBufferLength, uint32_t* lpdwIndex);
         int32_t InternetReadFile(void* hFile, void* lpBuffer, uint32_t dwNumberOfBytesToRead, uint32_t* lpdwNumberOfBytesRead);
         int32_t InternetCloseHandle(void* hInternet);
         int32_t InternetSetOptionA(void* hInternet, uint32_t dwOption, void* lpBuffer, uint32_t dwBufferLength);
     ]=])
     local ok_lib, wininet = pcall(ffi.load, "wininet")
-    if not ok_lib or not wininet then return nil, "wininet_load_fail" end
-    local hNet = wininet.InternetOpenA(user_agent or "KR-MP-Updater/2.4", 0, nil, nil, 0)
-    if hNet == nil then return nil, "wininet_open_fail" end
-    local timeout = ffi.new("uint32_t[1]", tonumber(timeout_ms) or 6000)
-    pcall(wininet.InternetSetOptionA, hNet, 2, timeout, 4)
-    pcall(wininet.InternetSetOptionA, hNet, 6, timeout, 4)
-    local flags = bit.bor(0x80000000, 0x04000000, 0x00000100)
+    if not ok_lib or not wininet then return nil, nil, "wininet_load_fail" end
+    local hNet = wininet.InternetOpenA(user_agent or "KR-MP-Updater/2.5", tonumber(access_type) or 0, nil, nil, 0)
+    if hNet == nil then return nil, nil, "wininet_open_fail" end
+    local timeout = ffi.new("uint32_t[1]", tonumber(timeout_ms) or 12000)
+    pcall(wininet.InternetSetOptionA, hNet, 2, timeout, 4) -- CONNECT_TIMEOUT
+    pcall(wininet.InternetSetOptionA, hNet, 5, timeout, 4) -- SEND_TIMEOUT
+    pcall(wininet.InternetSetOptionA, hNet, 6, timeout, 4) -- RECEIVE_TIMEOUT
+    return wininet, hNet, nil
+end
+
+local function kr_wininet_close(state)
+    if type(state) == "table" and state.wininet and state.hNet ~= nil then
+        pcall(state.wininet.InternetCloseHandle, state.hNet)
+        state.hNet = nil
+    end
+end
+
+local function kr_wininet_fetch_once(wininet, hNet, url, max_bytes)
+    local ffi = require("ffi")
+    local bit = require("bit")
+    local flags = bit.bor(0x80000000, 0x04000000, 0x00000100) -- RELOAD | NO_CACHE_WRITE | PRAGMA_NOCACHE
+    if url:sub(1, 8) == "https://" then
+        flags = bit.bor(flags, 0x00800000) -- INTERNET_FLAG_SECURE
+    end
     local hUrl = wininet.InternetOpenUrlA(hNet, url, nil, 0, flags, 0)
     if hUrl == nil then
-        wininet.InternetCloseHandle(hNet)
-        return nil, "wininet_openurl_fail"
+        return nil, "wininet_openurl_fail", 0
+    end
+    local status = 0
+    local code_buf = ffi.new("uint32_t[1]", 0)
+    local code_len = ffi.new("uint32_t[1]", 4)
+    if wininet.HttpQueryInfoA(hUrl, 0x20000013, code_buf, code_len, nil) ~= 0 then
+        status = tonumber(code_buf[0]) or 0
+    end
+    if status ~= 0 and status ~= 200 then
+        wininet.InternetCloseHandle(hUrl)
+        return nil, "wininet_http_" .. tostring(status), status
     end
     local chunks, total = {}, 0
-    local buf = ffi.new("uint8_t[8192]")
+    local buf = ffi.new("uint8_t[16384]")
     local bytes_read = ffi.new("uint32_t[1]")
-    local limit = tonumber(max_bytes) or (2 * 1024 * 1024)
+    local limit = tonumber(max_bytes) or (3 * 1024 * 1024)
     while total < limit do
         bytes_read[0] = 0
-        local res = wininet.InternetReadFile(hUrl, buf, 8192, bytes_read)
+        local res = wininet.InternetReadFile(hUrl, buf, 16384, bytes_read)
         local n = tonumber(bytes_read[0]) or 0
         if res == 0 or n <= 0 then break end
         chunks[#chunks + 1] = ffi.string(buf, n)
         total = total + n
     end
     wininet.InternetCloseHandle(hUrl)
-    wininet.InternetCloseHandle(hNet)
     local body = table.concat(chunks)
-    if #body > 0 then return body, "wininet" end
-    return nil, "wininet_empty"
+    if #body > 0 then return body, "wininet", status end
+    return nil, "wininet_empty", status
+end
+
+local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
+    local ua = user_agent or "KR-MP-Updater/2.5"
+    local to = tonumber(timeout_ms) or 12000
+    local owns = (type(state) ~= "table")
+    local st = owns and {} or state
+    if not st.hNet then
+        local wi, hNet, err = kr_wininet_open(ua, to, st.direct and 1 or 0)
+        if not wi then return nil, err, 0 end
+        st.wininet, st.hNet = wi, hNet
+    end
+    local body, tag, status = kr_wininet_fetch_once(st.wininet, st.hNet, url, max_bytes)
+    -- If PRECONFIG (system proxy) failed to connect (e.g. closed Clash/v2rayN leftover proxy), retry DIRECT once!
+    if not body and tag == "wininet_openurl_fail" and not st.direct then
+        local wi2, hNet2 = kr_wininet_open(ua, to, 1)
+        if wi2 and hNet2 ~= nil then
+            local b2, t2, s2 = kr_wininet_fetch_once(wi2, hNet2, url, max_bytes)
+            if b2 then
+                kr_wininet_close(st)
+                st.wininet, st.hNet, st.direct = wi2, hNet2, true
+                body, tag, status = b2, "wininet_direct", s2
+            else
+                pcall(wi2.InternetCloseHandle, hNet2)
+                if s2 and s2 ~= 0 then tag, status = t2, s2 end
+            end
+        end
+    end
+    if owns then kr_wininet_close(st) end
+    return body, tag, status
 end
 ]===]
 
