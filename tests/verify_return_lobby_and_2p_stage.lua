@@ -237,11 +237,40 @@ check(stage_btn.x >= 0 and stage_btn.x + stage_btn.w <= 780 and stage_btn.y >= 0
 lobby_input.handle_button(lobby, { id = "open_stages" })
 check(lobby.sub_modal == "stages", "2P can open stages modal")
 
--- Online legacy server (guest_stage_ok = false) blocks cleanly with warning
+-- Online ultra-legacy server (guest_stage_ok = false AND voice_ok = false) blocks cleanly with warning
 lobby.server_guest_stage_ok = false
+lobby.server_voice_ok = false
 sent_msgs = {}
 lobby_input.handle_button(lobby, { id = "pick_stage", level_idx = 142 })
-check(#sent_msgs == 0 and lobby.room.level_idx == 101, "legacy online server warns and does not silently pretend stage changed")
+check(#sent_msgs == 0 and lobby.room.level_idx == 101, "legacy server without voice relay warns and does not pretend stage changed")
+
+-- Online legacy v2.3.0 server (guest_stage_ok = false, voice_ok = true) relays !STAGE via reliable VOICE l=-1!
+lobby.server_voice_ok = true
+sent_msgs = {}
+lobby_input.handle_button(lobby, { id = "pick_stage", level_idx = 142 })
+check(#sent_msgs == 1 and sent_msgs[1].t == "VOICE" and sent_msgs[1].l == -1 and sent_msgs[1].d == "!STAGE:142",
+    "legacy v2.3.0 server relays 2P stage pick via reliable VOICE l=-1 !STAGE envelope")
+check(lobby.sub_modal == nil, "legacy v2.3.0 2P stage pick closes stages modal")
+
+-- Host receiving legacy !STAGE:142 updates room.level_idx and broadcasts UPDATE_ROOM
+lobby.role = "host"
+lobby.local_pid = 1
+lobby.view = "room"
+lobby.room.level_idx = 101
+sent_msgs = {}
+toasts = {}
+lobby:on_message({ t = "VOICE", pid = 2, l = -1, d = "!STAGE:142" })
+check(lobby.room.level_idx == 142, "Host applies 2P legacy !STAGE:142 relay")
+check(#sent_msgs == 1 and sent_msgs[1].t == "UPDATE_ROOM" and sent_msgs[1].room.level_idx == 142,
+    "Host sends UPDATE_ROOM to legacy v2.3.0 server after applying !STAGE:142")
+check(#toasts >= 1 and toasts[#toasts]:find("2P", 1, true) ~= nil, "Host shows toast on legacy 2P stage switch")
+
+-- Restore client role for modern online server check
+lobby.role = "client"
+lobby.local_pid = 2
+lobby.room.level_idx = 101
+lobby.sub_modal = "stages"
+sent_msgs = {}
 
 -- Modern online server (guest_stage_ok = true) sends SET_GUEST with level_idx
 lobby.server_guest_stage_ok = true

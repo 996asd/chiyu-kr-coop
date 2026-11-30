@@ -331,3 +331,185 @@ func TestDirectChainNextStageAndMatchFlow(t *testing.T) {
 		t.Fatalf("expected BEGIN_SIM(m2), got %#v", bMsgs)
 	}
 }
+
+func TestRoomChatRelaySanitizeAndRateLimit(t *testing.T) {
+	hub := NewHubWithLimits(10, 50, 10, 4, 30*time.Second)
+	mkClient := func() *Client {
+		c := &Client{
+			id:       hub.nextClientID + 1,
+			remoteIP: "127.0.0.1",
+			hub:      hub,
+			sendCh:   make(chan []byte, 64),
+			done:     make(chan struct{}),
+		}
+		hub.nextClientID++
+		return c
+	}
+	drainAll := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case b := <-c.sendCh:
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+
+	// SERVER_HELLO advertises chat_ok=true
+	hub.HandleMessage(host, &IncomingMsg{Type: "HELLO", Proto: ProtocolVer})
+	hello := drainAll(host)
+	if len(hello) == 0 || hello[0]["t"] != "SERVER_HELLO" || hello[0]["chat_ok"] != true {
+		t.Fatalf("expected SERVER_HELLO with chat_ok=true, got %#v", hello)
+	}
+
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "CREATE_ROOM",
+		Name: "ChatRoom",
+		Room: json.RawMessage(`{"name":"ChatRoom","level_idx":101,"heroes":[53,54]}`),
+	})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	drainAll(host)
+	drainAll(guest)
+
+	// P1 -> P2 with control chars & newlines sanitized
+	hub.HandleMessage(host, &IncomingMsg{Type: "CHAT", Text: "  补防空!\r\n\x00救一下\t  "})
+	gMsgs := drainAll(guest)
+	if len(gMsgs) != 1 || gMsgs[0]["t"] != "CHAT" || int(gMsgs[0]["pid"].(float64)) != 1 || gMsgs[0]["text"] != "补防空!  救一下" {
+		t.Fatalf("unexpected relayed chat to guest: %#v", gMsgs)
+	}
+
+	// Empty / whitespace-only dropped
+	hub.HandleMessage(guest, &IncomingMsg{Type: "CHAT", Text: "  \r\n\t\x00  "})
+	if len(drainAll(host)) != 0 {
+		t.Fatalf("empty chat should be ignored")
+	}
+
+	// Long UTF-8 Chinese string truncated cleanly on rune boundary <= 240 bytes
+	longZH := ""
+	for i := 0; i < 120; i++ {
+		longZH += "王"
+	}
+	hub.HandleMessage(guest, &IncomingMsg{Type: "CHAT", Text: longZH})
+	hMsgs := drainAll(host)
+	if len(hMsgs) != 1 || hMsgs[0]["t"] != "CHAT" {
+		t.Fatalf("expected truncated chat relayed to host, got %#v", hMsgs)
+	}
+	gotText := hMsgs[0]["text"].(string)
+	if len(gotText) != 240 || len(gotText)%3 != 0 {
+		t.Fatalf("expected clean 240-byte Chinese truncation, got len=%d", len(gotText))
+	}
+
+	// Rate limit: 12 msgs in 5s allowed (1 already sent by guest), 13th dropped
+	for i := 0; i < 15; i++ {
+		hub.HandleMessage(guest, &IncomingMsg{Type: "CHAT", Text: "hi"})
+	}
+	rateMsgs := drainAll(host)
+	if len(rateMsgs) != 11 {
+		t.Fatalf("expected exactly 11 more relayed msgs before rate limit (total 12), got %d", len(rateMsgs))
+	}
+}
+
+func TestGuestRoomPatchWhitelistAndCataclysmGuard(t *testing.T) {
+	hub := NewHubWithLimits(10, 50, 10, 4, 30*time.Second)
+	mkClient := func() *Client {
+		c := &Client{
+			id:       hub.nextClientID + 1,
+			remoteIP: "127.0.0.1",
+			hub:      hub,
+			sendCh:   make(chan []byte, 64),
+			done:     make(chan struct{}),
+		}
+		hub.nextClientID++
+		return c
+	}
+	drainAll := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case b := <-c.sendCh:
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+
+	// SERVER_HELLO advertises guest_patch_ok=true
+	hub.HandleMessage(host, &IncomingMsg{Type: "HELLO", Proto: ProtocolVer})
+	hello := drainAll(host)
+	if len(hello) == 0 || hello[0]["guest_patch_ok"] != true {
+		t.Fatalf("expected SERVER_HELLO with guest_patch_ok=true, got %#v", hello)
+	}
+
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "CREATE_ROOM",
+		Name: "FreeRoom",
+		Room: json.RawMessage(`{"name":"FreeRoom","level_idx":101,"level_difficulty":2,"econ_mode":"independent","tower_mode":"owned","cataclysm":"fireball_g6","max_tech":true,"tower_era":"all","auto_next_stage":true,"input_delay_turns":2,"heroes":[53,54],"towers":[1,2,3],"hero_skills":{"p1":{"mode":"custom","hero":53,"levels":{"ultimate":0}},"p2":{"mode":"auto"}}}`),
+	})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	drainAll(host)
+	drainAll(guest)
+
+	// Guest patches all allowed fields + attempts forbidden cataclysm & hero_skills.p1 overwrite
+	hub.HandleMessage(guest, &IncomingMsg{
+		Type: "SET_GUEST",
+		RoomPatch: json.RawMessage(`{
+			"level_idx": 251,
+			"level_difficulty": 4,
+			"econ_mode": "shared",
+			"tower_mode": "open",
+			"auto_next_stage": false,
+			"max_tech": false,
+			"tower_era": "modern",
+			"input_delay_turns": 4,
+			"towers": [5, 10, 20, 59, 999, 5],
+			"hero_skills_p2": {"mode":"custom","hero":54,"levels":{"ultimate":0}},
+			"cataclysm": "thunder_g3",
+			"heroes": [1, 2],
+			"name": "Hacked"
+		}`),
+	})
+
+	r := hub.rooms[code]
+	var rm map[string]any
+	if err := json.Unmarshal(r.RoomJSON, &rm); err != nil {
+		t.Fatalf("unmarshal RoomJSON failed: %v", err)
+	}
+	if int(rm["level_idx"].(float64)) != 251 || int(rm["level_difficulty"].(float64)) != 4 {
+		t.Fatalf("expected level_idx=251 diff=4, got %#v", rm)
+	}
+	if rm["econ_mode"] != "shared" || rm["tower_mode"] != "open" || rm["auto_next_stage"] != false || rm["max_tech"] != false {
+		t.Fatalf("expected allowed toggles updated, got %#v", rm)
+	}
+	if rm["tower_era"] != "modern" || int(rm["input_delay_turns"].(float64)) != 4 {
+		t.Fatalf("expected tower_era=modern delay=4, got %#v", rm)
+	}
+	tw := rm["towers"].([]any)
+	if len(tw) != 4 || int(tw[3].(float64)) != 59 {
+		t.Fatalf("expected deduplicated valid towers [5,10,20,59], got %#v", tw)
+	}
+	// Forbidden fields MUST remain Host's originals
+	if rm["cataclysm"] != "fireball_g6" || rm["name"] != "FreeRoom" {
+		t.Fatalf("forbidden cataclysm/name modified by guest! got %#v", rm)
+	}
+	hs := rm["hero_skills"].(map[string]any)
+	p1 := hs["p1"].(map[string]any)
+	p2 := hs["p2"].(map[string]any)
+	if p1["mode"] != "custom" || p2["mode"] != "custom" {
+		t.Fatalf("expected p1 preserved and p2 updated, got hs=%#v", hs)
+	}
+}

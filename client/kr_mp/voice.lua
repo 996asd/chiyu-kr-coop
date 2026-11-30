@@ -644,9 +644,14 @@ function voice:update(dt, lobby, coop)
     self.peer_connected = peer_ok
     self.online_server_ok = srv_ok
 
-    -- Hold-to-talk (PC V key OR Android touch PTT button) — ignored while typing inside a lobby text input box!
+    -- Hold-to-talk (PC V key OR Android touch PTT button) — ignored while typing, with Ctrl/Alt, or if user bound V in game
     local typing = (lobby ~= nil and lobby.open == true and lobby.focused_field ~= nil)
-    local v_down = (not typing) and love and love.keyboard and love.keyboard.isDown and love.keyboard.isDown("v") or false
+        or (self.boot ~= nil and self.boot.chat ~= nil and self.boot.chat:is_typing())
+    local is_down = love and love.keyboard and love.keyboard.isDown
+    local mod_held = is_down and (is_down("lctrl") or is_down("rctrl") or is_down("lalt") or is_down("ralt")) or false
+    local v_conflict = (coop ~= nil and coop:is_active()) and not (lobby ~= nil and lobby.open == true)
+        and (self.boot ~= nil and self.boot.is_game_shortcut_conflict and self.boot.is_game_shortcut_conflict("v") or false)
+    local v_down = (not typing) and (not mod_held) and (not v_conflict) and is_down and is_down("v") or false
     self.ptt_held = v_down or (self.touch_ptt_held == true)
 
     -- Only open hardware mic when inside a room (or self-testing) and not muted

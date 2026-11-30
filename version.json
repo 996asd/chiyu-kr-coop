@@ -1,13 +1,13 @@
 {
-  "version": "2.5.5",
+  "version": "2.5.6",
   "protocol": 3,
   "fl_version": "8.2.0",
-  "released_at": "2026-11-29",
-  "notes": "v2.5.5 零侵入解锁隐藏英雄「静默猎手」（#105 hero_silent，零协议破坏，PC/手机端无缝热更，沿用 v2.5.0 服务端）：1)【联机运行时零侵入解锁】基于 FL 8.2.0 原生完整保留的静默猎手模板、动画、立绘与 mylua_6 脚本，进入联机对局时自动注入 map_data.hero_data[105] 并按需加载 kr6_hero_silent_portraits / kr6_hero_silent_icons，退出联机自动清理不污染单机大地图与存档；2)【完整技能树与群蛇形态】默认激活群蛇形态（保留满血量 225~450 + 每 40 秒召唤 4 影分身），同步满级激活毒性爆发 III、压制+、终结技 III（连发飞刀+穿甲巨刃）、华丽收场大招与灵动步法瞬移；3)【大厅立绘与局内头像框对齐】大厅支持 200x205 头像与 830x788 全身立绘，局内 HeroPortrait 自动将原版 76x68 头像缩放对齐进 144x142 金框；实机双开（105+104）62/62 帧同步校验、20/20 实战技能校验与 17/17 单元测试 100% 通过。",
+  "released_at": "2026-11-30",
+  "notes": "v2.5.6 全方位联机交互大升级与双端稳定性加固（零协议破坏，PC/手机端无缝热更，全面兼容旧版 v2.3.0~v2.5.5 公网服）：1)【英雄技能自由加点与取消】支持全部 105 名英雄（1代/2~5代/6代科技树），双方在战桌点「技能加点」即可对单个技能自由选「自动 / 关(0级) / 1 / 2 / 3级」、一键全关/全满/仅关大招（取消大招自动隐藏3号槽），双人选同一英雄也可独立加点；2)【除天灾外全房间自由配置】放开 2P 自由配置 59选12 防御塔盘、前3代塔开关、战役难度、军费账本、防御塔权、自动下一关、满级科技与网络缓冲（仅 1 号槽天灾保持房主专控），新旧公网服及局域网/樱花全兼容；3)【双人实时文字队聊】战桌 Enter、局内 T / Shift+Enter 打开队聊，支持中文输入法候框跟随与快捷短语；4)【英雄联盟风格战场信号轮盘】战斗中 Alt+左键拖动 或 按住 G 呼出 4 方向信号轮盘，暂停也能零延迟秒发；5)【全面消除游戏与联机按键冲突】归还 Space 给选英雄（暂停改 P）、归还战斗 Enter 给提前出怪（局内聊改 T）、修复 3/A/S/4/5 与 F5~F8 冲突；6)【修复 4 大关键崩溃与跨端不同步】修复樱花映射/直连房主遭公网端口扫描器发非对象报文触发 `tcp_stream.lua:251` 崩溃（并新增非法探测自动踢出与静默过滤）、修复安卓/PC 反馈框中文截断触发 `ui_sprites.lua:225` UTF-8 蓝屏崩溃、修复 PC(x86_64) 与安卓(ARM64) 跨端浮点 1-ULP 导致第90关等三管炮/寻路预判不同步、修复通关后 `hump/timer.lua:14` `invalid key to 'next'` 崩溃 + 旧版公网服一键更新重启！",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
-  "server_win_sha256": "B6BCB1B63192D573366C256B8AD7731DEFFD7AFD772D366A5A34AE376B7E4F00",
-  "server_win_size": 7031808,
-  "server_linux_sha256": "4902483C69E895ABBAB2A05D7C6DE6A3817FD77C09D42F38C375BA6B1E13576A",
-  "server_linux_size": 6832288
+  "server_win_sha256": "404EF0C8A74D4880DF2FB564CB8D7C4CD6A8B44BBDCD5F4B49F058D5BDEBC4D4",
+  "server_win_size": 7041024,
+  "server_linux_sha256": "D9EFF94B890B77DD63D64DB5B6A2B9F5ECBD23D8C853B702B60ECF8821A144B4",
+  "server_linux_size": 6844576
 }

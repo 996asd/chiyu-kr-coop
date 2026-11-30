@@ -4,6 +4,7 @@ local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
 local autotest = require("kr_mp.autotest")
+local ui = require("kr_mp.ui_sprites")
 
 local M = {}
 
@@ -191,6 +192,12 @@ function M.load_prefs(lobby)
     if obj.room_auto_next_stage ~= nil then
         lobby.room.auto_next_stage = (obj.room_auto_next_stage == true)
     end
+    if type(obj.room_tower_era) == "string" then
+        lobby.room.tower_era = loadout.normalize_tower_era(obj.room_tower_era)
+    end
+    if type(obj.room_hero_skills) == "table" then
+        lobby.room.hero_skills = obj.room_hero_skills
+    end
     lobby.ensure_room_defaults(lobby.room)
 
     if obj.show_tower_marks ~= nil and lobby.coop then
@@ -248,6 +255,8 @@ function M.save_prefs(lobby)
         },
         room_max_tech = (r.max_tech ~= false),
         room_auto_next_stage = (r.auto_next_stage ~= false),
+        room_tower_era = loadout.normalize_tower_era(r.tower_era),
+        room_hero_skills = r.hero_skills,
         show_tower_marks = (lobby.coop == nil) or (lobby.coop.show_tower_marks ~= false),
         voice_mode = lobby.voice and lobby.voice.mode or "ptt",
         voice_mic_gain = lobby.voice and lobby.voice.mic_gain or 1.0,
@@ -407,7 +416,8 @@ local FIELD_SPECS = {
         get = function(lobby) local u = get_diag_upload(lobby); return (u and u.note) or "" end,
         set = function(lobby, v) local u = get_diag_upload(lobby); if u then u.note = v end end,
         paste = function(lobby, clip)
-            local clean = tostring(clip):gsub("[%z\1-\31]+", " "):gsub("^%s+", ""):gsub("%s+$", ""):sub(1, 150)
+            local raw = tostring(clip):gsub("[%z\1-\31]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+            local clean = ui.utf8_trunc_head(raw, 150, "")
             if #clean == 0 then return false end
             local u = get_diag_upload(lobby)
             if u then u.note = clean end

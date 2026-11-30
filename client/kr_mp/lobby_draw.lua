@@ -3,10 +3,12 @@
 local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
+local hero_skills = require("kr_mp.hero_skills")
 local updater = require("kr_mp.updater")
 local lobby_prefs = require("kr_mp.lobby_prefs")
 local ui = require("kr_mp.ui_assets")
 local modals = require("kr_mp.lobby_draw_modals")
+local skills_modal = require("kr_mp.lobby_draw_skills")
 local sakura_modal = require("kr_mp.lobby_draw_sakura")
 local server_modal = require("kr_mp.lobby_draw_server")
 local report_modal = require("kr_mp.lobby_draw_report")
@@ -61,6 +63,8 @@ local ROOM_MODAL_TITLES = {
     stages = "战役舆图 · 选择关卡",
     hero1 = "英雄殿 · 选 1P 主将",
     hero2 = "英雄殿 · 选 2P 队友",
+    skills1 = "英雄殿 · 1P 技能加点",
+    skills2 = "英雄殿 · 2P 技能加点",
     towers = "皇家军械库 · 59选12",
     powers = "战前军械 · 天灾 / 援军 / 科技",
     voice = "语音调音 · 麦克风设置",
@@ -120,7 +124,7 @@ local function draw_home_sakura(ctx, y)
     ui.text("设立樱花直连战桌", cx + 14, y + 35, T.ink_text, fm.hero)
     if sk_disp then
         local s_line = "已自动抓取隧道：" .. mask_if_private(lobby, sk_disp)
-        if #s_line > 34 then s_line = s_line:sub(1, 33) .. ".." end
+        if #s_line > 34 then s_line = ui.utf8_trunc_head(s_line, 33, "..") end
         ui.text(s_line, cx + 14, y + 59, { 34, 108, 48, 255 }, fm.small_bold, card_w - 28, "left")
         ui.text(sk_p2p and "已启用免费 P2P 优先，2.6 秒不通自动回退樱花中继；点下方「复制地址」发给队友。"
             or "在下方控制中心一键复制地址发给队友，点下方绿按钮即可开房备战。",
@@ -147,7 +151,7 @@ local function draw_home_sakura(ctx, y)
     local sk_focused = (lobby.focused_field == "sakura_ip")
     local sk_shown = sk_empty and "粘贴樱花地址 (如 frp-xxx.com:12345)"
         or (sk_focused and sk_raw_in or mask_if_private(lobby, sk_raw_in))
-    if not sk_empty and #sk_shown > 30 then sk_shown = "..." .. sk_shown:sub(-27) end
+    if not sk_empty and #sk_shown > 30 then sk_shown = ui.utf8_trunc_tail(sk_shown, 27, "...") end
     local ip_w = card_w - 28 - 64
     add_btn("sakura_ip_box", sk_shown .. (sk_focused and "|" or ""), rx + 14, y + 55, ip_w, 24, "input", {
         small = true, placeholder = sk_empty and (not sk_focused), focused = sk_focused,
@@ -261,7 +265,7 @@ local function draw_home_sakura(ctx, y)
             local addr = rec[ri]
             local rx_c = cx + 12 + (ri - 1) * (chip_w + gap)
             local shown = mask_if_private(lobby, addr)
-            local disp = (#shown > 24) and ("..." .. shown:sub(-21)) or shown
+            local disp = (#shown > 24) and ui.utf8_trunc_tail(shown, 21, "...") or shown
             local tag = lobby_prefs.is_sakura_addr(addr) and "樱花专线" or "直连地址"
             add_btn("use_recent_addr", tag .. "\n" .. disp, rx_c, chip_y, chip_w, chip_h, "wood", {
                 tiny = true, addr = addr,
@@ -339,7 +343,7 @@ local function draw_home_lan(ctx, y)
 
     local lan_in = lobby.lan_ip_input or "127.0.0.1"
     local lan_focused = (lobby.focused_field == "lan_ip")
-    local ip_disp = (#lan_in > 30) and ("..." .. lan_in:sub(-27)) or lan_in
+    local ip_disp = (#lan_in > 30) and ui.utf8_trunc_tail(lan_in, 27, "...") or lan_in
     local ip_w = card_w - 28 - 64
     add_btn("lan_ip_box", ip_disp .. (lan_focused and "|" or ""), rx + 14, y + 55, ip_w, 24, "input", {
         small = true, focused = lan_focused,
@@ -398,7 +402,7 @@ local function draw_home_online(ctx, y)
     local sx = cx + 64
     local sw_in = cw - 64 - 224
     local srv_disp = lobby.server_input
-    if #srv_disp > 40 then srv_disp = "..." .. srv_disp:sub(-37) end
+    if #srv_disp > 40 then srv_disp = ui.utf8_trunc_tail(srv_disp, 37, "...") end
     add_btn("server_box", srv_disp .. (lobby.focused_field == "server" and "|" or ""), sx, y + 7, sw_in, 28, "input", {
         small = true, focused = (lobby.focused_field == "server"),
     })
@@ -594,15 +598,27 @@ local function draw_room_hero_card(ctx, pid, x, y, w, h, is_host)
         end
     end
 
+    local sk_badge = hero_skills.get_summary_badge(lobby.room and lobby.room.hero_skills, pid, hero_idx)
+    if sk_badge then
+        ui.draw_pill(hp_x + 5, hp_y + 5, 76, 17, sk_badge,
+            (sk_badge == "技能全关" or sk_badge == "已关大招") and { 154, 38, 34, 232 } or { 168, 102, 22, 232 },
+            T.gold_mid, { 255, 250, 236, 255 }, fm.tiny_bold)
+    end
+    local sk_lbl = sk_badge and "技能·已调" or "技能加点"
+    local bw_l = math.floor((w - 22) * 0.54)
+    local bw_r = (w - 22) - bw_l
     if is_p1 then
         if is_host then
-            add_btn("open_hero1", "更换 1P 主将", x + 8, y + 182, w - 16, 26, "azure", { small = true })
+            add_btn("open_hero1", "换 1P 英雄", x + 8, y + 182, bw_l, 26, "azure", { tiny = true })
+            add_btn("open_skills1", sk_lbl, x + 14 + bw_l, y + 182, bw_r, 26, sk_badge and "battle" or "parchment", { tiny = true })
         else
-            ui.draw_pill(x + 12, y + 184, w - 24, 22, "房主主控主将",
+            ui.draw_pill(x + 8, y + 184, bw_l, 22, "房主主控主将",
                 { 14, 34, 62, 185 }, { 112, 178, 238, 130 }, T.p1_light, fm.tiny_bold)
+            add_btn("open_skills1", "看1P技能", x + 14 + bw_l, y + 182, bw_r, 26, "parchment", { tiny = true })
         end
     else
-        add_btn("open_hero2", "更换 2P 英雄", x + 8, y + 182, w - 16, 26, "crimson", { small = true })
+        add_btn("open_hero2", "换 2P 英雄", x + 8, y + 182, bw_l, 26, "crimson", { tiny = true })
+        add_btn("open_skills2", sk_lbl, x + 14 + bw_l, y + 182, bw_r, 26, sk_badge and "battle" or "parchment", { tiny = true })
         local rdy_ok = lobby.peer_connected and ((is_host and lobby.peer_ready) or (not is_host and lobby.local_ready))
         local seal_st = (not lobby.peer_connected) and "waiting" or (rdy_ok and "ready" or "joined")
         ui.draw_wax_seal(x + w - 28, y + 28, 28, seal_st, fm)
@@ -623,15 +639,8 @@ local function draw_room_center_column(ctx, mid_x, y, mid_w, is_host)
     local pks = PACK_TAG_STYLES[get_stage_pack_info(lobby.room.level_idx)] or PACK_TAG_STYLES.kr5
     ui.draw_pill(mp_x + 7, mp_y + 7, 66, 19, pks.era, pks.bg, pks.border, pks.fg, fm.tiny_bold)
     local auto_on = (lobby.room.auto_next_stage ~= false)
-    if is_host then
-        add_btn("toggle_auto_next", auto_on and "自动下一关:开" or "自动下一关:关",
-            mp_x + 79, mp_y + 6, 108, 22, auto_on and "battle" or "parchment", { tiny = true })
-    else
-        ui.draw_pill(mp_x + 79, mp_y + 7, 108, 19, auto_on and "自动下一关:开" or "自动下一关:关",
-            auto_on and { 38, 118, 56, 225 } or { 72, 54, 34, 210 },
-            auto_on and { 24, 80, 38, 240 } or { 148, 114, 62, 200 },
-            auto_on and { 246, 255, 242, 255 } or { 236, 220, 186, 230 }, fm.tiny_bold)
-    end
+    add_btn("toggle_auto_next", auto_on and "自动下一关:开" or "自动下一关:关",
+        mp_x + 79, mp_y + 6, 108, 22, auto_on and "battle" or "parchment", { tiny = true })
     add_btn("open_stages", string.format("切换地图 (%d关)", catalog.TOTAL_STAGES or 201),
         mp_x + mp_w - 114, mp_y + 6, 108, 22, "wood", { tiny = true })
     local df_info = DIFF_STYLES[lobby.room.level_difficulty] or DIFF_STYLES[2]
@@ -644,23 +653,9 @@ local function draw_room_center_column(ctx, mid_x, y, mid_w, is_host)
     local econ_short = (lobby.room.econ_mode == "independent") and "独立 50/50" or "共享金库"
     local tower_short = (lobby.room.tower_mode == "owned") and "红蓝保护" or "自由共享"
 
-    if is_host then
-        add_btn("diff_cycle", "战役难度\n" .. df_info.name, mid_x, ry_rules, rw_rule, rh_rules, "parchment", { small = true, fg = df_info.col })
-        add_btn("econ_toggle", "军费账本\n" .. econ_short, mid_x + rw_rule + 7, ry_rules, rw_rule, rh_rules, "parchment", { small = true })
-        add_btn("tower_toggle", "防御塔权\n" .. tower_short, mid_x + (rw_rule + 7) * 2, ry_rules, rw_rule, rh_rules, "parchment", { small = true })
-    else
-        local ro_rules = {
-            { t = "战役难度", v = df_info.name, col = df_info.col },
-            { t = "军费账本", v = econ_short, col = T.ink_text },
-            { t = "防御塔权", v = tower_short, col = T.ink_text },
-        }
-        for i, rr in ipairs(ro_rules) do
-            local rx_r = mid_x + (i - 1) * (rw_rule + 7)
-            ui.draw_parchment_card(rx_r, ry_rules, rw_rule, rh_rules, { radius = 7 })
-            ui.text(rr.t, rx_r, ry_rules + 9, T.ink_muted, fm.tiny, rw_rule, "center")
-            ui.text(rr.v, rx_r, ry_rules + 28, rr.col, fm.small_bold, rw_rule, "center")
-        end
-    end
+    add_btn("diff_cycle", "战役难度\n" .. df_info.name, mid_x, ry_rules, rw_rule, rh_rules, "parchment", { small = true, fg = df_info.col })
+    add_btn("econ_toggle", "军费账本\n" .. econ_short, mid_x + rw_rule + 7, ry_rules, rw_rule, rh_rules, "parchment", { small = true })
+    add_btn("tower_toggle", "防御塔权\n" .. tower_short, mid_x + (rw_rule + 7) * 2, ry_rules, rw_rule, rh_rules, "parchment", { small = true })
 end
 
 local function draw_room_armory_tray(ctx, y, is_host)
@@ -696,29 +691,27 @@ local function draw_room_armory_tray(ctx, y, is_host)
         end
     end
 
-    ui.print_shadow(string.format("随军防御塔军械盘 (%d/12)", #deck), cx + 14, y + 8, T.gold_bright, nil, nil, nil, fm.small_bold)
-    ui.draw_pill(cx + 176, y + 7, 148, 19,
+    local era_id = loadout.normalize_tower_era(lobby.room.tower_era)
+    local era_info = loadout.get_tower_era_info(era_id)
+    local era_lbl = (era_info and era_info.short) or "前3代塔:开"
+    ui.print_shadow(string.format("防御塔盘 (%d/12)", #deck), cx + 14, y + 8, T.gold_bright, nil, nil, nil, fm.small_bold)
+    local era_style = (era_id == "modern") and "battle" or ((era_id == "classic") and "azure" or "parchment")
+    add_btn("toggle_tower_era", era_lbl, cx + 118, y + 5, 92, 23, era_style, { tiny = true })
+    ui.draw_pill(cx + 216, y + 7, 132, 19,
         hovered_tw_name and ("检阅：" .. hovered_tw_name) or "悬停图标查看防御塔",
         { 18, 10, 4, 175 }, { 196, 148, 72, 115 },
         hovered_tw_name and T.gold_bright or { 228, 202, 154, 215 }, fm.tiny)
 
     local tech_tag = (lobby.room.max_tech ~= false) and "法术与满级科技" or "法术与科技"
-    if is_host then
-        if not lobby.transport:is_online() then
-            add_btn("open_powers", tech_tag, cx + cw - 376, y + 5, 108, 23, "azure", { tiny = true })
-            add_btn("open_sakura", "樱花助手", cx + cw - 262, y + 5, 68, 23, "parchment", { tiny = true })
-            add_btn("open_guide", "教程", cx + cw - 188, y + 5, 62, 23, "parchment", { tiny = true, tab = 2 })
-            add_btn("open_towers", string.format("配置%d选12", catalog.TOTAL_TOWERS or 59), cx + cw - 120, y + 5, 108, 23, "wood", { tiny = true })
-        else
-            add_btn("open_powers", tech_tag, cx + cw - 310, y + 5, 112, 23, "azure", { tiny = true })
-            add_btn("open_guide", "新手教程", cx + cw - 192, y + 5, 66, 23, "parchment", { tiny = true, tab = 2 })
-            add_btn("open_towers", string.format("配置%d选12", catalog.TOTAL_TOWERS or 59), cx + cw - 120, y + 5, 108, 23, "wood", { tiny = true })
-        end
+    if is_host and not lobby.transport:is_online() then
+        add_btn("open_powers", tech_tag, cx + cw - 376, y + 5, 108, 23, "azure", { tiny = true })
+        add_btn("open_sakura", "樱花助手", cx + cw - 262, y + 5, 68, 23, "parchment", { tiny = true })
+        add_btn("open_guide", "教程", cx + cw - 188, y + 5, 62, 23, "parchment", { tiny = true, tab = 2 })
+        add_btn("open_towers", string.format("配置%d选12", catalog.TOTAL_TOWERS or 59), cx + cw - 120, y + 5, 108, 23, "wood", { tiny = true })
     else
-        add_btn("open_powers", "选2P援军 / 看科技", cx + cw - 318, y + 5, 132, 23, "azure", { tiny = true })
-        add_btn("open_guide", "新手教程", cx + cw - 180, y + 5, 68, 23, "parchment", { tiny = true, tab = 2 })
-        ui.draw_pill(cx + cw - 106, y + 7, 94, 19, "房主配防御塔",
-            { 18, 10, 4, 165 }, { 164, 122, 64, 115 }, { 224, 198, 152, 210 }, fm.tiny)
+        add_btn("open_powers", is_host and tech_tag or "选2P援军 / 科技", cx + cw - 310, y + 5, 112, 23, "azure", { tiny = true })
+        add_btn("open_guide", "新手教程", cx + cw - 192, y + 5, 66, 23, "parchment", { tiny = true, tab = 2 })
+        add_btn("open_towers", string.format("配置%d选12", catalog.TOTAL_TOWERS or 59), cx + cw - 120, y + 5, 108, 23, "wood", { tiny = true })
     end
     return tray_h
 end
@@ -764,7 +757,7 @@ local function draw_room(ctx)
         net_fg = { 255, 244, 218, 255 }
     elseif is_host and sk_disp then
         local shown = mask_if_private(lobby, sk_disp)
-        if #shown > 14 then shown = shown:sub(1, 13) .. ".." end
+        if #shown > 14 then shown = ui.utf8_trunc_head(shown, 13, "..") end
         net_info = "樱花:" .. shown
         net_style = "battle"
         net_fg = { 255, 252, 236, 255 }
@@ -813,12 +806,7 @@ local function draw_room(ctx)
         add_btn("voice_aux", aux_lbl, vx + 148, y, 46, 24, aux_style, { tiny = true, fg = aux_fg })
     end
 
-    if is_host then
-        add_btn("delay_cycle", delay_lbl, cx + cw - 216, y, 122, 24, "parchment", { tiny = true, active = (d_turns >= 4) })
-    else
-        ui.draw_pill(cx + cw - 216, y + 1, 122, 22, delay_lbl,
-            { 238, 218, 174, 240 }, { 154, 114, 58, 180 }, T.ink_text, fm.tiny)
-    end
+    add_btn("delay_cycle", delay_lbl, cx + cw - 216, y, 122, 24, "parchment", { tiny = true, active = (d_turns >= 4) })
     add_btn("toggle_tower_marks", marks_on and "塔底徽记:开" or "塔底徽记:关", cx + cw - 88, y, 88, 24,
         marks_on and "wood" or "parchment", { tiny = true, fg = marks_on and { 226, 255, 218, 255 } or T.ink_sub })
 
@@ -842,12 +830,17 @@ local function draw_room(ctx)
     local tray_h = draw_room_armory_tray(ctx, y, is_host)
     y = y + tray_h + 11
 
-    -- Row 4: Start / Ready CTA + Bug Report + Leave Button
-    local cta_h, close_w, rep_w = 42, 112, 96
+    -- Row 4: Start / Ready CTA + Room Chat + Bug Report + Leave Button
+    local cta_h, close_w, rep_w, chat_w = 42, 110, 92, 84
     local diag = lobby.boot and lobby.boot.diagnostics
     local has_issue = (diag ~= nil and (diag.has_unread_issue == true or diag.prev_issue_fname ~= nil))
-    local main_w = cw - close_w - rep_w - 20
-    local rep_x = cx + main_w + 10
+    local chat_open = (lobby.chat ~= nil and lobby.chat:is_typing())
+    local chat_unread = (lobby.chat and lobby.chat:get_unread_count()) or 0
+    local chat_lbl = chat_open and "收起聊天" or (chat_unread > 0 and string.format("聊天(%d)", chat_unread) or "聊天")
+    local chat_style = chat_open and "azure" or (chat_unread > 0 and "battle" or "wood")
+    local main_w = cw - close_w - rep_w - chat_w - 28
+    local chat_x = cx + main_w + 9
+    local rep_x = chat_x + chat_w + 9
     local disc_lbl = lobby.transport:is_online() and "公网连接断开 · 重连中..." or "已与房主断开连接"
     if is_host then
         local can_start = link_ok and lobby.peer_connected
@@ -855,18 +848,16 @@ local function draw_room(ctx)
             or (lobby.peer_connected and "出征守关！" or "等待 2P 队友加入...")
         add_btn("start_match", start_lbl,
             cx, y, main_w, cta_h, "battle", { large = true, disabled = not can_start, radius = 9 })
-        add_btn("export_report", has_issue and "报错反馈!" or "报错反馈",
-            rep_x, y, rep_w, cta_h, has_issue and "crimson" or "parchment", { small = true, radius = 9 })
-        add_btn("leave_room", "关闭房间", cx + cw - close_w, y, close_w, cta_h, "crimson", { radius = 9 })
     else
         local ready_lbl = (not link_ok) and disc_lbl
             or (lobby.local_ready and "已就绪 · 等待房主开局" or "点击准备就绪！")
         add_btn("toggle_ready", ready_lbl,
             cx, y, main_w, cta_h, "battle", { large = true, disabled = not link_ok, radius = 9 })
-        add_btn("export_report", has_issue and "报错反馈!" or "报错反馈",
-            rep_x, y, rep_w, cta_h, has_issue and "crimson" or "parchment", { small = true, radius = 9 })
-        add_btn("leave_room", "离开房间", cx + cw - close_w, y, close_w, cta_h, "crimson", { radius = 9 })
     end
+    add_btn("toggle_room_chat", chat_lbl, chat_x, y, chat_w, cta_h, chat_style, { small = true, radius = 9 })
+    add_btn("export_report", has_issue and "报错反馈!" or "报错反馈",
+        rep_x, y, rep_w, cta_h, has_issue and "crimson" or "parchment", { small = true, radius = 9 })
+    add_btn("leave_room", is_host and "关闭房间" or "离开房间", cx + cw - close_w, y, close_w, cta_h, "crimson", { radius = 9 })
 end
 
 function M.draw(lobby)
@@ -932,6 +923,8 @@ function M.draw(lobby)
         stages = modals.draw_stages,
         hero1 = modals.draw_heroes,
         hero2 = modals.draw_heroes,
+        skills1 = skills_modal.draw,
+        skills2 = skills_modal.draw,
         towers = modals.draw_towers,
         powers = modals.draw_powers,
     }

@@ -123,6 +123,8 @@ local function power_deny_toast(hooks, idx, owner, reason)
         hooks.overlay:show_toast("天灾法术仅由 1P 房主操控！", 2.2)
     elseif reason == "hero_ult" then
         hooks.overlay:show_toast(string.format("那是 %dP 队友的英雄大招！", owner or 0), 2.2)
+    elseif reason == "ult_disabled" then
+        hooks.overlay:show_toast("你已取消该英雄的大招技能！", 2.2)
     elseif reason == "cooldown" then
         local info = hooks.coop and hooks.coop:get_power_slot_info(idx)
         local msg = (info and info.kind == "reinforcement") and "你的援军正在冷却中！" or "该法术正在冷却中！"
@@ -387,18 +389,6 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                 return orig_pv_down(self_pv, button, x, y)
             end
             if hooks.replay and hooks.replay:is_replaying() then return true end
-
-            -- Co-op Map Ping: Alt + Left Click anywhere on battlefield
-            if button == 1 and hooks:is_mp_active() and love.keyboard
-                and (love.keyboard.isDown("lalt") or love.keyboard.isDown("ralt")) then
-                local wx, wy = game_gui:u2g({ x = x, y = y })
-                hooks:submit_command({
-                    op = "MAP_PING",
-                    wx = commands.quantize(wx),
-                    wy = commands.quantize(wy),
-                })
-                return true
-            end
 
             if button == 1 and game_gui.mode == "free_holder" then
                 local wx, wy = game_gui:u2g({ x = x, y = y })
@@ -799,42 +789,90 @@ local POW_HOTKEY_CHECKS = {
     { "pow_s", "s", "s" },
 }
 
+local function is_key_assigned_in_shortcuts(ks, key)
+    if type(ks) ~= "table" or type(key) ~= "string" then return false end
+    local lk = key:lower()
+    for _, list in pairs(ks) do
+        if type(list) == "table" then
+            for i = 1, #list do
+                if type(list[i]) == "string" and list[i]:lower() == lk then
+                    return true
+                end
+            end
+        elseif type(list) == "string" and list:lower() == lk then
+            return true
+        end
+    end
+    return false
+end
+
+local function select_local_hero(hooks, self_gui, allow_toggle)
+    local my_hid = hooks.coop and hooks.coop.hero_ids and hooks.coop.hero_ids[hooks.coop.local_pid]
+    local my_h = my_hid and self_gui.game and self_gui.game.store and self_gui.game.store.entities[my_hid]
+    if my_h and not (my_h.health and my_h.health.dead) then
+        if allow_toggle and self_gui.selected_entity == my_h then
+            self_gui:deselect_entity()
+        else
+            self_gui:deselect_all()
+            self_gui:select_entity(my_h)
+        end
+        return true
+    end
+    return false
+end
+
+local function trigger_local_hero_ult(hooks, self_gui)
+    local ult_slot = hooks.coop and hooks.coop.local_ult_slot
+    if not ult_slot then return true end
+    local ok_p, owner, reason = hooks.coop:can_use_power(hooks.coop.local_pid, ult_slot)
+    if not ok_p then
+        power_deny_toast(hooks, ult_slot, owner, reason)
+        return true
+    end
+    local btn = self_gui["power_" .. tostring(ult_slot)]
+    if btn and not btn.hidden and not btn:is_disabled() then
+        btn:toggle_selection()
+    end
+    return true
+end
+
 local function handle_mp_hotkey(hooks, self_gui, key, ks, ok_ss, ss_mod, match_sc)
-    if key == "space" or (ks and key == ks.pause) then
+    -- Synchronized Co-op Pause moved from Space -> P so Space (hero_cycle) selects your hero natively!
+    local mod_down = love and love.keyboard and love.keyboard.isDown
+        and (love.keyboard.isDown("lctrl") or love.keyboard.isDown("rctrl")
+            or love.keyboard.isDown("lalt") or love.keyboard.isDown("ralt"))
+    if key == "p" and not mod_down and not is_key_assigned_in_shortcuts(ks, "p") then
         if hooks.lockstep then hooks.lockstep:request_toggle_pause() end
         return true
     end
     for i = 1, #POW_HOTKEY_CHECKS do
         local sc_name, slot_id, fallback_k = POW_HOTKEY_CHECKS[i][1], POW_HOTKEY_CHECKS[i][2], POW_HOTKEY_CHECKS[i][3]
         if match_sc(sc_name) or ((not ok_ss or not ss_mod or not ss_mod.matches) and key == fallback_k) then
-            if slot_id == "a" or slot_id == "s" then return true end
-            if slot_id == 3 then
-                local ult_slot = hooks.coop.local_ult_slot
-                if not ult_slot then return true end
-                local ok_p, owner, reason = hooks.coop:can_use_power(hooks.coop.local_pid, ult_slot)
-                if not ok_p then power_deny_toast(hooks, ult_slot, owner, reason); return true end
-                if ult_slot == "a" and self_gui.power_a and not self_gui.power_a.hidden and not self_gui.power_a:is_disabled() then
-                    self_gui.power_a:toggle_selection()
-                    return true
-                end
-                break
+            -- 3 / A / S all cleanly trigger YOUR own hero's ultimate slot without touching teammate's ult
+            if slot_id == 3 or slot_id == "a" or slot_id == "s" then
+                return trigger_local_hero_ult(hooks, self_gui)
             end
             local ok_p, owner, reason = hooks.coop:can_use_power(hooks.coop.local_pid, slot_id)
             if not ok_p then power_deny_toast(hooks, slot_id, owner, reason); return true end
             break
         end
     end
-    local hero_cycle_key = (ok_ss and ss_mod and ss_mod.key and ss_mod.key(ks, "hero_cycle", 1, KEYPRESS_HERO_MAIN)) or KEYPRESS_HERO_MAIN
-    if hero_cycle_key and key == hero_cycle_key then
-        local my_hid = hooks.coop.hero_ids[hooks.coop.local_pid]
-        local my_h = my_hid and self_gui.game and self_gui.game.store and self_gui.game.store.entities[my_hid]
-        if my_h and not (my_h.health and my_h.health.dead) then
-            if self_gui.selected_entity == my_h then
-                self_gui:deselect_entity()
-            else
-                self_gui:deselect_all()
-                self_gui:select_entity(my_h)
-            end
+    local hero_cycle_key = (ok_ss and ss_mod and ss_mod.key and ss_mod.key(ks, "hero_cycle", 1, KEYPRESS_HERO_MAIN or "space"))
+        or KEYPRESS_HERO_MAIN or "space"
+    if (hero_cycle_key and key == hero_cycle_key) or match_sc("hero_cycle") then
+        select_local_hero(hooks, self_gui, true)
+        return true
+    end
+    -- 4 (hero_1) always selects YOUR own hero (even for 2P!); 5 (hero_2) selects 2P's hero or reminds 1P
+    if match_sc("hero_1") or ((not ok_ss or not ss_mod or not ss_mod.matches) and key == "4") then
+        select_local_hero(hooks, self_gui, true)
+        return true
+    end
+    if match_sc("hero_2") or ((not ok_ss or not ss_mod or not ss_mod.matches) and key == "5") then
+        if hooks.coop.local_pid == 2 then
+            select_local_hero(hooks, self_gui, true)
+        elseif hooks.overlay then
+            hooks.overlay:show_toast("2P 英雄归队友操控（按 Space 或 4 选择己方英雄）", 2.0)
         end
         return true
     end
@@ -906,9 +944,11 @@ local function install_wave_and_hotkey_hooks(hooks, game_gui)
                 cycle_durax_clones(hooks, self_gui, ks)
                 return true
             end
-            local wave_key = (ks and ks.wave) or KEYPRESS_NEXTWAVE or "w"
-            if (key == KEYPRESS_RETURN or (not DEBUG and key == wave_key) or match_sc("wave"))
-                and self_gui.next_wave_button and not self_gui.next_wave_button:is_disabled() then
+            local wave_key = (ok_ss and ss_mod and ss_mod.key and ss_mod.key(ks, "wave", 1, KEYPRESS_NEXTWAVE or "w"))
+                or KEYPRESS_NEXTWAVE or "w"
+            local is_wave_key = match_sc("wave")
+                or ((not ok_ss or not ss_mod or not ss_mod.matches) and (key == KEYPRESS_RETURN or (not DEBUG and key == wave_key)))
+            if is_wave_key and self_gui.next_wave_button and not self_gui.next_wave_button:is_disabled() then
                 hooks:submit_command({ op = "SEND_WAVE" })
                 return true
             end

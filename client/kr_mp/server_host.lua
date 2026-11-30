@@ -14,13 +14,15 @@ local server_host = {
     DEFAULT_PORT = proto.DEFAULT_ONLINE_PORT or 17780,
     DEFAULT_HTTP_PORT = 17781,
     VPS_DEPLOY_CMD = "curl -fsSL https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/tools/deploy_server.sh | sudo bash",
-    BUILTIN_WIN_SHA256 = "B6BCB1B63192D573366C256B8AD7731DEFFD7AFD772D366A5A34AE376B7E4F00",
+    BUILTIN_WIN_SHA256 = "404EF0C8A74D4880DF2FB564CB8D7C4CD6A8B44BBDCD5F4B49F058D5BDEBC4D4",
+    BUILTIN_WIN_SIZE = 7041024,
 
     boot = nil,
     overlay = nil,
 
     -- Local binary & process status
     binary_path = nil,
+    local_binary_size = 0,
     running = false,
     external_running = false,   -- true if kr-mp-server.exe was already running outside this session
     managed_proc = nil,         -- { hProcess, pid, port }
@@ -28,6 +30,7 @@ local server_host = {
     lan_ip = nil,
     last_scan_ts = 0,
     auto_connect_at = nil,      -- scheduled timestamp to auto-connect 127.0.0.1:17780 after launch
+    _pending_update_dl_at = nil,
     _auto_start_after_dl = false,
 
     -- On-demand binary download state
@@ -139,12 +142,37 @@ function server_host:get_download_target_dir()
     return cands[#cands] or "C:\\Users\\Public\\KR_MP_Bin"
 end
 
+local function get_file_size(path)
+    if type(path) ~= "string" or #path == 0 then return 0 end
+    local f = io.open(path, "rb")
+    if not f then return 0 end
+    local sz = f:seek("end") or 0
+    f:close()
+    return tonumber(sz) or 0
+end
+
+function server_host:get_expected_binary_info()
+    local sha = self.BUILTIN_WIN_SHA256
+    local sz = self.BUILTIN_WIN_SIZE or 0
+    local ver = proto.MOD_VERSION
+    if updater and type(updater.server_win_sha256) == "string" and #updater.server_win_sha256 == 64
+        and type(updater.server_remote_ver) == "string"
+        and not updater.is_newer(proto.MOD_VERSION, updater.server_remote_ver) then
+        sha = updater.server_win_sha256
+        if tonumber(updater.server_win_size) and tonumber(updater.server_win_size) > 0 then
+            sz = math.floor(tonumber(updater.server_win_size))
+        end
+        ver = updater.server_remote_ver
+    end
+    return sha, sz, ver
+end
+
 function server_host:find_binary()
     local base, save = get_base_dir(), get_save_dir()
     local candidates = {}
     if is_ascii_path(base) then
-        candidates[#candidates + 1] = base .. "\\server\\kr-mp-server.exe"
         candidates[#candidates + 1] = base .. "\\kr_mp\\bin\\kr-mp-server.exe"
+        candidates[#candidates + 1] = base .. "\\server\\kr-mp-server.exe"
     end
     if is_ascii_path(save) then
         candidates[#candidates + 1] = save .. "\\kr_mp_bin\\kr-mp-server.exe"
@@ -152,8 +180,21 @@ function server_host:find_binary()
     for _, d in ipairs(ascii_cache_dirs()) do
         candidates[#candidates + 1] = d .. "\\kr-mp-server.exe"
     end
+    local _, expect_sz = self:get_expected_binary_info()
+    local first_existing = nil
     for _, p in ipairs(candidates) do
-        if file_exists(p) then return p end
+        if file_exists(p) then
+            local sz = get_file_size(p)
+            if expect_sz > 0 and sz == expect_sz then
+                return p, sz
+            end
+            if not first_existing then
+                first_existing = { path = p, size = sz }
+            end
+        end
+    end
+    if first_existing then
+        return first_existing.path, first_existing.size
     end
     -- If game lives in a Chinese/non-ASCII folder with bundled server\kr-mp-server.exe, mirror once via CopyFileW
     if (not is_ascii_path(base)) and init_win32(self) and self._k32 then
@@ -162,11 +203,31 @@ function server_host:find_binary()
             local dst = self:get_download_target_dir() .. "\\kr-mp-server.exe"
             local dst_w = utf8_to_wide(self, dst)
             if dst_w and self._k32.CopyFileW(src_w, dst_w, 0) ~= 0 and file_exists(dst) then
-                return dst
+                return dst, get_file_size(dst)
             end
         end
     end
-    return nil
+    return nil, 0
+end
+
+function server_host:is_binary_outdated(lobby)
+    local _, expect_sz, expect_ver = self:get_expected_binary_info()
+    if lobby and lobby.server_connected and type(lobby.server_ver) == "string" and #lobby.server_ver > 0 then
+        local inp = tostring(lobby.server_input or ""):lower()
+        local is_local_addr = inp:match("^127%.0%.0%.1:") or inp:match("^localhost:")
+            or (self.lan_ip and inp:sub(1, #self.lan_ip + 1) == (self.lan_ip:lower() .. ":"))
+        if (is_local_addr or self.running) and updater.is_newer(expect_ver, lobby.server_ver) then
+            return true, string.format("当前运行旧版 v%s（最新 v%s）", lobby.server_ver, expect_ver), lobby.server_ver, expect_ver
+        end
+    end
+    if self.binary_path and expect_sz > 0 then
+        local sz = self.local_binary_size or 0
+        if sz <= 0 then sz = get_file_size(self.binary_path); self.local_binary_size = sz end
+        if sz > 0 and sz ~= expect_sz then
+            return true, string.format("本地服务端程序为旧版（最新 v%s）", expect_ver), nil, expect_ver
+        end
+    end
+    return false, nil, nil, expect_ver
 end
 
 server_host._is_ascii_path = is_ascii_path
@@ -212,7 +273,7 @@ function server_host:scan_local(force)
     if not force and (now - self.last_scan_ts) < 3.0 then return end
     self.last_scan_ts = now
 
-    self.binary_path = self:find_binary()
+    self.binary_path, self.local_binary_size = self:find_binary()
     local managed_alive = self:poll_managed_proc()
     local pids = scan_server_processes(self)
     self.running = managed_alive or (#pids > 0)
@@ -225,7 +286,7 @@ end
 -- === On-Demand Official kr-mp-server.exe Downloader (WinINet + SHA-256 Verify) ===
 
 local SERVER_DL_WORKER_CODE = [===[
-local ch_name, seq, dest_dir, pkg_path, fallback_ver, fallback_sha = ...
+local ch_name, seq, dest_dir, fallback_dir, pkg_path, fallback_ver, fallback_sha = ...
 if type(pkg_path) == "string" and #pkg_path > 0 then
     package.path = pkg_path
 end
@@ -353,21 +414,32 @@ if got_sha ~= expect_sha then
     return
 end
 
-local f, ferr = io.open(part_path, "wb")
-if not f then
-    ch:push({ seq = seq, stage = "error", ok = false, err = "无法写入服务端程序：" .. tostring(ferr) })
-    return
+local function save_binary_to_dir(dir_str, data)
+    local out_dir = tostring(dir_str or "."):gsub("[/\\]+$", "")
+    local final_path = out_dir .. "\\kr-mp-server.exe"
+    local part_path = final_path .. ".part"
+    local f, ferr = io.open(part_path, "wb")
+    if not f then return nil, "无法写入服务端程序：" .. tostring(ferr) end
+    f:write(data)
+    f:close()
+    os.remove(final_path)
+    if not os.rename(part_path, final_path) then
+        os.remove(part_path)
+        return nil, "保存 kr-mp-server.exe 失败（可能旧进程仍占用或被安全软件拦截）"
+    end
+    return final_path, nil
 end
-f:write(downloaded_data)
-f:close()
-os.remove(final_path)
-if not os.rename(part_path, final_path) then
-    os.remove(part_path)
-    ch:push({ seq = seq, stage = "error", ok = false, err = "保存 kr-mp-server.exe 失败（可能被安全软件拦截）" })
+
+local saved_path, save_err = save_binary_to_dir(dest_dir, downloaded_data)
+if (not saved_path) and type(fallback_dir) == "string" and #fallback_dir > 0 and fallback_dir ~= dest_dir then
+    saved_path, save_err = save_binary_to_dir(fallback_dir, downloaded_data)
+end
+if not saved_path then
+    ch:push({ seq = seq, stage = "error", ok = false, err = save_err or "保存 kr-mp-server.exe 失败" })
     return
 end
 
-ch:push({ seq = seq, stage = "done", ok = true, path = final_path, ver = ver, size = #downloaded_data })
+ch:push({ seq = seq, stage = "done", ok = true, path = saved_path, ver = ver, size = #downloaded_data })
 ]===]
 
 server_host._DL_WORKER_CODE = SERVER_DL_WORKER_CODE
@@ -379,7 +451,7 @@ function server_host:get_download_pct()
     return 0
 end
 
-function server_host:start_download(auto_start)
+function server_host:start_download(auto_start, prefer_current_dir)
     if not is_windows() then
         if self.overlay then self.overlay:show_toast("仅 PC Windows 支持游戏内一键开服；手机端请连 PC 或云服务器。", 3.5) end
         return false
@@ -409,12 +481,56 @@ function server_host:start_download(auto_start)
         self.dl_error = "无法启动后台下载线程"
         return false
     end
-    local dest_dir = self:get_download_target_dir()
-    th:start("kr_mp_srv_dl", self.dl_seq, dest_dir, package.path, proto.MOD_VERSION, self.BUILTIN_WIN_SHA256)
+    local fallback_dir = self:get_download_target_dir()
+    local dest_dir = fallback_dir
+    if prefer_current_dir and type(self.binary_path) == "string" then
+        local cur_dir = self.binary_path:match("^(.*)[/\\][^/\\]+$")
+        if cur_dir and is_ascii_path(cur_dir) then
+            local probe = cur_dir .. "\\.kr_write_test"
+            local pf = io.open(probe, "wb")
+            if pf then
+                pf:close()
+                os.remove(probe)
+                dest_dir = cur_dir
+            end
+        end
+    end
+    local expect_sha, _, expect_ver = self:get_expected_binary_info()
+    th:start("kr_mp_srv_dl", self.dl_seq, dest_dir, fallback_dir, package.path, expect_ver, expect_sha)
     if self.overlay then
-        self.overlay:show_toast("正在从官方源下载独立服务端 kr-mp-server.exe 并校验完整性...", 3.0)
+        self.overlay:show_toast("正在从官方源下载最新服务端 kr-mp-server.exe 并校验完整性...", 3.0)
     end
     return true
+end
+
+function server_host:update_and_restart_server(lobby)
+    if not is_windows() then
+        if self.overlay then self.overlay:show_toast("仅 PC Windows 支持一键更新本机服务端。", 3.0) end
+        return false
+    end
+    if self.dl_busy then
+        if self.overlay then
+            self.overlay:show_toast(string.format("正在更新服务端 (%d%%)，请稍候...", self:get_download_pct()), 2.2)
+        end
+        return false
+    end
+    self:scan_local(true)
+    if self.running then
+        self:stop_local_server()
+        if lobby and lobby.transport and lobby.transport:is_online()
+            and tostring(lobby.server_input or ""):match("^127%.0%.0%.1:") then
+            lobby.transport:close()
+            lobby.server_connected = false
+            lobby.server_handshaking = false
+        end
+        -- Wait briefly for Windows to release the file lock on the old exe before downloading/replacing
+        self._pending_update_dl_at = now_sec() + 0.30
+        if self.overlay then
+            self.overlay:show_toast("已停止旧版服务端，正在下载并校验最新版 kr-mp-server.exe...", 3.0)
+        end
+        return true
+    end
+    return self:start_download(true, true)
 end
 
 function server_host:start_local_server(lobby)
@@ -571,6 +687,7 @@ function server_host:update(dt, lobby)
                     self.dl_busy = false
                     self.dl_error = nil
                     self.binary_path = res.path
+                    self.local_binary_size = tonumber(res.size) or get_file_size(res.path)
                     if self._auto_start_after_dl then
                         self._auto_start_after_dl = false
                         self:start_local_server(lobby)
@@ -580,6 +697,12 @@ function server_host:update(dt, lobby)
                 end
             end
         end
+    end
+
+    -- 1b. Deferred download after stopping old local kr-mp-server.exe for clean replacement
+    if self._pending_update_dl_at and now_sec() >= self._pending_update_dl_at then
+        self._pending_update_dl_at = nil
+        self:start_download(true, true)
     end
 
     -- 2. Deferred auto-connect to 127.0.0.1:17780 once server finishes binding port

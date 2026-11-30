@@ -1,6 +1,7 @@
 -- KR-MP 2P Co-op World-Space Visual Overlays (Pure Rendering — Zero Simulation Mutation)
 -- Extracted from coop.lua to separate rendering from economic/ownership simulation logic.
 local fonts = require("kr_mp.fonts")
+local ping_wheel = require("kr_mp.ping_wheel")
 
 local M = {}
 
@@ -127,33 +128,7 @@ local function draw_hero_badges(coop, G, rox, roy, scale, ref_h, sw_scr, sh_scr,
 end
 
 local function draw_map_pings(coop, G, rox, roy, scale, ref_h, sw_scr, sh_scr, bs, bfh)
-    local now = (love.timer and love.timer.getTime()) or 0
-    for i = #coop.pings, 1, -1 do
-        local p = coop.pings[i]
-        if now >= p.end_ts then
-            table.remove(coop.pings, i)
-        else
-            local sx, sy = world_to_screen(p.wx, p.wy, rox, roy, scale, ref_h)
-            if sx and sx >= -120 and sx <= sw_scr + 120 and sy >= -120 and sy <= sh_scr + 120 then
-                local age = now - p.start_ts
-                local cycle = (age * 1.8) % 1.0
-                local r = (12 + cycle * 44) * scale
-                local alpha = math.floor((1 - cycle) * 235)
-                if p.pid == 1 then G.setColor(70, 200, 255, alpha) else G.setColor(255, 95, 95, alpha) end
-                G.setLineWidth(3 * bs)
-                G.circle("line", sx, sy, r)
-                G.circle("fill", sx, sy, 5 * scale)
-                local pbw = math.floor(74 * bs + 0.5)
-                local pbh = math.floor(19 * bs + 0.5)
-                local pbx = math.floor(sx - pbw * 0.5 + 0.5)
-                local pby = math.floor(sy - 28 * bs + 0.5)
-                G.setColor(0, 0, 0, 200)
-                G.rectangle("fill", pbx, pby, pbw, pbh, 4 * bs, 4 * bs)
-                G.setColor(255, 240, 120, 255)
-                G.printf(p.pid .. "P 标记!", pbx, math.floor(pby + (pbh - bfh) * 0.5 + 0.5), pbw, "center")
-            end
-        end
-    end
+    ping_wheel.draw_world_pings(coop, G, rox, roy, scale, ref_h, sw_scr, sh_scr, bs, bfh)
 end
 
 function M.draw_world_overlays(coop)

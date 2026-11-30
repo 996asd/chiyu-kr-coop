@@ -22,6 +22,7 @@ function M.exit_dead_online_room(self, reason_toast)
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
     stage_flow:reset()
+    if self.chat then self.chat:reset() end
     self:clear_saved_session()
     self.role = "none"
     self.peer_connected = false
@@ -420,6 +421,7 @@ function M.leave_room(self)
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
     stage_flow:reset()
+    if self.chat then self.chat:reset() end
     if self.transport:is_online() and self.transport:is_connected() then
         self.transport:send({ t = "LEAVE_ROOM" })
     end
@@ -543,10 +545,15 @@ function TRANSPORT_HANDLERS.lan_connect_failed(self, ev)
 end
 
 function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
+    local is_probe = (self.role == "host"
+        and (ev.reason == "invalid_probe" or ev.reason == "probe_closed" or ev.reason == "recv_buf_overflow"))
     self.peer_connected = false
     self.peer_ready = false
-    self.peer_name = "已断开"
+    self.peer_name = is_probe and "等待 2P 加入..." or "已断开"
     if self.lockstep and self.lockstep:is_active() then
+        if is_probe and self.lockstep.phase == "WAIT_RECONNECT" then
+            return
+        end
         local ph = self.lockstep.phase
         local can_hot = (ph == "RUNNING" or ph == "PAUSED" or ph == "WAIT_RECONNECT")
         self.lockstep:on_peer_disconnected(ev.reason, can_hot, 180, true)
@@ -562,6 +569,9 @@ function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
                 }
             end
         end
+    elseif is_probe then
+        -- Silent drop of internet port-scanner / HTTP probe on SakuraFrp or LAN host socket
+        return
     elseif (ev.reason == "early_eof_refused" or self.view == "home") and self.role == "client" then
         local was_early = (ev.reason == "early_eof_refused")
         local was_rc = (self._pending_session_reconnect == true)

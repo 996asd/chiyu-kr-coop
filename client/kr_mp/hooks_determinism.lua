@@ -163,17 +163,31 @@ local function make_det_key_lt(hooks)
     end
 end
 
+local function empty_pairs_iter()
+    return nil
+end
+
 -- Universal deterministic pairs() for arbitrary simulation tables (e.g., this.powers, this.hero.skills,
 -- modifiers, table.filter/keys/find/maxv/minv). Zero allocation fast-path for empty, 1-key, and dense 1..N arrays.
 local function sorted_generic_pairs(hooks, tbl, det_key_lt)
     local orig_next = hooks.orig_next
     local k1 = orig_next(tbl)
     if k1 == nil then
-        return orig_next, tbl, nil
+        return empty_pairs_iter, tbl, nil
     end
     local k2 = orig_next(tbl, k1)
     if k2 == nil then
-        return orig_next, tbl, nil
+        local single_iter = hooks._single_key_iter
+        if not single_iter then
+            single_iter = function(t, prev)
+                if prev == nil then
+                    return orig_next(t)
+                end
+                return nil
+            end
+            hooks._single_key_iter = single_iter
+        end
+        return single_iter, tbl, nil
     end
     local list = nil
     local n = 0
@@ -909,11 +923,12 @@ function M.install(hooks)
         return orig_pairs(t)
     end
 
-    -- 3b. Native-speed raw table.clone/deepclone, table.filter(store.entities) & deterministic hump.signal dispatch
+    -- 3b. Native-speed raw table.clone/deepclone, table.filter(store.entities), deterministic hump.signal & safe hump.timer
     install_fast_table_clone_hooks(hooks)
     local perf = require("kr_mp.hooks_perf")
     perf.install_core(hooks)
     install_signal_hooks(hooks)
+    require("kr_mp.hooks_sim_compat").install_hump_timer_guards(hooks)
 
     -- 4. Entity DB dual ID space + fast deepclone + component-indexed deterministic filter
     install_entity_db_hooks(hooks, perf)

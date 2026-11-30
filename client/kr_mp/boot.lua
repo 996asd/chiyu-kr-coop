@@ -83,12 +83,18 @@ function boot:wrap_love_callbacks()
         if self.coop and self.coop:is_active() then
             self.coop:draw_world_overlays()
         end
+        if self.ping_wheel then
+            self.ping_wheel:draw()
+        end
         overlay:draw()
         if self.stage_flow then
             self.stage_flow:draw()
         end
         if self.lobby then
             self.lobby:draw()
+        end
+        if self.chat then
+            self.chat:draw(self.lobby, self.coop)
         end
         overlay:draw_toast(self.lobby)
     end
@@ -127,8 +133,24 @@ function boot:wrap_love_callbacks()
         end
     end
 
+    local orig_keyreleased = love.keyreleased
+    love.keyreleased = function(key, scancode, ...)
+        if self.chat and self.chat:keyreleased(key) then
+            return
+        end
+        if self.ping_wheel and self.ping_wheel:keyreleased(key) then
+            return
+        end
+        if orig_keyreleased then
+            return orig_keyreleased(key, scancode, ...)
+        end
+    end
+
     local orig_textinput = love.textinput
     love.textinput = function(t, ...)
+        if self.chat and self.chat:textinput(t) then
+            return
+        end
         if self.lobby and self.lobby:textinput(t) then
             return
         end
@@ -137,8 +159,21 @@ function boot:wrap_love_callbacks()
         end
     end
 
+    local orig_textedited = love.textedited
+    love.textedited = function(text, start, length, ...)
+        if self.chat and self.chat:textedited(text, start, length) then
+            return
+        end
+        if orig_textedited then
+            return orig_textedited(text, start, length, ...)
+        end
+    end
+
     local orig_mousepressed = love.mousepressed
     love.mousepressed = function(x, y, button, istouch, ...)
+        if self.chat and self.chat:mousepressed(x, y, button) then
+            return
+        end
         if self.lobby and self.lobby:mousepressed(x, y, button) then
             return
         end
@@ -148,6 +183,9 @@ function boot:wrap_love_callbacks()
         if self.stage_flow and self.stage_flow:mousepressed(x, y, button) then
             return
         end
+        if self.ping_wheel and self.ping_wheel:mousepressed(x, y, button) then
+            return
+        end
         if orig_mousepressed then
             return orig_mousepressed(x, y, button, istouch, ...)
         end
@@ -155,6 +193,9 @@ function boot:wrap_love_callbacks()
 
     local orig_mousemoved = love.mousemoved
     love.mousemoved = function(x, y, dx, dy, istouch, ...)
+        if self.ping_wheel and self.ping_wheel:mousemoved(x, y) then
+            return
+        end
         if not (self.lobby and self.lobby.open) and overlay:mousemoved(x, y, dx, dy) then
             return
         end
@@ -165,6 +206,9 @@ function boot:wrap_love_callbacks()
 
     local orig_mousereleased = love.mousereleased
     love.mousereleased = function(x, y, button, istouch, ...)
+        if self.chat and self.chat:mousereleased(x, y, button) then
+            return
+        end
         if self.lobby and self.lobby:mousereleased(x, y, button) then
             return
         end
@@ -174,15 +218,18 @@ function boot:wrap_love_callbacks()
         if self.stage_flow and self.stage_flow:mousereleased(x, y, button) then
             return
         end
+        if self.ping_wheel and self.ping_wheel:mousereleased(x, y, button) then
+            return
+        end
         if orig_mousereleased then
             return orig_mousereleased(x, y, button, istouch, ...)
         end
     end
 
-    -- Android touchscreen safety: swallow raw touch gestures while Lobby is open or HUD consumed a touch press
+    -- Android touchscreen safety: swallow raw touch gestures while Lobby/Chat is open or HUD consumed a touch press
     local orig_touchpressed = love.touchpressed
     love.touchpressed = function(id, x, y, dx, dy, pressure, ...)
-        if self.lobby and self.lobby.open then
+        if (self.chat and self.chat:is_typing()) or (self.lobby and self.lobby.open) then
             return
         end
         if overlay:is_point_over_hud(x, y) or (self.stage_flow and self.stage_flow:is_point_over(x, y)) then
@@ -195,7 +242,7 @@ function boot:wrap_love_callbacks()
 
     local orig_touchmoved = love.touchmoved
     love.touchmoved = function(id, x, y, dx, dy, pressure, ...)
-        if self.lobby and self.lobby.open then
+        if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
             return
         end
         if overlay._mini_drag then
@@ -217,7 +264,7 @@ function boot:wrap_love_callbacks()
 
     local orig_touchreleased = love.touchreleased
     love.touchreleased = function(id, x, y, dx, dy, pressure, ...)
-        if self.lobby and self.lobby.open then
+        if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
             return
         end
         if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then
@@ -352,6 +399,8 @@ function boot:on_update(dt)
         mp_voice_p2_lvl = v2_lvl,
         mp_hero1 = h1_idx,
         mp_hero2 = h2_idx,
+        mp_chat_open = self.chat and self.chat:is_typing() or false,
+        mp_chat_unread = self.chat and self.chat:get_unread_count() or 0,
 
         mode = self.replay and self.replay:get_mode() or "IDLE",
         tick = (game and game.store and game.store.tick) or 0,
@@ -379,22 +428,65 @@ function boot:on_update(dt)
     end
 end
 
-function boot:on_keypressed(key, isrepeat)
-    if isrepeat then return false end
-    -- Global quick voice mute hotkey (M) when in room or battle & not typing into an input field
-    local typing = (self.lobby ~= nil and self.lobby.open == true and self.lobby.focused_field ~= nil)
-    local in_voice_ctx = (self.coop and self.coop:is_active()) or (self.lobby and self.lobby.view == "room")
-    if not typing and in_voice_ctx and self.voice and self.voice.supported then
-        if key == "m" then
-            self.voice:toggle_mute()
-            if self.lobby and self.lobby.save_prefs then self.lobby:save_prefs() end
-            overlay:show_toast(self.voice:get_mode_toast(), 2.0)
-            return true
-        elseif key == "v" and self.voice.mode == "ptt" and not (self.lobby and self.lobby.open) then
+-- Check if a bare key is explicitly bound in FL 8.2.0's active battle shortcut_settings so KR-MP yields to user keybinds
+function boot.is_game_shortcut_conflict(key)
+    if type(key) ~= "string" then return false end
+    local gui = game and game.game_gui
+    local ks = gui and gui.key_shortcuts
+    if type(ks) ~= "table" then return false end
+    local lk = key:lower()
+    for _, list in pairs(ks) do
+        if type(list) == "table" then
+            for i = 1, #list do
+                if type(list[i]) == "string" and list[i]:lower() == lk then
+                    return true
+                end
+            end
+        elseif type(list) == "string" and list:lower() == lk then
             return true
         end
     end
+    return false
+end
+
+function boot:on_keypressed(key, isrepeat)
+    if self.chat and self.chat:keypressed(key, isrepeat) then
+        return true
+    end
+    if isrepeat then
+        if key == "backspace" and self.lobby and self.lobby.open and self.lobby.focused_field then
+            return self.lobby:keypressed(key)
+        end
+        return false
+    end
+    -- Global quick voice mute hotkey (M / Alt+M) when in room or battle & not typing into an input field
+    local typing = (self.lobby ~= nil and self.lobby.open == true and self.lobby.focused_field ~= nil)
+        or (self.chat ~= nil and self.chat:is_typing())
+    local in_battle_coop = (self.coop and self.coop:is_active()) and not (self.lobby and self.lobby.open)
+    local in_voice_ctx = (self.coop and self.coop:is_active()) or (self.lobby and self.lobby.view == "room")
+    if not typing and in_voice_ctx and self.voice and self.voice.supported then
+        local is_down = love and love.keyboard and love.keyboard.isDown
+        local ctrl = is_down and (is_down("lctrl") or is_down("rctrl")) or false
+        local alt = is_down and (is_down("lalt") or is_down("ralt")) or false
+        local shift = is_down and (is_down("lshift") or is_down("rshift")) or false
+        if key == "m" and not ctrl and not shift then
+            local conflict_m = in_battle_coop and (not alt) and boot.is_game_shortcut_conflict("m")
+            if not conflict_m then
+                self.voice:toggle_mute()
+                if self.lobby and self.lobby.save_prefs then self.lobby:save_prefs() end
+                overlay:show_toast(self.voice:get_mode_toast(), 2.0)
+                return true
+            end
+        elseif key == "v" and not ctrl and not alt and not shift and self.voice.mode == "ptt" and in_battle_coop then
+            if not boot.is_game_shortcut_conflict("v") then
+                return true
+            end
+        end
+    end
     if self.lobby and self.lobby:keypressed(key) then
+        return true
+    end
+    if self.ping_wheel and self.ping_wheel:keypressed(key, isrepeat) then
         return true
     end
     if key == "f9" then
@@ -441,6 +533,8 @@ local HUD_ACTIONS = {
         if self.lockstep and self.lockstep:is_active() then self.lockstep:request_cycle_delay() end
     end,
     mp_return_lobby = function(self)
+        if self.chat then self.chat:close_input(true) end
+        if self.ping_wheel then self.ping_wheel:cancel() end
         if self.lobby then
             overlay.voice_panel_open = false
             self.lobby:return_to_lobby()
@@ -503,6 +597,9 @@ local HUD_ACTIONS = {
     end,
     mp_voice_ptt_up = function(self)
         if self.voice then self.voice:set_touch_ptt(false) end
+    end,
+    mp_chat = function(self)
+        if self.chat then self.chat:toggle_input("battle") end
     end,
     mp_export_report = function(self)
         if self.diagnostics then self.diagnostics:export_user_report("battle_hud") end
@@ -635,6 +732,21 @@ function boot:init(source)
         self.coop:init(self, self.lockstep, overlay)
         self.lockstep:init(self, self.transport, self.coop, overlay)
         self.lobby:init(self, self.transport, self.lockstep, self.coop, overlay)
+        local ok_ch, chat_mod = pcall(require, "kr_mp.chat")
+        if ok_ch and chat_mod then
+            self.chat = chat_mod
+            pcall(chat_mod.init, chat_mod, self, self.transport, self.lobby, self.coop, overlay)
+            self.lobby.chat = self.chat
+        else
+            self:log("ERROR loading kr_mp.chat: %s", tostring(chat_mod))
+        end
+        local ok_pw, pw_mod = pcall(require, "kr_mp.ping_wheel")
+        if ok_pw and pw_mod then
+            self.ping_wheel = pw_mod
+            pcall(pw_mod.init, pw_mod, self, self.transport, self.lobby, self.coop, overlay)
+        else
+            self:log("ERROR loading kr_mp.ping_wheel: %s", tostring(pw_mod))
+        end
         local ok_sf, sf_mod = pcall(require, "kr_mp.stage_flow")
         if ok_sf and sf_mod then
             self.stage_flow = sf_mod

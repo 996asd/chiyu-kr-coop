@@ -25,6 +25,9 @@ local updater = {
     latest_notes = nil,
     download_url = nil,
     status_text = nil,
+    server_win_sha256 = nil,
+    server_win_size = 0,
+    server_remote_ver = nil,
 
     -- OTA Hot-Update state
     ota_ready = false,
@@ -680,6 +683,13 @@ function updater:update(dt)
     local remote_ver = tostring(obj.version)
     self.latest_version = remote_ver
     self.latest_notes = obj.notes and tostring(obj.notes) or nil
+    if type(obj.server_win_sha256) == "string" and #obj.server_win_sha256 == 64 then
+        self.server_win_sha256 = obj.server_win_sha256:upper()
+    end
+    if tonumber(obj.server_win_size) and tonumber(obj.server_win_size) > 0 then
+        self.server_win_size = math.floor(tonumber(obj.server_win_size))
+    end
+    self.server_remote_ver = remote_ver
     if obj.download_gitee and tostring(obj.download_gitee) ~= "" then
         self.download_url = tostring(obj.download_gitee)
     elseif obj.download_github and tostring(obj.download_github) ~= "" then

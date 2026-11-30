@@ -150,7 +150,25 @@ function M.prepare_upload_report(diag, reason, note)
     local secrets = diag:_collect_secrets()
     local clean_note = diag.sanitize_text(tostring(note or ""), secrets)
         :gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-    if #clean_note > 180 then clean_note = clean_note:sub(1, 180) end
+    if #clean_note > 180 then
+        local cut = 180
+        while cut > 0 do
+            local b = clean_note:byte(cut)
+            if b < 0x80 or b >= 0xC0 then break end
+            cut = cut - 1
+        end
+        -- Verify complete leading sequence at cut (avoid leaving incomplete lead byte)
+        if cut > 0 then
+            local b = clean_note:byte(cut)
+            local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+            if (cut + need - 1) > 180 then
+                cut = cut - 1
+            else
+                cut = cut + need - 1
+            end
+        end
+        clean_note = clean_note:sub(1, cut)
+    end
 
     local m = report.match
     local meta = {

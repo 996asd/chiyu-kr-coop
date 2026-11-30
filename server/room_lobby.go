@@ -55,6 +55,8 @@ func (h *Hub) HandleMessage(c *Client, msg *IncomingMsg) {
 		h.onReconnectDoneLocked(c, msg)
 	case "VOICE":
 		h.onVoiceLocked(c, msg)
+	case "CHAT":
+		h.onChatLocked(c, msg)
 	case "DESYNC_DIAG":
 		h.onDesyncDiagLocked(c, msg)
 	case "RETURN_LOBBY":
@@ -170,7 +172,9 @@ func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg) {
 		"server_ver":         ServerVersion,
 		"proto":              ProtocolVer,
 		"voice_ok":           true,
+		"chat_ok":            true,
 		"guest_stage_ok":     true,
+		"guest_patch_ok":     true,
 		"lobby_reconnect_ok": true,
 		"direct_next_ok":     true,
 		"report_ok":          h.ReportsEnabled(),
@@ -496,6 +500,96 @@ func (h *Hub) onUpdateRoomLocked(c *Client, msg *IncomingMsg) {
 	}
 }
 
+func applyGuestRoomPatch(roomMap map[string]any, patchRaw json.RawMessage, heroSkillsP2Raw json.RawMessage) bool {
+	changed := false
+	var patch map[string]any
+	if len(patchRaw) > 0 && len(patchRaw) <= 8192 {
+		_ = json.Unmarshal(patchRaw, &patch)
+	}
+	if patch != nil {
+		if v, ok := patch["level_idx"].(float64); ok {
+			lv := int(v)
+			if lv >= 1 && lv <= 999 {
+				roomMap["level_idx"] = lv
+				changed = true
+			}
+		}
+		if v, ok := patch["level_difficulty"].(float64); ok {
+			d := int(v)
+			if d >= 1 && d <= 4 {
+				roomMap["level_difficulty"] = d
+				changed = true
+			}
+		}
+		if s, ok := patch["econ_mode"].(string); ok && (s == "independent" || s == "shared") {
+			roomMap["econ_mode"] = s
+			changed = true
+		}
+		if s, ok := patch["tower_mode"].(string); ok && (s == "owned" || s == "open") {
+			roomMap["tower_mode"] = s
+			changed = true
+		}
+		if b, ok := patch["auto_next_stage"].(bool); ok {
+			roomMap["auto_next_stage"] = b
+			changed = true
+		}
+		if b, ok := patch["max_tech"].(bool); ok {
+			roomMap["max_tech"] = b
+			changed = true
+		}
+		if s, ok := patch["tower_era"].(string); ok && (s == "all" || s == "modern" || s == "classic") {
+			roomMap["tower_era"] = s
+			changed = true
+		}
+		if v, ok := patch["input_delay_turns"].(float64); ok {
+			d := int(v)
+			if d == 2 || d == 3 || d == 4 || d == 6 {
+				roomMap["input_delay_turns"] = d
+				changed = true
+			}
+		}
+		if rawTowers, ok := patch["towers"].([]any); ok && len(rawTowers) >= 1 && len(rawTowers) <= 12 {
+			seen := make(map[int]bool, len(rawTowers))
+			deck := make([]int, 0, len(rawTowers))
+			for _, it := range rawTowers {
+				if fv, ok := it.(float64); ok {
+					tid := int(fv)
+					if tid >= 1 && tid <= 59 && !seen[tid] {
+						seen[tid] = true
+						deck = append(deck, tid)
+					}
+				}
+			}
+			if len(deck) >= 1 {
+				roomMap["towers"] = deck
+				changed = true
+			}
+		}
+		if hs2, ok := patch["hero_skills_p2"].(map[string]any); ok {
+			hs, _ := roomMap["hero_skills"].(map[string]any)
+			if hs == nil {
+				hs = map[string]any{"p1": map[string]any{"mode": "auto"}}
+			}
+			hs["p2"] = hs2
+			roomMap["hero_skills"] = hs
+			changed = true
+		}
+	}
+	if len(heroSkillsP2Raw) > 0 && len(heroSkillsP2Raw) <= 4096 {
+		var hs2 map[string]any
+		if err := json.Unmarshal(heroSkillsP2Raw, &hs2); err == nil && hs2 != nil {
+			hs, _ := roomMap["hero_skills"].(map[string]any)
+			if hs == nil {
+				hs = map[string]any{"p1": map[string]any{"mode": "auto"}}
+			}
+			hs["p2"] = hs2
+			roomMap["hero_skills"] = hs
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid != 2 || r.Status != "lobby" || r.Seats[2] == nil {
@@ -504,12 +598,16 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 	if msg.Ready != nil {
 		r.Seats[2].Ready = *msg.Ready
 	}
-	if msg.HeroIdx != nil || msg.Reinf != "" || msg.LevelIdx != nil {
-		// Patch heroes[1] (P2 hero), reinforcements[1] (P2 reinforcement), and/or level_idx in RoomJSON safely
+	if msg.HeroIdx != nil || msg.Reinf != "" || msg.LevelIdx != nil || len(msg.RoomPatch) > 0 || len(msg.HeroSkillsP2) > 0 {
+		// Patch P2 seat fields and whitelisted non-cataclysm room fields safely
 		var roomMap map[string]any
 		if err := json.Unmarshal(r.RoomJSON, &roomMap); err == nil {
 			if msg.HeroIdx != nil {
+				prevH2 := -1
 				if heroes, ok := roomMap["heroes"].([]any); ok && len(heroes) >= 2 {
+					if fv, ok := heroes[1].(float64); ok {
+						prevH2 = int(fv)
+					}
 					heroes[1] = *msg.HeroIdx
 					roomMap["heroes"] = heroes
 				} else {
@@ -518,6 +616,12 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 						h1 = r.Meta.Heroes[0]
 					}
 					roomMap["heroes"] = []int{h1, *msg.HeroIdx}
+				}
+				if prevH2 != -1 && prevH2 != *msg.HeroIdx {
+					if hs, ok := roomMap["hero_skills"].(map[string]any); ok {
+						hs["p2"] = map[string]any{"mode": "auto"}
+						roomMap["hero_skills"] = hs
+					}
 				}
 			}
 			if msg.Reinf != "" {
@@ -538,6 +642,7 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 			if msg.LevelIdx != nil && *msg.LevelIdx >= 1 && *msg.LevelIdx <= 999 {
 				roomMap["level_idx"] = *msg.LevelIdx
 			}
+			applyGuestRoomPatch(roomMap, msg.RoomPatch, msg.HeroSkillsP2)
 			if b, err := json.Marshal(roomMap); err == nil {
 				r.RoomJSON = b
 				r.Meta = parseRoomMeta(r.RoomJSON)

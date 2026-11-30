@@ -781,7 +781,24 @@ function M.diagnose_frpc_log(text)
     end
     if last_line then
         last_line = last_line:gsub("^%d%d%d%d/%d%d/%d%d%s+%d%d:%d%d:%d%d%s+[%w/]+%s*", "")
-        if #last_line > 72 then last_line = last_line:sub(1, 72) .. "..." end
+        if #last_line > 72 then
+            local cut = 72
+            while cut > 0 do
+                local b = last_line:byte(cut)
+                if b < 0x80 or b >= 0xC0 then break end
+                cut = cut - 1
+            end
+            if cut > 0 then
+                local b = last_line:byte(cut)
+                local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+                if (cut + need - 1) > 72 then
+                    cut = cut - 1
+                else
+                    cut = cut + need - 1
+                end
+            end
+            last_line = last_line:sub(1, cut) .. "..."
+        end
         return last_line
     end
     return "独立版 frpc 异常退出"

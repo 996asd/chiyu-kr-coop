@@ -83,9 +83,11 @@ type Client struct {
 	tickLen        float64
 	roomCode       string
 	pid            int
-	msgWindowStart time.Time
-	msgWindowCount int
-	lastCreateRoom time.Time
+	msgWindowStart  time.Time
+	msgWindowCount  int
+	chatWindowStart time.Time
+	chatWindowCount int
+	lastCreateRoom  time.Time
 }
 
 func NewClient(conn net.Conn, hub *Hub) *Client {

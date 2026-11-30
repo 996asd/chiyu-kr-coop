@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"log"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
@@ -262,6 +264,65 @@ func (h *Hub) onVoiceLocked(c *Client, msg *IncomingMsg) {
 		"pid": c.pid,
 		"d":   msg.VoiceData,
 		"l":   msg.VoiceLevel,
+	})
+}
+
+func sanitizeChatText(raw string, maxBytes int) string {
+	if raw == "" || maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxBytes))
+	bytesUsed := 0
+	for _, r := range raw {
+		if r == utf8.RuneError {
+			continue
+		}
+		if r == '\r' || r == '\n' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7F {
+			continue
+		}
+		rl := utf8.RuneLen(r)
+		if rl <= 0 || bytesUsed+rl > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+		bytesUsed += rl
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (h *Hub) onChatLocked(c *Client, msg *IncomingMsg) {
+	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
+		return
+	}
+	now := time.Now()
+	if c.chatWindowStart.IsZero() || now.Sub(c.chatWindowStart) >= 5*time.Second {
+		c.chatWindowStart = now
+		c.chatWindowCount = 0
+	}
+	if c.chatWindowCount >= 12 {
+		return
+	}
+	clean := sanitizeChatText(msg.Text, 240)
+	if clean == "" {
+		return
+	}
+	r, ok := h.rooms[c.roomCode]
+	if !ok {
+		return
+	}
+	other := r.Seats[3-c.pid]
+	if other == nil || !other.Connected || other.Client == nil {
+		return
+	}
+	c.chatWindowCount++
+	r.UpdatedAt = now
+	other.Client.Send(map[string]any{
+		"t":    "CHAT",
+		"pid":  c.pid,
+		"text": clean,
 	})
 }
 

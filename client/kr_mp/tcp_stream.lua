@@ -8,6 +8,7 @@ local proto = require("kr_mp.proto")
 local M = {}
 
 M.WATCHDOG_SEC = tonumber(os.getenv("KR_MP_WATCHDOG_SEC")) or 12.0
+M.MAX_RECV_BUF = 4 * 1024 * 1024 -- 4 MB safety cap against non-newline binary probes
 
 M.DNS_WORKER_CODE = [[
 local channel_name, seq, host = ...
@@ -27,6 +28,7 @@ function M.reset_io_buffers(conn)
     conn.voice_queue = {}
     conn.active_chunk = nil
     conn.send_offset = 1
+    conn.malformed_count = 0
 end
 
 function M.configure_socket(sock)
@@ -191,8 +193,8 @@ function M.send(conn, sock, msg, on_error)
     if not sock or conn.state ~= "connected" then
         return false
     end
-    if msg and msg.t == "VOICE" then
-        -- Anti-HoL QoS: always yield to lockstep TURN/control traffic
+    if msg and msg.t == "VOICE" and msg.l ~= -1 then
+        -- Anti-HoL QoS: always yield live audio to lockstep TURN/control traffic (l==-1 is reliable legacy chat fallback)
         if #conn.send_queue > 2 or #conn.voice_queue >= 2 or M.is_lockstep_waiting(conn) then
             conn.voice_dropped = (conn.voice_dropped or 0) + 1
             return false
@@ -237,6 +239,14 @@ function M.pump_connected(conn, get_sock, now, events, opts)
         conn.recv_buf = (#chunks == 1) and chunks[1] or table.concat(chunks)
     end
 
+    local max_buf = opts.max_recv_buf or M.MAX_RECV_BUF
+    if #conn.recv_buf > max_buf then
+        conn.recv_buf = ""
+        if opts.on_closed then opts.on_closed("recv_buf_overflow") end
+        conn.pending_disconnect_reason = nil
+        return "recv_buf_overflow"
+    end
+
     if #conn.recv_buf > 0 then
         local pos = 1
         while true do
@@ -244,9 +254,13 @@ function M.pump_connected(conn, get_sock, now, events, opts)
             if not nl then break end
             local line = conn.recv_buf:sub(pos, nl - 1)
             pos = nl + 1
+            if #line > 0 and line:byte(#line) == 13 then
+                line = line:sub(1, #line - 1)
+            end
             if #line > 0 then
                 local msg, derr = proto.decode(line)
-                if msg then
+                if type(msg) == "table" and type(msg.t) == "string" then
+                    conn.malformed_count = 0
                     if opts.on_msg_decoded then opts.on_msg_decoded(msg) end
                     if msg.t == "PING" then
                         conn:send({ t = "PONG", ts = msg.ts })
@@ -255,8 +269,14 @@ function M.pump_connected(conn, get_sock, now, events, opts)
                     else
                         events[#events + 1] = { type = "msg", msg = msg }
                     end
-                elseif opts.on_malformed then
-                    opts.on_malformed(derr)
+                else
+                    local reason_err = derr or ("invalid_msg_type:" .. type(msg))
+                    conn.malformed_count = (conn.malformed_count or 0) + 1
+                    if opts.on_malformed and opts.on_malformed(reason_err, conn.malformed_count) == true then
+                        conn.recv_buf = ""
+                        conn.pending_disconnect_reason = nil
+                        return "invalid_probe"
+                    end
                 end
             end
         end

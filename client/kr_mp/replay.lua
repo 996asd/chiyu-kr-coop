@@ -571,6 +571,12 @@ function replay:on_game_destroy()
 end
 
 function replay:on_keypressed(key)
+    -- Never hijack FL 8.2.0 Map Screen fixed keys (F5=法术 F6=难度 F7=百科 F8=成就) when idle outside battle!
+    local ctrl = love and love.keyboard and love.keyboard.isDown
+        and (love.keyboard.isDown("lctrl") or love.keyboard.isDown("rctrl")) or false
+    if not self:in_battle() and self.mode == "IDLE" and not ctrl then
+        return false
+    end
     if key == "f6" then
         self.boot:log("KEYPRESS: f6 (mode=%s)", tostring(self.mode))
         self:start_record()

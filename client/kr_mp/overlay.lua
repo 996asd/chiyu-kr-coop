@@ -558,7 +558,7 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
     local show_voice_btn = (s.mp_voice_ok == true)
     if not show_voice_btn then self.voice_panel_open = false end
 
-    local w = math.min(show_voice_btn and 634 or 538, vsw - 16)
+    local w = math.min(show_voice_btn and 640 or 548, vsw - 16)
     local x = math.max(8, math.floor((vsw - w) / 2))
     if vsw >= 920 and x < 180 then x = 180 end
     local y = 7
@@ -652,6 +652,14 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
         cx = cx + 36
     end
 
+    local ch_un = tonumber(s.mp_chat_unread) or 0
+    local ch_on = (s.mp_chat_open == true)
+    add_btn("mp_chat", ch_un > 0 and ("聊" .. tostring(math.min(9, ch_un))) or "聊", cx, cy, 32, 24,
+        ch_on and "azure" or (ch_un > 0 and "battle" or "wood"), {
+            tiny = true, fg = (ch_on or ch_un > 0) and { 255, 252, 236, 255 } or T.gold_bright,
+        })
+    cx = cx + 36
+
     add_btn("mp_return_lobby", "战桌", cx, cy, 36, 24, "azure", { tiny = true })
     cx = cx + 40
     local leave_arm = now_hud < (self._leave_confirm_until or 0)
@@ -695,7 +703,7 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
         ui.draw_parchment_card(x + 12, tip_y, w - 24, 24, { radius = 6 })
         local net_lbl = s.mp_online and ("公网 #" .. tostring(s.mp_room_code or "----")) or "樱花/局域网"
         local phase_cn = PHASE_LABELS[s.mp_phase] or tostring(s.mp_phase)
-        ui.text(string.format("%s · %s · √%d · 转50(右键转200) · 右侧点延迟切缓冲 · 战桌不退房",
+        ui.text(string.format("%s · %s · √%d · T打字 · Alt/G发信号 · P暂停 · Space选英雄 · 转50(右200)",
             net_lbl, phase_cn, s.mp_sync_ok or 0),
             x + 16, tip_y + (24 - ui.font_h(font_map.tiny)) * 0.5, T.ink_text, font_map.tiny, w - 32, "center")
     elseif s.mp_voice_ok and (s.mp_voice_p1_talk or s.mp_voice_p2_talk) then

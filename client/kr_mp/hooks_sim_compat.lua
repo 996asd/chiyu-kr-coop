@@ -586,6 +586,232 @@ local function install_director_unload_guards(hooks)
     end)
 end
 
+-- Guard hump.timer against LuaJIT "invalid key to 'next'" crashes.
+-- Original lib/hump/timer.lua iterates `for handle in pairs(self.functions) do` directly
+-- over the live hash table while executing callbacks that call timer:cancel(handle) and
+-- timer:after()/tween()/script() (e.g. AchievementBanner:hide, VictoryView:show, TutorialBalloon).
+-- Once _G.pairs is wrapped for deterministic simulation, LuaJIT leaves its ITERN fast-path and
+-- uses standard next(), so deleting the current key + inserting/rehashing throws "invalid key to 'next'".
+local function install_hump_timer_guards(hooks)
+    local ok_tm, timer_mod = pcall(require, "hump.timer")
+    if not ok_tm or type(timer_mod) ~= "table" or type(timer_mod.new) ~= "function" then
+        return
+    end
+    local ok_new, sample = pcall(timer_mod.new)
+    if not ok_new or type(sample) ~= "table" then return end
+    local Timer = getmetatable(sample)
+    if type(Timer) ~= "table" or type(Timer.update) ~= "function" then return end
+
+    local orig_pairs = hooks.orig_pairs or pairs
+    local orig_next = hooks.orig_next or next
+
+    hooks.wrap_once(Timer, "update", "safe_timer", function()
+        return function(self_t, dt)
+            local funcs = self_t and self_t.functions
+            if type(funcs) ~= "table" or orig_next(funcs) == nil then
+                return
+            end
+            local snap = {}
+            local sn = 0
+            for handle in orig_pairs(funcs) do
+                sn = sn + 1
+                snap[sn] = handle
+            end
+            for i = 1, sn do
+                if self_t.functions ~= funcs then break end
+                local handle = snap[i]
+                if funcs[handle] ~= nil then
+                    handle.time = handle.time + dt
+                    handle.during(dt, math.max(handle.limit - handle.time, 0))
+                    while self_t.functions == funcs and funcs[handle] ~= nil
+                        and handle.time >= handle.limit and handle.count > 0 do
+                        if handle.after(handle.after) == false then
+                            handle.count = 0
+                            break
+                        end
+                        handle.time = handle.time - handle.limit
+                        handle.count = handle.count - 1
+                    end
+                    if handle.count == 0 and self_t.functions == funcs then
+                        funcs[handle] = nil
+                    end
+                end
+            end
+        end
+    end)
+
+    if type(Timer.cancel) == "function" then
+        hooks.wrap_once(Timer, "cancel", "safe_timer", function(orig_cancel)
+            return function(self_t, handle)
+                if handle == nil then return end
+                return orig_cancel(self_t, handle)
+            end
+        end)
+    end
+end
+
+-- Cross-architecture (Windows x86_64 <-> Android ARM64) floating-point & unstable-sort determinism guards:
+-- 1. path_db / path_db_123 predict_enemy_node_advance: guard math.ceil(flight_time * speed / avg) with -1e-9
+--    so exact-integer ratios (e.g. enemy_fremen 54/6 = 9.0) never jump from 9 to 10 due to +1 ULP (9.0000000000000018).
+-- 2. U.walk across all 8 utils* modules: compute movement unit vector in pure IEEE-754 (vx/v_len, vy/v_len) instead of
+--    V.normalize(V.rotate(V.angleTo(vx, vy), 1, 0)) so Windows UCRT vs Android Bionic atan2/cos/sin never drift unit positions.
+-- 3. Canonical tie-breakers on path_db:nearest_nodes and U.find_foremost_enemy so different LuaJIT versions never swap ties.
+local ALL_XARCH_UTILS = {
+    "utils", "utils_123", "utils_4", "utils_5", "utils_57", "utils_6", "utils_pld", "utils_v",
+}
+
+local function install_path_db_xarch_guards(hooks, P)
+    if type(P) ~= "table" then return end
+    local math_sqrt, math_ceil, math_floor = math.sqrt, math.ceil, math.floor
+
+    if type(P.predict_enemy_node_advance) == "function" then
+        hooks.wrap_once(P, "predict_enemy_node_advance", "det_xarch_pna", function(orig_pna)
+            return function(self_p, e, flight_time)
+                if not hooks:is_sync_active() then
+                    return orig_pna(self_p, e, flight_time)
+                end
+                if not flight_time then
+                    return 0
+                elseif flight_time == true then
+                    flight_time = 1
+                end
+                local sp = e and e.motion and e.motion.speed
+                local vx, vy = (sp and sp.x) or 0, (sp and sp.y) or 0
+                local speed = math_sqrt(vx * vx + vy * vy)
+                local avg = self_p.average_node_dist or 6
+                local raw = flight_time * speed / avg
+                local node_offset = (raw > 1e-9) and math_ceil(raw - 1e-9) or 0
+                local path = self_p:path(e.nav_path.pi)
+                local max_off = path and (#path - e.nav_path.ni) or 0
+                if node_offset < 0 then node_offset = 0 end
+                if node_offset > max_off then node_offset = max_off end
+                return node_offset
+            end
+        end)
+    end
+
+    if type(P.nearest_nodes) == "function" then
+        hooks.wrap_once(P, "nearest_nodes", "det_xarch_nn", function(orig_nn)
+            return function(self_p, ...)
+                local nodes = orig_nn(self_p, ...)
+                if hooks:is_sync_active() and type(nodes) == "table" and #nodes > 1 then
+                    table.sort(nodes, function(a, b)
+                        local da = math_floor((a[4] or 0) * 1e6 + 0.5)
+                        local db = math_floor((b[4] or 0) * 1e6 + 0.5)
+                        if da ~= db then return da < db end
+                        if (a[1] or 0) ~= (b[1] or 0) then return (a[1] or 0) < (b[1] or 0) end
+                        if (a[2] or 0) ~= (b[2] or 0) then return (a[2] or 0) < (b[2] or 0) end
+                        return (a[3] or 0) < (b[3] or 0)
+                    end)
+                end
+                return nodes
+            end
+        end)
+    end
+end
+
+local function install_utils_xarch_guards(hooks, U, P_fallback)
+    if type(U) ~= "table" then return end
+    local math_sqrt, math_atan2 = math.sqrt, math.atan2
+
+    if type(U.walk) == "function" then
+        hooks.wrap_once(U, "walk", "det_xarch_walk", function(orig_walk)
+            return function(e, dt, accel, unsnapped)
+                if not hooks:is_sync_active() then
+                    return orig_walk(e, dt, accel, unsnapped)
+                end
+                local m = e.motion
+                if m.arrived then return true end
+                local pos = e.pos
+                local vx = m.dest.x - pos.x
+                local vy = m.dest.y - pos.y
+                local v_len = math_sqrt(vx * vx + vy * vy)
+                if accel then
+                    m.max_speed = m.max_speed + accel * dt
+                end
+                if m.accel and m.speed_limit and m.max_speed < m.speed_limit then
+                    local ns = m.max_speed + m.accel * dt
+                    if ns < 0 then ns = 0 elseif ns > m.speed_limit then ns = m.speed_limit end
+                    m.max_speed = ns
+                end
+                local step = m.max_speed * dt
+                local nx, ny = 1, 0
+                if v_len > 0 then
+                    nx, ny = vx / v_len, vy / v_len
+                end
+                if v_len <= step then
+                    if unsnapped then
+                        pos.x = pos.x + step * nx
+                        pos.y = pos.y + step * ny
+                    else
+                        pos.x, pos.y = m.dest.x, m.dest.y
+                    end
+                    m.speed.x, m.speed.y = 0, 0
+                    m.arrived = true
+                    return true
+                end
+                if e.heading then
+                    e.heading.angle = math_atan2(vy, vx)
+                end
+                local move = (step < v_len) and step or v_len
+                local sx, sy = move * nx, move * ny
+                pos.x = pos.x + sx
+                pos.y = pos.y + sy
+                m.speed.x, m.speed.y = sx / dt, sy / dt
+                m.arrived = false
+                return false
+            end
+        end)
+    end
+
+    if type(U.find_foremost_enemy) == "function" then
+        local function cmp_ffe_det(e1, e2)
+            local n1 = e1.__ffe_ntg or 0
+            local n2 = e2.__ffe_ntg or 0
+            if n1 ~= n2 then return n1 < n2 end
+            return (e1.id or 0) < (e2.id or 0)
+        end
+        hooks.wrap_once(U, "find_foremost_enemy", "det_xarch_ffe", function(orig_ffe)
+            return function(...)
+                local first, enemies, ppos = orig_ffe(...)
+                if hooks:is_sync_active() and type(enemies) == "table" and #enemies > 1 then
+                    local P = P_fallback or package.loaded["path_db"]
+                    for i = 1, #enemies do
+                        local e = enemies[i]
+                        if e and e.__ffe_ntg == nil and e.nav_path and P and P.nodes_to_goal then
+                            local np = e.nav_path
+                            e.__ffe_ntg = P:nodes_to_goal(np.pi, np.spi, np.ni)
+                        end
+                    end
+                    table.sort(enemies, cmp_ffe_det)
+                    first = enemies[1]
+                    ppos = first and first.__ffe_pos or ppos
+                end
+                return first, enemies, ppos
+            end
+        end)
+    end
+end
+
+local function install_cross_arch_determinism_guards(hooks)
+    local P_main = package.loaded["path_db"]
+    if not P_main then
+        local ok_p, p = pcall(require, "path_db")
+        if ok_p then P_main = p end
+    end
+    install_path_db_xarch_guards(hooks, P_main)
+    if type(package.loaded["path_db_123"]) == "table" then
+        install_path_db_xarch_guards(hooks, package.loaded["path_db_123"])
+    end
+    for i = 1, #ALL_XARCH_UTILS do
+        local uname = ALL_XARCH_UTILS[i]
+        local U = package.loaded[uname]
+        if type(U) == "table" then
+            install_utils_xarch_guards(hooks, U, P_main)
+        end
+    end
+end
+
 M.canonicalize_visible_coords = canonicalize_visible_coords
 M.snapshot_clean_templates = snapshot_clean_templates
 M.reset_dirty_templates = reset_dirty_templates
@@ -598,5 +824,7 @@ M.guard_tower_controller_queue_insert = guard_tower_controller_queue_insert
 M.ensure_draggable_reinforcement = ensure_draggable_reinforcement
 M.wrap_reinf_drag_script_utils = wrap_reinf_drag_script_utils
 M.install_director_unload_guards = install_director_unload_guards
+M.install_hump_timer_guards = install_hump_timer_guards
+M.install_cross_arch_determinism_guards = install_cross_arch_determinism_guards
 
 return M

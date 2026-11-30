@@ -4,6 +4,7 @@
 local M = {}
 
 local catalog = require("kr_mp.catalog")
+local hero_skills = require("kr_mp.hero_skills")
 
 M.HERO_SILENT_IDX = 105
 
@@ -78,6 +79,17 @@ end
 
 M.DEFAULT_CATACLYSM = "default_cataclysm"
 M.DEFAULT_REINF = "default_reinforcement"
+M.DEFAULT_TOWER_ERA = "all"
+
+M.TOWER_ERA_OPTIONS = {
+    { id = "all",     count = 0, name = "全代塔 (含1~3代)",   short = "前3代塔:开", desc = "保留1~3代经典页 + 自选12塔页（默认）" },
+    { id = "modern",  count = 2, name = "取消前3代 (仅12塔)", short = "前3代塔:关", desc = "隐藏前3代塔，点空地直接建自选12塔（免翻页！）" },
+    { id = "classic", count = 1, name = "仅经典前3代 (怀旧)", short = "仅前3代塔",  desc = "只保留1/2/3/KRC/6代经典防御塔页" },
+}
+M.TOWER_ERA_BY_ID = {}
+for _, it in ipairs(M.TOWER_ERA_OPTIONS) do
+    M.TOWER_ERA_BY_ID[it.id] = it
+end
 
 M.CATACLYSM_OPTIONS = {
     { id = "default_cataclysm", name = "默认天灾", short = "默认天灾", desc = "随关卡自带" },
@@ -141,6 +153,29 @@ function M.get_reinf_info(id)
     return M.REINF_BY_ID[M.normalize_reinf(id)]
 end
 
+function M.normalize_tower_era(id)
+    if type(id) == "string" and M.TOWER_ERA_BY_ID[id] then
+        return id
+    end
+    return M.DEFAULT_TOWER_ERA
+end
+
+function M.get_tower_era_info(id)
+    return M.TOWER_ERA_BY_ID[M.normalize_tower_era(id)]
+end
+
+function M.tower_era_to_count(id)
+    local info = M.get_tower_era_info(id)
+    return (info and info.count) or 0
+end
+
+function M.cycle_tower_era(id)
+    local cur = M.normalize_tower_era(id)
+    if cur == "all" then return "modern" end
+    if cur == "modern" then return "classic" end
+    return "all"
+end
+
 function M.normalize_room_loadout(room)
     if type(room) ~= "table" then return end
     room.cataclysm = M.normalize_cataclysm(room.cataclysm)
@@ -155,6 +190,8 @@ function M.normalize_room_loadout(room)
     else
         room.max_tech = (room.max_tech == true)
     end
+    room.tower_era = M.normalize_tower_era(room.tower_era)
+    hero_skills.normalize_room_hero_skills(room)
 end
 
 function M.get_player_reinf_spec(reinf_table, pid)
@@ -408,12 +445,16 @@ function M.upgrade_hero_skills_for_level(hero, store)
     end
     table.sort(keys)
 
+    local overrides = hero._mp_skill_overrides
+    if overrides and overrides._kr6 then return false end
+
     local changed = false
     for i = 1, #keys do
         local sk = keys[i]
         local s = hero.hero.skills[sk]
-        -- Skip ultimate (already max Lv.3) and KR1 auto-stepped skills (xp_level_steps)
-        if sk ~= "ultimate" and type(s) == "table" and s.xp_level_steps == nil and s.hr_cost ~= nil then
+        -- Skip ultimate (already max Lv.3), KR1 auto-stepped skills (xp_level_steps),
+        -- and any skill explicitly customized or canceled by the player!
+        if sk ~= "ultimate" and (not overrides or overrides[sk] == nil) and type(s) == "table" and s.xp_level_steps == nil and s.hr_cost ~= nil then
             local cur = tonumber(s.level) or 0
             if cur < target_sl then
                 s.level = target_sl
@@ -546,10 +587,12 @@ function M.configure_local_power_bar(coop, game_gui)
 
     -- Identify which button actually owns local_pid's hero ultimate
     local my_ult_btn = nil
-    if info3 and info3.kind == "hero_ult" and info3.owner == pid and p3 then
-        my_ult_btn = p3
-    elseif infoa and infoa.kind == "hero_ult" and infoa.owner == pid and pa then
-        my_ult_btn = pa
+    if hero_skills.is_hero_ultimate_enabled(coop, pid) then
+        if info3 and info3.kind == "hero_ult" and info3.owner == pid and p3 then
+            my_ult_btn = p3
+        elseif infoa and infoa.kind == "hero_ult" and infoa.owner == pid and pa then
+            my_ult_btn = pa
+        end
     end
     coop.local_ult_slot = (my_ult_btn == pa) and "a" or ((my_ult_btn == p3) and 3 or nil)
 

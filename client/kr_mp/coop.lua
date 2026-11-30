@@ -8,6 +8,7 @@ local fonts = require("kr_mp.fonts")
 local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
+local hero_skills = require("kr_mp.hero_skills")
 local stage_flow = require("kr_mp.stage_flow")
 local coop_draw = require("kr_mp.coop_draw")
 
@@ -283,11 +284,13 @@ function coop:build_host_slot_snapshot(heroes, towers, room_loadout)
             deck[i] = catalog.DEFAULT_TOWERS[i]
         end
     end
+    local ld = type(room_loadout) == "table" and room_loadout or {}
+    local era_cnt = loadout.tower_era_to_count(ld.tower_era)
     snap.towers = deck
     snap.tower_pick = #deck
     snap.liuhui = snap.liuhui or {}
-    snap.liuhui.use3tower = true
-    snap.liuhui.use3tower_count = 0
+    snap.liuhui.use3tower = (era_cnt ~= 2)
+    snap.liuhui.use3tower_count = era_cnt
     snap.liuhui.tower_generations = { true, true, true, true, true }
     snap.liuhui.impossiblerate = 1.5
     snap.liuhui.cheat = false
@@ -313,7 +316,6 @@ function coop:build_host_slot_snapshot(heroes, towers, room_loadout)
     snap.campaign_variant = "regular"
     snap.xingyu = { balance = 0 }
 
-    local ld = type(room_loadout) == "table" and room_loadout or {}
     local want_max_tech = (ld.max_tech ~= false)
 
     -- Apply Slot 1 (Cataclysm) + Slot 2 (P1 Reinforcement) + Slot 3 (Hero Ultimate)
@@ -345,8 +347,9 @@ function coop:build_host_slot_snapshot(heroes, towers, room_loadout)
         herolist = { [1] = h1, [2] = h2 },
         rallylist = { h1, h2, h1, h2 },
     }
-    -- Scheme B hero initialization: Lv.1 start + max Lv.3 Ultimate + Lv.1 normal skills (auto-tier at Lv.4 & Lv.7)
+    -- Scheme B hero initialization + per-player custom skill levels / cancellations
     loadout.apply_hero_scheme_b_to_snapshot(snap, { h1, h2 })
+    hero_skills.apply_to_snapshot(snap, { h1, h2 }, ld.hero_skills)
     return snap
 end
 
@@ -602,6 +605,15 @@ function coop:on_after_sim_init(store)
             end
         end
     end
+    for i = 1, #heroes do
+        local h = heroes[i]
+        if h._mp_owner == 1 or h._mp_owner == 2 then
+            local applied = hero_skills.apply_to_hero_entity(h, h._mp_owner, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[h._mp_owner])
+            if applied and store.entities[h.id] == h and h.hero.fn_level_up then
+                pcall(h.hero.fn_level_up, h, store, true)
+            end
+        end
+    end
 
     -- Sync local display gold immediately
     store.player_gold = self:get_local_display_gold()
@@ -831,6 +843,9 @@ function coop:can_use_power(pid, power_idx)
         if pid ~= info.owner then
             return false, info.owner, "hero_ult"
         end
+        if not hero_skills.is_hero_ultimate_enabled(self, info.owner) then
+            return false, info.owner, "ult_disabled"
+        end
         local ready = self.hero_ult_ready_tick[power_idx] or 0
         if cur_tick < ready then
             return false, info.owner, "cooldown"
@@ -876,7 +891,7 @@ function coop:on_power_fired(pid, power_idx, btn_or_cd)
     end
 end
 
-function coop:add_map_ping(pid, wx, wy)
+function coop:add_map_ping(pid, wx, wy, kind)
     if self.lockstep and self.lockstep:is_catching_up() then
         return
     end
@@ -885,11 +900,12 @@ function coop:add_map_ping(pid, wx, wy)
         pid = pid,
         wx = wx,
         wy = wy,
+        kind = kind or "normal",
         start_ts = now,
-        end_ts = now + 3.5,
+        end_ts = now + 4.0,
     }
-    if self.overlay then
-        self.overlay:show_toast(string.format("%dP 标记了地图位置！", pid), 2.5)
+    if #self.pings > 16 then
+        table.remove(self.pings, 1)
     end
 end
 

@@ -44,6 +44,82 @@ local function draw_dl_bar(x, y, w, h, pct, stage, ver, done_b, total_b, fm, ite
     ui.text(lbl, x + 6, y + 2, { 255, 250, 234, 255 }, fm.tiny_bold, w - 12, "center")
 end
 
+local function draw_step1_local_server(ctx, sh, y)
+    local lobby, T, cx, cw, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.font_map, ctx.add_btn
+    local c1_h = 104
+    local running = (sh and sh.running == true)
+    local dl_busy = (sh and sh.dl_busy == true)
+    local dl_pct = (sh and sh:get_download_pct()) or 0
+    local has_bin = (sh and sh.binary_path ~= nil)
+    local is_outdated, outdated_msg = false, nil
+    if sh and sh.is_binary_outdated then
+        is_outdated, outdated_msg = sh:is_binary_outdated(lobby)
+    end
+    ui.draw_parchment_card(cx, y, cw, c1_h, {
+        top = { 242, 246, 236, 252 }, bot = { 228, 222, 192, 250 },
+        border = is_outdated and { 196, 118, 24, 245 } or (running and { 48, 134, 68, 240 } or T.p1_border), border_w = 1.8, radius = 8,
+    })
+    ui.draw_pill(cx + 10, y + 8, 50, 19, "步骤 1", { 72, 48, 28, 235 }, { 148, 112, 62, 220 }, T.gold_bright, fm.tiny_bold)
+    ui.text("一键启动本机公网中继服（零成本 · 端口 17780）", cx + 66, y + 10, T.ink_text, fm.small_bold, cw - 196, "left")
+    local b1_txt = dl_busy and (dl_pct .. "%")
+        or (is_outdated and (running and "旧版运行!" or "建议更新")
+            or (running and "运行中 √" or (has_bin and "已就绪" or "需自动下载")))
+    local b1_bg = dl_busy and { 126, 86, 36, 225 }
+        or (is_outdated and { 188, 102, 20, 242 }
+            or (running and { 38, 128, 62, 240 } or { 126, 86, 36, 225 }))
+    local b1_bd = is_outdated and { 122, 62, 10, 255 }
+        or (running and { 24, 84, 40, 255 } or { 86, 56, 20, 245 })
+    ui.draw_pill(cx + cw - 92, y + 8, 80, 19, b1_txt, b1_bg, b1_bd, { 255, 250, 242, 255 }, fm.tiny_bold)
+
+    if dl_busy then
+        draw_dl_bar(cx + 12, y + 34, cw - 24, 20, dl_pct, sh.dl_stage, sh.dl_ver, sh.dl_done_bytes, sh.dl_total_bytes, fm)
+    elseif sh and sh.dl_error then
+        ui.text("下载异常：" .. tostring(sh.dl_error) .. "（也可直接下载 full-and-server 完整包解压 server 文件夹）",
+            cx + 12, y + 34, { 166, 46, 36, 255 }, fm.tiny, cw - 24, "left")
+    elseif is_outdated then
+        ui.text(tostring(outdated_msg or "检测到本机服务端为旧版") .. "！旧版缺少原生队聊/2P换关/报错码等功能，建议立刻一键升级。",
+            cx + 12, y + 34, { 168, 72, 14, 255 }, fm.tiny_bold, cw - 24, "left")
+        ui.text("点下方蓝色按钮将自动停止旧服 → 下载校验最新版 kr-mp-server.exe → 无黑框重启并重新连入 17780！",
+            cx + 12, y + 52, T.ink_sub, fm.tiny, cw - 24, "left")
+    elseif running then
+        local lan_s = (sh and sh.lan_ip) and (sh.lan_ip .. ":17780") or "本机内网IP:17780"
+        ui.text("本机中继服运行中 (127.0.0.1:17780) √ · 同 Wi-Fi 队友可直接连 " .. mask_addr(lobby, lan_s) .. "；外网水友请看步骤 2。",
+            cx + 12, y + 34, { 32, 108, 48, 255 }, fm.tiny_bold, cw - 24, "left")
+        ui.text("开启顶部「退游戏保活」后，即使房主游戏闪退服务器仍常驻后台，重开游戏 5 分钟内可一键追帧接回。",
+            cx + 12, y + 52, T.ink_muted, fm.tiny, cw - 24, "left")
+    else
+        ui.text(has_bin
+            and "已检测到本机服务端 kr-mp-server.exe！点下方绿按钮无黑框后台启动并自动接入大厅（首次弹防火墙请点允许）。"
+            or "点下方绿按钮将自动从官方源下载独立服务端（约 6.6 MB，自动校验 SHA-256）并无黑框后台启动。",
+            cx + 12, y + 34, T.ink_sub, fm.tiny, cw - 24, "left")
+    end
+
+    local b1y = y + c1_h - 31
+    if dl_busy then
+        add_btn("srv_start_local", string.format("正在下载服务端 %d%%...", dl_pct), cx + 12, b1y, 224, 24, "wood", { tiny = true })
+    elseif running then
+        if is_outdated then
+            add_btn("srv_update_local", "一键更新并重启服务端", cx + 12, b1y, 178, 24, "azure", { tiny = true })
+            add_btn("srv_connect_local", "连入本机服 (127.0.0.1)", cx + 198, b1y, 166, 24, "battle", { tiny = true })
+            add_btn("srv_copy_lan", "复制局域网服", cx + 372, b1y, 114, 24, "parchment", { tiny = true })
+            add_btn("srv_stop_local", "停止本机服", cx + cw - 104, b1y, 92, 24, "crimson", { tiny = true })
+        else
+            add_btn("srv_connect_local", "立即连入本机服 (127.0.0.1)", cx + 12, b1y, 212, 24, "battle", { tiny = true })
+            add_btn("srv_copy_lan", "复制局域网服地址", cx + 232, b1y, 146, 24, "parchment", { tiny = true })
+            add_btn("srv_stop_local", "停止本机服", cx + cw - 114, b1y, 102, 24, "crimson", { tiny = true })
+        end
+    else
+        if is_outdated then
+            add_btn("srv_update_local", "一键更新服务端并启动 (推荐)", cx + 12, b1y, 214, 24, "azure", { tiny = true })
+            add_btn("srv_start_local", "仍启动现有旧版", cx + 234, b1y, 134, 24, "parchment", { tiny = true })
+        else
+            add_btn("srv_start_local", has_bin and "一键启动本机服务器并连入 (17780)" or "一键下载并启动本机服务器 (17780)",
+                cx + 12, b1y, 272, 24, "battle", { tiny = true })
+        end
+    end
+    return c1_h
+end
+
 function M.draw(ctx)
     local lobby, T, cx, cw, py, ph, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.py, ctx.ph, ctx.font_map, ctx.add_btn
     local sh = lobby.server_host
@@ -71,52 +147,7 @@ function M.draw(ctx)
     y = y + 34
 
     -- Step 1 Card: Zero-Cost Local Relay Server (104px)
-    local c1_h = 104
-    local running = (sh and sh.running == true)
-    local dl_busy = (sh and sh.dl_busy == true)
-    local dl_pct = (sh and sh:get_download_pct()) or 0
-    local has_bin = (sh and sh.binary_path ~= nil)
-    ui.draw_parchment_card(cx, y, cw, c1_h, {
-        top = { 242, 246, 236, 252 }, bot = { 228, 222, 192, 250 },
-        border = running and { 48, 134, 68, 240 } or T.p1_border, border_w = 1.8, radius = 8,
-    })
-    ui.draw_pill(cx + 10, y + 8, 50, 19, "步骤 1", { 72, 48, 28, 235 }, { 148, 112, 62, 220 }, T.gold_bright, fm.tiny_bold)
-    ui.text("一键启动本机公网中继服（零成本 · 端口 17780）", cx + 66, y + 10, T.ink_text, fm.small_bold, cw - 196, "left")
-    local b1_txt = running and "运行中 √" or (dl_busy and (dl_pct .. "%") or (has_bin and "已就绪" or "需自动下载"))
-    local b1_bg = running and { 38, 128, 62, 240 } or { 126, 86, 36, 225 }
-    local b1_bd = running and { 24, 84, 40, 255 } or { 86, 56, 20, 245 }
-    ui.draw_pill(cx + cw - 92, y + 8, 80, 19, b1_txt, b1_bg, b1_bd, { 255, 250, 242, 255 }, fm.tiny_bold)
-
-    if dl_busy then
-        draw_dl_bar(cx + 12, y + 34, cw - 24, 20, dl_pct, sh.dl_stage, sh.dl_ver, sh.dl_done_bytes, sh.dl_total_bytes, fm)
-    elseif sh and sh.dl_error then
-        ui.text("下载异常：" .. tostring(sh.dl_error) .. "（也可直接下载 full-and-server 完整包解压 server 文件夹）",
-            cx + 12, y + 34, { 166, 46, 36, 255 }, fm.tiny, cw - 24, "left")
-    elseif running then
-        local lan_s = (sh and sh.lan_ip) and (sh.lan_ip .. ":17780") or "本机内网IP:17780"
-        ui.text("本机中继服运行中 (127.0.0.1:17780) √ · 同 Wi-Fi 队友可直接连 " .. mask_addr(lobby, lan_s) .. "；外网水友请看步骤 2。",
-            cx + 12, y + 34, { 32, 108, 48, 255 }, fm.tiny_bold, cw - 24, "left")
-        ui.text("开启顶部「退游戏保活」后，即使房主游戏闪退服务器仍常驻后台，重开游戏 5 分钟内可一键追帧接回。",
-            cx + 12, y + 52, T.ink_muted, fm.tiny, cw - 24, "left")
-    else
-        ui.text(has_bin
-            and "已检测到本机服务端 kr-mp-server.exe！点下方绿按钮无黑框后台启动并自动接入大厅（首次弹防火墙请点允许）。"
-            or "点下方绿按钮将自动从官方源下载独立服务端（约 6.6 MB，自动校验 SHA-256）并无黑框后台启动。",
-            cx + 12, y + 34, T.ink_sub, fm.tiny, cw - 24, "left")
-    end
-
-    local b1y = y + c1_h - 31
-    if running then
-        add_btn("srv_connect_local", "立即连入本机服 (127.0.0.1)", cx + 12, b1y, 212, 24, "battle", { tiny = true })
-        add_btn("srv_copy_lan", "复制局域网服地址", cx + 232, b1y, 146, 24, "parchment", { tiny = true })
-        add_btn("srv_stop_local", "停止本机服", cx + cw - 114, b1y, 102, 24, "crimson", { tiny = true })
-    elseif dl_busy then
-        add_btn("srv_start_local", string.format("正在下载服务端 %d%%...", dl_pct), cx + 12, b1y, 224, 24, "wood", { tiny = true })
-    else
-        add_btn("srv_start_local", has_bin and "一键启动本机服务器并连入 (17780)" or "一键下载并启动本机服务器 (17780)",
-            cx + 12, b1y, 272, 24, "battle", { tiny = true })
-    end
-    y = y + c1_h + 8
+    y = y + draw_step1_local_server(ctx, sh, y) + 8
 
     -- Step 2 Card: SakuraFrp 17780 Public Exposure (114px, Option A standalone frpc + Option B official launcher)
     local c2_h = 114
@@ -268,6 +299,10 @@ function H.srv_start_local(lobby)
     if not lobby.server_host then return end
     local ok, err = lobby.server_host:start_local_server(lobby)
     if not ok then lobby.overlay:show_toast("启动本机服失败：" .. tostring(err), 3.8) end
+end
+function H.srv_update_local(lobby)
+    if not lobby.server_host then return end
+    lobby.server_host:update_and_restart_server(lobby)
 end
 function H.srv_stop_local(lobby)
     if lobby.server_host then

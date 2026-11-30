@@ -59,6 +59,7 @@ kr-mp-mod/
 │       ├── coop.lua            # 2P 合作层（双英雄归属、独立/共享经济账本、红蓝塔权、上下文护栏）
 │       ├── coop_draw.lua       # 2P 战场世界叠加层纯渲染（红蓝底座光弧、双英雄头顶标、地图打点波纹）
 │       ├── coop_loadout.lua    # 2P 战前军械配置（天灾/援军/满科技补丁、G4/G5 分支模板与双端资源预加载）
+│       ├── hero_skills.lua     # 全105英雄技能自由加点与取消引擎（1代/2~5代/6代科技树、大招关闭与双端确定性生效）
 │       ├── stage_flow.lua      # 战后自动下一关、原地重开与双人表决流转器
 │       ├── catalog.lua         # FL 8.2.0 完整中文目录（201 关 + 105 英雄 + 59 座防御塔）
 │       ├── fonts.lua           # 复用内置 HarmonyOS_Sans_SC.ttf 的字号缓存器
@@ -70,6 +71,7 @@ kr-mp-mod/
 │       ├── lobby_input.lua     # 大厅键盘/鼠标输入与表驱动按钮分发（BTN_HANDLERS）
 │       ├── lobby_draw.lua      # 皇家战桌首页与备战房间主渲染器
 │       ├── lobby_draw_modals.lua # 新手教程 / 201 关 / 105 英雄 / 59 选 12 塔 / 战前军械 / 语音调音弹窗渲染器
+│       ├── lobby_draw_skills.lua # 英雄技能自由加点与取消弹窗（支持 1/2~5/6 代全105英雄，悬停实时中文详情）
 │       ├── lobby_draw_sakura.lua # 樱花映射专属助手弹窗（免密钥感知/官方下载进度/4步新手向导/翻页节点/防窥打码）
 │       ├── lobby_draw_server.lua # 傻瓜式一键开服助手弹窗（本机零成本开17780服/樱花17780联动/云服1行命令）
 │       ├── lobby_draw_report.lua # 报错诊断与反馈弹窗（云端一键生成 #R-XXXX 反馈码 + 本地离线 .json 导出）
@@ -80,7 +82,9 @@ kr-mp-mod/
 │       ├── sakura_workers.lua  # 樱花后台 love.thread 线程脚本（三线测速 / OpenAPI v4 / 官方安装器流式下载与 MD5 校验）
 │       ├── server_host.lua     # 本机公网中继服一键下载校验、无窗托管启停（退游戏保活）与樱花 17780 联动
 │       ├── autotest.lua        # M1/M2 多进程自动化联机回归测试驱动（与正式 UI 完全解耦）
-│       ├── overlay.lua         # 顶部居中紧凑中文 HUD（金币/延迟/校验/倍速/暂停/转50金/语音调音/追帧进度条）
+│       ├── overlay.lua         # 顶部居中紧凑中文 HUD（金币/延迟/校验/倍速/暂停/转50金/语音调音/队聊入口/追帧进度条）
+│       ├── chat.lua            # 双人实时文字队聊（战桌Enter/局内T或Shift+Enter、中文IME候框跟随、快捷短语、旧服透明兼容）
+│       ├── ping_wheel.lua      # LOL 风格战场信号轮盘（Alt+左键拖动/按住G 4方向信号、零延迟暂停可发、专属光柱与边缘指向）
 │       ├── voice.lua           # 内置低延迟双向连麦语音控制状态机与安卓 LÖVE Audio 后端
 │       ├── voice_codec.lua     # 共享 RFC 4648 Base64 与 16kHz IMA-ADPCM 编解码（PC/安卓逐位互通单点实现）
 │       ├── voice_winmm.lua     # Windows WinMM 独立采集/播放 love.thread 线程脚本
@@ -104,7 +108,7 @@ kr-mp-mod/
 │   └── main.go                 # 非阻塞 TCP 连接循环 + 可选 HTTP /health 探针
 ├── tools/                      # 构建、测试、安装、社区报错与修复脚本
 │   ├── run_unit_tests.py       # 统一 LuaJIT 语法检查 + tests/ 全量单元测试入口
-├── tests/                      # 17 套客户端 LuaJIT 自动化单元测试（含几何防遮挡、确定性、性能索引、换塔竞态与云端报错）
+├── tests/                      # 24 套客户端 LuaJIT 自动化单元测试（含 TCP 扫描器防崩、UTF-8 防崩溃、PC/安卓跨端浮点与排序确定性、英雄技能加点取消、2P全配置自由、hump.timer安全快照、信号轮盘、键位无冲突、前3代塔开关、队聊、确定性与换塔竞态）
 │   ├── sync_client.ps1         # 同步 client/ -> D:\FL8.2.0\（本机 FL 8.2.0 测试目录）
 │   ├── generate_manifest.ps1   # 生成 client/kr_mp/manifest.json
 │   ├── build_server.ps1        # 编译 Windows + Linux 静态单文件服务端

@@ -173,15 +173,15 @@ local function draw_guide_tab4(ctx, y)
     ui.draw_parchment_card(cx, y, lw, card_h, { border = { 138, 94, 40, 245 }, border_w = 1.8, radius = 8 })
     ui.draw_pill(cx + 12, y + 10, lw - 24, 22, "常用快捷键 & 顶栏按钮速查", T.wood_mid, T.ink_dark, T.gold_bright, fm.tiny_bold)
     local keys = {
-        { k = "F10",        d = "随时打开 / 关闭联机大厅" },
-        { k = "F9",         d = "隐藏 / 显示顶部联机信息条" },
-        { k = "按住 V",     d = "按键说话（按V麦模式）" },
-        { k = "M 键",       d = "一键闭麦 / 恢复开麦" },
-        { k = "Alt + 左键", d = "在地图打点标记提醒队友" },
-        { k = "Space 空格", d = "双端同步暂停 / 继续战斗" },
-        { k = "A / S 键",   d = "1P / 2P 释放各自英雄大招" },
+        { k = "F10 / F9",   d = "F10 开/关战桌大厅 · F9 隐/显顶栏" },
+        { k = "Alt / G",    d = "按住 Alt+左键拖动 或 按住 G 滑出 LOL 信号轮盘" },
+        { k = "T 键",       d = "局内队聊 (Shift+回车也可 · 回车留给提前出怪)" },
+        { k = "P 键",       d = "双端同步暂停 / 继续（Space 归还选己方英雄！）" },
+        { k = "Space / 4",  d = "选中己方英雄 · 3 / A 键释放己方英雄大招" },
+        { k = "按住 V / M", d = "V 键按住说话 · M 键秒闭麦（自动避让自定义键）" },
         { k = "顶栏 转50",  d = "独立经济左键转 50 金，右键/Shift+左键转 200 金" },
-        { k = "顶栏 战桌",  d = "不断线返回战桌换关；点右侧延迟数字可热切缓冲" },
+        { k = "顶栏 战桌",  d = "不断线返回战桌换关；点右侧延迟数字热切缓冲" },
+        { k = "单机 F5~F8", d = "大地图原生功能完全保留，进战局后再控制录屏" },
     }
     for i, item in ipairs(keys) do
         local ky = y + 39 + (i - 1) * 31
@@ -393,12 +393,26 @@ function M.draw_towers(ctx)
     end
     add_btn("towers_default", "默认12塔", cx + cw - 178, y, 84, 28, "parchment", { tiny = true })
     add_btn("modal_back", "完成返回", cx + cw - 88, y, 88, 28, "battle", { tiny = true })
-    y = y + 38
+    y = y + 34
+
+    -- Classic Gen 1-3 tower page toggle bar (synced to both peers via slot_snapshot.liuhui.use3tower_count)
+    local cur_era = loadout.normalize_tower_era(lobby.room.tower_era)
+    ui.draw_pill(cx, y + 2, 106, 22, "局内建塔菜单", T.wood_mid, T.ink_dark, T.gold_bright, fm.tiny_bold)
+    local era_opts = loadout.TOWER_ERA_OPTIONS
+    local e_gap = 6
+    local e_w = math.floor((cw - 114 - (#era_opts - 1) * e_gap) / #era_opts)
+    for idx_e, eo in ipairs(era_opts) do
+        local act = (cur_era == eo.id)
+        local est = act and ((eo.id == "modern") and "battle" or ((eo.id == "classic") and "azure" or "wood")) or "parchment"
+        add_btn("set_tower_era", act and (eo.name .. " √") or eo.name,
+            cx + 114 + (idx_e - 1) * (e_w + e_gap), y, e_w, 26, est, { tiny = true, era_id = eo.id })
+    end
+    y = y + 32
 
     local pack = packs[lobby.tower_pack_idx] or packs[1]
-    local cols, gap = 4, 7
+    local cols, gap = 4, 6
     local tile_w = math.floor((cw - (cols - 1) * gap) / cols)
-    local tile_h = 56
+    local tile_h = 52
     for i, tw in ipairs(pack.towers) do
         local col = (i - 1) % cols
         local row = math.floor((i - 1) / cols)
@@ -407,7 +421,7 @@ function M.draw_towers(ctx)
             tower_idx = tw.idx,
             sub_label = is_sel and "已带入军械盘" or "点击加入卡组",
             selected = is_sel,
-            icon_size = 44,
+            icon_size = 40,
         })
     end
 end
@@ -531,9 +545,9 @@ function M.draw_powers(ctx)
     local cur_target_reinf = loadout.normalize_reinf(lobby.room.reinforcements and lobby.room.reinforcements[target_pid])
 
     local y = py + 42
-    ui.text("1号槽天灾由 1P 房主专控；2号槽援军双方各自选、独立 CD；3号槽按各自英雄配套满级大招。",
+    ui.text("1号槽天灾由 1P 房主专控；2号槽援军、科技与英雄技能双方均可自由配置！",
         cx, y + 5, T.ink_sub, fm.tiny, cw - 186, "left")
-    add_btn("powers_default", is_host and "恢复默认" or "重置2P援军", cx + cw - 178, y, 84, 26, "parchment", { tiny = true })
+    add_btn("powers_default", is_host and "恢复默认" or "重置2P/科技", cx + cw - 178, y, 84, 26, "parchment", { tiny = true })
     add_btn("modal_back", "完成返回", cx + cw - 88, y, 88, 26, "battle", { tiny = true })
     y = y + 32
 
@@ -598,18 +612,18 @@ function M.draw_powers(ctx)
         T.wood_mid, T.ink_dark, T.gold_bright, fm.tiny_bold)
     ui.text("• 双方按「3」直接施放各自英雄的满级大招，界面仅保留干净的 1/2/3 三槽。",
         cx + 14, y + 36, T.ink_text, fm.tiny, 376, "left")
-    ui.text("• 英雄 1 级起步，局内 2× 快速升级；2~5 代小技能随等级 1→4→7 级自动升满！",
+    ui.text("• 英雄默认 1 级起步、2× 升级；点战桌「技能加点」可自由调级或取消任意技能！",
         cx + 14, y + 66, T.ink_sub, fm.tiny, 376, "left")
 
     local tx = cx + 402
     local tw = cw - 414
-    ui.draw_pill(tx, y + 9, 198, 20, "1~6 代全科技加点 (联机快照)",
+    ui.draw_pill(tx, y + 9, 198, 20, "1~6 代全科技加点 (双方可调)",
         max_tech and { 38, 128, 62, 245 } or T.wood_mid, T.ink_dark, { 255, 252, 238, 255 }, fm.tiny_bold)
     local tb_w = math.floor((tw - 8) / 2)
     add_btn("set_max_tech", max_tech and "全满级科技 √" or "全满级科技", tx, y + 36, tb_w, 34,
-        max_tech and "battle" or "parchment", { small = true, val = true, disabled = (not is_host) and (not max_tech) })
+        max_tech and "battle" or "parchment", { small = true, val = true })
     add_btn("set_max_tech", (not max_tech) and "跟随房主存档 √" or "跟随房主存档", tx + tb_w + 8, y + 36, tb_w, 34,
-        (not max_tech) and "wood" or "parchment", { small = true, val = false, disabled = (not is_host) and max_tech })
+        (not max_tech) and "wood" or "parchment", { small = true, val = false })
     ui.text("满级科技与成长仅在本局内存生效，绝不修改玩家本地单机存档。",
         tx, y + 77, T.ink_muted, fm.tiny, tw, "left")
 end

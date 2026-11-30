@@ -455,6 +455,9 @@ function net_lan:poll()
         end
         local disc = tcp_stream.pump_connected(self, function() return self.peer end, now, events, {
             classify_eof = function(t_now)
+                if self.role == "host" and not self.ever_received_app_msg then
+                    return "probe_closed"
+                end
                 local early = (self.role == "client" and not self.ever_received_app_msg
                     and self.connected_at_ts > 0 and (t_now - self.connected_at_ts) < 1.8)
                 return early and "early_eof_refused" or "closed"
@@ -464,12 +467,29 @@ function net_lan:poll()
                 self:handle_peer_disconnect(reason)
             end,
             on_msg_decoded = function() self.ever_received_app_msg = true end,
-            on_malformed = function(derr) self:log("Malformed msg: %s", tostring(derr)) end,
+            on_malformed = function(derr, count)
+                self:log("Malformed msg: %s", tostring(derr))
+                if self.role == "host" and not self.ever_received_app_msg and (count or 1) >= 2 then
+                    self:log("Dropping non-KR-MP probe from %s (%s, bad_lines=%d)",
+                        tostring(self.peer_ip), tostring(derr), count or 1)
+                    self:handle_peer_disconnect("invalid_probe")
+                    return true
+                end
+            end,
             on_watchdog = function(elapsed)
                 self:log("Dead-link watchdog timeout (%.1fs without inbound bytes); closing socket", elapsed)
                 self:handle_peer_disconnect("watchdog_timeout")
             end,
         })
+        if not disc and self.peer and self.state == "connected" and self.role == "host"
+            and not self.ever_received_app_msg and (self.connected_at_ts or 0) > 0
+            and (now - self.connected_at_ts) >= 6.0 then
+            self:log("Dropping unauthenticated probe from %s (no KR-MP handshake in %.1fs)",
+                tostring(self.peer_ip), now - self.connected_at_ts)
+            self:handle_peer_disconnect("invalid_probe")
+            self.pending_disconnect_reason = nil
+            disc = "invalid_probe"
+        end
         if disc then
             events[#events + 1] = { type = "peer_disconnected", reason = disc }
         end

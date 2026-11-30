@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	ServerVersion = "2.5.0"
+	ServerVersion = "2.5.6"
 	ProtocolVer   = 3
 )
 
@@ -34,10 +34,12 @@ type IncomingMsg struct {
 	Room     json.RawMessage `json:"room,omitempty"`
 
 	// Guest settings
-	Ready    *bool  `json:"ready,omitempty"`
-	HeroIdx  *int   `json:"hero_idx,omitempty"`
-	Reinf    string `json:"reinf,omitempty"`
-	LevelIdx *int   `json:"level_idx,omitempty"`
+	Ready        *bool           `json:"ready,omitempty"`
+	HeroIdx      *int            `json:"hero_idx,omitempty"`
+	Reinf        string          `json:"reinf,omitempty"`
+	LevelIdx     *int            `json:"level_idx,omitempty"`
+	HeroSkillsP2 json.RawMessage `json:"hero_skills_p2,omitempty"`
+	RoomPatch    json.RawMessage `json:"room_patch,omitempty"`
 
 	// Match lifecycle & lockstep turns
 	Cfg         json.RawMessage `json:"cfg,omitempty"`
@@ -59,6 +61,9 @@ type IncomingMsg struct {
 	// Ephemeral live voice chat frame (never stored in turn history)
 	VoiceData  string `json:"d,omitempty"`
 	VoiceLevel int    `json:"l,omitempty"`
+
+	// Room & in-match text chat message
+	Text string `json:"text,omitempty"`
 
 	// Layer 3: Opt-in cloud bug report upload
 	Note   string          `json:"note,omitempty"`

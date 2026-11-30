@@ -662,7 +662,7 @@ end
 
 function HANDLERS.MAP_PING(ctx, cmd)
     if ctx.mp_on and cmd.wx and cmd.wy then
-        ctx.coop:add_map_ping(ctx.pid, cmd.wx, cmd.wy)
+        ctx.coop:add_map_ping(ctx.pid, cmd.wx, cmd.wy, cmd.kind)
     end
 end
 

@@ -69,6 +69,7 @@ local lobby = {
     coop = nil,
     overlay = nil,
     voice = nil,
+    chat = nil,
     sakura = nil,
     server_host = nil,
     privacy_mask = false,
@@ -105,7 +106,9 @@ local lobby = {
     server_connect_silent = false,
     server_ver = nil,
     server_voice_ok = true,
+    server_chat_ok = false,
     server_guest_stage_ok = false,
+    server_guest_patch_ok = false,
     server_lobby_reconnect_ok = false,
     server_direct_next_ok = false,
     server_report_ok = false,
@@ -147,7 +150,9 @@ local lobby = {
         tower_mode = "owned",
         input_delay_turns = proto.INPUT_DELAY_TURNS,
         heroes = { [1] = catalog.DEFAULT_HERO_1 or 53, [2] = catalog.DEFAULT_HERO_2 or 54 },
+        hero_skills = { p1 = { mode = "auto" }, p2 = { mode = "auto" } },
         towers = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 },
+        tower_era = loadout.DEFAULT_TOWER_ERA,
         cataclysm = loadout.DEFAULT_CATACLYSM,
         reinforcements = { [1] = loadout.DEFAULT_REINF, [2] = loadout.DEFAULT_REINF },
         max_tech = true,
@@ -213,8 +218,12 @@ end
 
 function lobby:set_focus(field)
     self.focused_field = field
-    if proto.is_android() and love and love.keyboard and love.keyboard.setTextInput then
-        pcall(love.keyboard.setTextInput, field ~= nil and self.open == true)
+    if field ~= nil and self.chat and self.chat:is_typing() then
+        self.chat:close_input(true)
+    end
+    if love and love.keyboard and love.keyboard.setTextInput then
+        local want = (field ~= nil and self.open == true) or (self.chat ~= nil and self.chat:is_typing())
+        pcall(love.keyboard.setTextInput, want)
     end
 end
 
@@ -226,6 +235,7 @@ function lobby:toggle()
     end
     self.open = not self.open
     self.sub_modal = nil
+    if self.chat and self.chat:is_typing() then self.chat:close_input(true) end
     if not self.open then self:set_focus(nil) end
     if self.open and self.view == "home" then
         self:load_saved_session()
@@ -459,7 +469,9 @@ function lobby:host_start_match(is_chain)
         econ_mode = self.room.econ_mode,
         tower_mode = self.room.tower_mode,
         heroes = { self.room.heroes[1], self.room.heroes[2] },
+        hero_skills = proto.deep_copy(self.room.hero_skills),
         towers = copy_array(self.room.towers),
+        tower_era = loadout.normalize_tower_era(self.room.tower_era),
         cataclysm = self.room.cataclysm,
         reinforcements = { self.room.reinforcements[1], self.room.reinforcements[2] },
         max_tech = (self.room.max_tech ~= false),
@@ -477,6 +489,7 @@ function lobby:host_start_match(is_chain)
     self:save_prefs()
 
     if not self.transport:is_online() then
+        if self.chat then self.chat:close_input(true) end
         self.open = false
         self.sub_modal = nil
         self.coop:prepare_match(1, cfg)
@@ -512,7 +525,26 @@ end
 local MSG_HANDLERS = {}
 
 function MSG_HANDLERS.VOICE(self, msg)
+    if lobby_input.try_handle_voice_relay(self, msg) then return end
+    if type(msg) == "table" and msg.l == -1 and type(msg.d) == "string" then
+        if self.boot and self.boot.ping_wheel and self.boot.ping_wheel:try_handle_voice_ping(msg) then
+            return
+        end
+    end
+    if self.chat and self.chat:try_handle_legacy_voice_chat(msg) then return end
     if self.voice then self.voice:on_voice_message(msg) end
+end
+
+function MSG_HANDLERS.MAP_PING(self, msg)
+    if self.boot and self.boot.ping_wheel then
+        self.boot.ping_wheel:on_remote_ping(msg)
+    end
+end
+
+function MSG_HANDLERS.CHAT(self, msg)
+    if self.chat and type(msg.text) == "string" then
+        self.chat:on_remote_message(msg.pid, msg.text)
+    end
 end
 
 function MSG_HANDLERS.SERVER_HELLO(self, msg)
@@ -521,14 +553,16 @@ function MSG_HANDLERS.SERVER_HELLO(self, msg)
     self.server_connect_silent = false
     self.server_ver = msg.server_ver
     self.server_voice_ok = (msg.voice_ok == true)
+    self.server_chat_ok = (msg.chat_ok == true)
     self.server_guest_stage_ok = (msg.guest_stage_ok == true)
+    self.server_guest_patch_ok = (msg.guest_patch_ok == true)
     self.server_lobby_reconnect_ok = (msg.lobby_reconnect_ok == true)
     self.server_direct_next_ok = (msg.direct_next_ok == true)
     self.server_report_ok = (msg.report_ok == true)
     self.online_rooms = msg.rooms or {}
     updater:note_server_version(msg.server_ver)
-    self.boot:log("[LOBBY] Server hello OK (ver=%s, voice_ok=%s, guest_stage=%s, direct_next=%s, report_ok=%s, rooms=%d)",
-        tostring(msg.server_ver), tostring(self.server_voice_ok), tostring(self.server_guest_stage_ok),
+    self.boot:log("[LOBBY] Server hello OK (ver=%s, voice_ok=%s, chat_ok=%s, guest_stage=%s, direct_next=%s, report_ok=%s, rooms=%d)",
+        tostring(msg.server_ver), tostring(self.server_voice_ok), tostring(self.server_chat_ok), tostring(self.server_guest_stage_ok),
         tostring(self.server_direct_next_ok), tostring(self.server_report_ok), #self.online_rooms)
     self:flush_pending_online_action()
 end
@@ -628,6 +662,7 @@ function MSG_HANDLERS.ROOM_CLOSED(self, msg)
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
     stage_flow:reset()
+    if self.chat then self.chat:reset() end
     self:clear_saved_session()
     if self.coop and self.coop:is_active() then self.coop:leave_match() end
     self.role = "none"
@@ -661,6 +696,7 @@ function MSG_HANDLERS.RECONNECT_STATE(self, msg)
         self.boot:log("[LOBBY] Received RECONNECT_STATE room=%s pid=%d target_turn=%s",
             tostring(msg.code), self.local_pid, tostring(msg.target_turn))
     end
+    if self.chat then self.chat:close_input(true) end
     self.open = false
     self.sub_modal = nil
     self.coop:prepare_match(self.local_pid, msg.cfg, msg)
@@ -833,7 +869,16 @@ function MSG_HANDLERS.SET_GUEST(self, msg)
     ensure_room_defaults(self.room)
     if msg.ready ~= nil then self.peer_ready = msg.ready end
     if msg.hero_idx then
-        self.room.heroes[2] = catalog.sanitize_hero_idx(msg.hero_idx, self.room.heroes[2])
+        local nh2 = catalog.sanitize_hero_idx(msg.hero_idx, self.room.heroes[2])
+        if nh2 ~= self.room.heroes[2] then
+            self.room.heroes[2] = nh2
+            if self.room.hero_skills then self.room.hero_skills.p2 = { mode = "auto" } end
+        end
+    end
+    if type(msg.room_patch) == "table" then
+        lobby_input.apply_guest_patch(self, msg.room_patch)
+    elseif type(msg.hero_skills_p2) == "table" then
+        lobby_input.apply_guest_patch(self, { hero_skills_p2 = msg.hero_skills_p2 })
     end
     if type(msg.reinf) == "string" and #msg.reinf > 0 then
         self.room.reinforcements[2] = loadout.normalize_reinf(msg.reinf)
@@ -872,6 +917,7 @@ function MSG_HANDLERS.START_MATCH(self, msg)
     elseif not self.transport:is_online() and self.local_pid == 2 and self.last_direct_host and msg.cfg.match_id then
         self:save_direct_session(self.last_direct_host, self.last_direct_port or proto.DEFAULT_TCP_PORT, msg.cfg.match_id, msg.cfg.level_idx)
     end
+    if self.chat then self.chat:close_input(true) end
     self.open = false
     self.sub_modal = nil
     self.coop:prepare_match(self.local_pid, msg.cfg)

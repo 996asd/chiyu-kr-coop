@@ -23,7 +23,7 @@ end
 
 -- UTF-8 safe single-line truncation by logical pixel width (keeps cards crisp, never overflows!)
 local function ellipsize_px(font, str, max_w)
-    local s = tostring(str or ""):gsub("[\r\n]+", " ")
+    local s = ui.utf8_sanitize(str):gsub("[\r\n]+", " ")
     if not font or not max_w or ui.font_w(font, s) <= max_w then
         return s
     end
@@ -87,13 +87,13 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
             chip_w, 24, act and "azure" or "parchment", { tiny = true, note_text = q.text })
     end
 
-    -- Optional Note Input Row
+    -- Optional Note Input Row (UTF-8 codepoint-safe & pixel-fitted so Chinese notes never split mid-glyph)
     local note_focused = (lobby.focused_field == "report_note")
-    local note_raw = tostring(u.note or "")
+    local note_raw = ui.utf8_sanitize(u.note or "")
     local note_empty = (#note_raw == 0)
-    local note_shown = note_empty and "补充一句发生了什么（可选，可不填）" or note_raw
-    if not note_empty and #note_shown > 44 then note_shown = "..." .. note_shown:sub(-40) end
     local note_w = left_w - 28 - 62
+    local note_shown = note_empty and "补充一句发生了什么（可选，可不填）"
+        or ui.utf8_fit_tail(fm.small, note_raw, note_w - 24, "...")
     add_btn("report_note_box", note_shown .. (note_focused and "|" or ""), cx + 14, y + 111, note_w, 26, "input", {
         small = true, placeholder = note_empty and (not note_focused), focused = note_focused,
     })
@@ -116,11 +116,11 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
     else
         ui.text("目标公网中继服（默认自动带入公网页地址）：", cx + 14, srv_y, T.ink_muted, fm.tiny)
         local srv_focused = (lobby.focused_field == "report_server")
-        local srv_raw = tostring(u.server_addr or "")
+        local srv_raw = ui.utf8_sanitize(u.server_addr or "")
         local srv_empty = (#srv_raw == 0)
         local srv_shown = srv_empty and "填公网服地址 (如 群服IP:17780)"
             or (srv_focused and srv_raw or mask_addr_if_needed(lobby, srv_raw))
-        if not srv_empty and #srv_shown > 34 then srv_shown = "..." .. srv_shown:sub(-30) end
+        if not srv_empty and #srv_shown > 34 then srv_shown = ui.utf8_trunc_tail(srv_shown, 30, "...") end
         local srv_w = left_w - 28 - 62
         add_btn("report_server_box", srv_shown .. (srv_focused and "|" or ""), cx + 14, srv_y + 17, srv_w, 26, "input", {
             small = true, placeholder = srv_empty and (not srv_focused), focused = srv_focused,

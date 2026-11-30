@@ -492,6 +492,7 @@ local function install_sim_init_hook(hooks, sim, E)
             compat.wrap_medical_kit(hooks, E)
             compat.wrap_g5_reinforcements(hooks, E)
             compat.wrap_reinf_drag_script_utils(hooks)
+            compat.install_cross_arch_determinism_guards(hooks)
             wrap_sim_skip_local_systems(hooks, S_sys)
             wrap_main_script_system(hooks, S_sys, E)
             if store then store._kr_mp_perf_ready = false end
@@ -508,6 +509,7 @@ local function install_sim_init_hook(hooks, sim, E)
             compat.wrap_medical_kit(hooks, E)
             compat.wrap_g5_reinforcements(hooks, E)
             compat.wrap_reinf_drag_script_utils(hooks)
+            compat.install_cross_arch_determinism_guards(hooks)
             perf.install_sim(hooks, S_sys)
 
             -- Rebuild initial sorted entity_ids from any entities inserted directly during init

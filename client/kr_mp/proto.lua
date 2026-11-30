@@ -3,7 +3,7 @@
 local bit = require("bit")
 
 local proto = {
-    MOD_VERSION = "2.5.5",
+    MOD_VERSION = "2.5.6",
     PROTOCOL_VER = 3,
     DEFAULT_TCP_PORT = 17777,
     LAN_DISCOVERY_PORT = 17778,
@@ -406,6 +406,8 @@ local function decode_json(str)
 
     local ok_val, err = parse_value()
     if err then return nil, err end
+    skip_ws()
+    if pos <= len then return nil, "trailing char at " .. pos end
     return ok_val, nil
 end
 

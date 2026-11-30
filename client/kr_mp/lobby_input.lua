@@ -3,12 +3,14 @@ local proto = require("kr_mp.proto")
 local fonts = require("kr_mp.fonts")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
+local hero_skills = require("kr_mp.hero_skills")
 local updater = require("kr_mp.updater")
 local lobby_prefs = require("kr_mp.lobby_prefs")
 local ui = require("kr_mp.ui_assets")
 local sakura_modal = require("kr_mp.lobby_draw_sakura")
 local server_modal = require("kr_mp.lobby_draw_server")
 local report_modal = require("kr_mp.lobby_draw_report")
+local skills_modal = require("kr_mp.lobby_draw_skills")
 
 local M = {}
 
@@ -43,7 +45,8 @@ end
 local TAB_SFX_IDS = {
     tab_sakura = true, tab_lan = true, tab_online = true,
     stage_pack = true, hero_pack = true, tower_pack = true,
-    open_stages = true, open_hero1 = true, open_hero2 = true, open_towers = true, open_powers = true,
+    open_stages = true, open_hero1 = true, open_hero2 = true, open_skills1 = true, open_skills2 = true,
+    open_towers = true, open_powers = true,
     powers_reinf_target = true,
     open_guide = true, guide_tab = true, open_sakura = true, open_server_host = true,
     sakura_toggle_wizard = true, sakura_nodes_prev = true, sakura_nodes_next = true,
@@ -75,10 +78,11 @@ function BTN_HANDLERS.close(lobby)
     if lobby.overlay then lobby.overlay:clear_toast() end
 end
 
--- Merge co-located modal handlers (SakuraFrp / 1-Click Server Host / Bug Report)
+-- Merge co-located modal handlers (SakuraFrp / 1-Click Server Host / Bug Report / Hero Skills)
 register_handlers(BTN_HANDLERS, sakura_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, server_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, report_modal.BTN_HANDLERS)
+register_handlers(BTN_HANDLERS, skills_modal.BTN_HANDLERS)
 
 function BTN_HANDLERS.check_update(lobby)
     if updater.ota_applied then
@@ -275,7 +279,7 @@ function BTN_HANDLERS.open_hero2(lobby)
     lobby.sub_modal = "hero2"
 end
 function BTN_HANDLERS.open_towers(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     if lobby.overlay then lobby.overlay:clear_toast() end
     lobby.ensure_room_defaults(lobby.room)
     lobby.sub_modal = "towers"
@@ -293,11 +297,41 @@ local function send_guest_update(lobby, extra)
         ready = lobby.local_ready,
     }
     if extra and extra.level_idx then pkt.level_idx = extra.level_idx end
+    if extra and extra.room_patch then pkt.room_patch = extra.room_patch end
     local ok = lobby.transport:send(pkt)
     if not ok and lobby.overlay then
         lobby.overlay:show_toast("同步房间设置失败：网络连接已中断！", 3.5)
     end
     return ok == true
+end
+
+local function send_guest_room_patch(lobby, patch, toast_msg)
+    if lobby.role ~= "client" then return false end
+    if lobby.is_room_link_alive and not lobby:is_room_link_alive() then
+        if lobby.overlay then lobby.overlay:show_toast("与房间连接已断开，改动未能同步！", 3.2) end
+        return false
+    end
+    local sent = false
+    if lobby.transport and lobby.transport:is_online() and lobby.server_guest_patch_ok ~= true then
+        if lobby.server_voice_ok == true then
+            sent = lobby.transport:send({
+                t = "VOICE",
+                d = "!PATCH:" .. proto.encode(patch),
+                l = -1,
+            })
+        else
+            if lobby.overlay then
+                lobby.overlay:show_toast("当前公网中继服版本过旧，暂不支持同步该设置；请房主更新服务端或由房主修改！", 4.0)
+            end
+            return false
+        end
+    else
+        sent = send_guest_update(lobby, { room_patch = patch })
+    end
+    if sent and toast_msg and lobby.overlay then
+        lobby.overlay:show_toast(toast_msg, 2.4)
+    end
+    return sent == true
 end
 function BTN_HANDLERS.open_powers(lobby)
     if lobby.overlay then lobby.overlay:clear_toast() end
@@ -343,19 +377,19 @@ function BTN_HANDLERS.pick_reinf(lobby, btn)
 end
 
 function BTN_HANDLERS.set_max_tech(lobby, btn)
-    if lobby.role ~= "host" then
-        lobby.overlay:show_toast("科技加点模式仅由 1P 房主切换！", 2.2)
-        return
-    end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     lobby.ensure_room_defaults(lobby.room)
-    lobby.room.max_tech = (btn.val == true)
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
-    lobby.overlay:show_toast(
-        lobby.room.max_tech and "已开启【1~6代全满级科技】：仅本局内存生效，不改单机存档！"
-            or "已切为【跟随房主存档科技】：按房主本地 1 号存档科技出战。",
-        2.5
-    )
+    local val = (btn.val == true)
+    lobby.room.max_tech = val
+    local msg = val and "已开启【1~6代全满级科技】：仅本局内存生效，不改单机存档！"
+        or "已切为【跟随房主存档科技】：按房主本地 1 号存档科技出战。"
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        lobby.overlay:show_toast(msg, 2.5)
+    else
+        send_guest_room_patch(lobby, { max_tech = val }, msg)
+    end
 end
 
 function BTN_HANDLERS.powers_default(lobby)
@@ -369,57 +403,83 @@ function BTN_HANDLERS.powers_default(lobby)
         lobby.overlay:show_toast("已恢复默认天灾、援军与全满级科技！", 2.0)
     elseif lobby.role == "client" then
         lobby.room.reinforcements[2] = loadout.DEFAULT_REINF
-        send_guest_update(lobby)
-        lobby.overlay:show_toast("已将 2P 援军重置为默认援军！", 2.0)
+        lobby.room.max_tech = true
+        if lobby.transport and lobby.transport:is_online() and lobby.server_guest_patch_ok ~= true then
+            send_guest_update(lobby)
+        end
+        send_guest_room_patch(lobby, { max_tech = true }, "已重置 2P 援军与全满级科技！")
     end
 end
 
 function BTN_HANDLERS.diff_cycle(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     lobby.room.level_difficulty = (lobby.room.level_difficulty % 4) + 1
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+    else
+        local dnames = { "休闲", "普通", "老兵", "不可能" }
+        send_guest_room_patch(lobby, { level_difficulty = lobby.room.level_difficulty },
+            "已切换战役难度：" .. (dnames[lobby.room.level_difficulty] or ""))
+    end
 end
 
 function BTN_HANDLERS.econ_toggle(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     lobby.room.econ_mode = (lobby.room.econ_mode == "independent") and "shared" or "independent"
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+    else
+        send_guest_room_patch(lobby, { econ_mode = lobby.room.econ_mode },
+            "已切换军费账本：" .. (lobby.room.econ_mode == "independent" and "独立 50/50" or "共享金库"))
+    end
 end
 
 function BTN_HANDLERS.tower_toggle(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     lobby.room.tower_mode = (lobby.room.tower_mode == "owned") and "open" or "owned"
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+    else
+        send_guest_room_patch(lobby, { tower_mode = lobby.room.tower_mode },
+            "已切换防御塔权：" .. (lobby.room.tower_mode == "owned" and "红蓝保护" or "自由共享"))
+    end
 end
 
 function BTN_HANDLERS.toggle_auto_next(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     lobby.room.auto_next_stage = not (lobby.room.auto_next_stage ~= false)
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
-    lobby.overlay:show_toast(
-        lobby.room.auto_next_stage and "已开启【自动下一关】：通关后免返回战桌，倒计时自动连战下一关！"
-            or "已关闭【自动下一关】：通关后可手动点「进入下一关」或返回战桌调整阵容。",
-        2.6
-    )
+    local msg = lobby.room.auto_next_stage and "已开启【自动下一关】：通关后免返回战桌，倒计时自动连战下一关！"
+        or "已关闭【自动下一关】：通关后可手动点「进入下一关」或返回战桌调整阵容。"
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        lobby.overlay:show_toast(msg, 2.6)
+    else
+        send_guest_room_patch(lobby, { auto_next_stage = lobby.room.auto_next_stage }, msg)
+    end
 end
 
 function BTN_HANDLERS.delay_cycle(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     local cur = lobby.normalize_delay_turns(lobby.room.input_delay_turns)
     lobby.room.input_delay_turns = (cur == 2) and 3 or ((cur == 3) and 4 or ((cur == 4) and 6 or 2))
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
     local tips = {
         [2] = "已切至【局域网 100ms 缓冲】：同 Wi-Fi / 低延迟最跟手",
         [3] = "已切至【低抖动 150ms 缓冲】：适合同省低延迟樱花节点",
         [4] = "已切至【樱花映射 200ms 缓冲】：免费 FRP / 跨省联机更丝滑不卡顿！",
         [6] = "已切至【高延迟抗抖 300ms 缓冲】：适合晚高峰波动 / 热点联机",
     }
-    lobby.overlay:show_toast(tips[lobby.room.input_delay_turns], 2.4)
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        lobby.overlay:show_toast(tips[lobby.room.input_delay_turns], 2.4)
+    else
+        send_guest_room_patch(lobby, { input_delay_turns = lobby.room.input_delay_turns },
+            tips[lobby.room.input_delay_turns])
+    end
 end
 
 function BTN_HANDLERS.toggle_tower_marks(lobby)
@@ -500,6 +560,10 @@ function BTN_HANDLERS.toggle_ready(lobby)
     if lobby.role == "client" then lobby:toggle_ready() end
 end
 
+function BTN_HANDLERS.toggle_room_chat(lobby)
+    if lobby.chat then lobby.chat:toggle_input("lobby") end
+end
+
 -- Sub-Modal Pickers
 function BTN_HANDLERS.stage_pack(lobby, btn)
     if btn.pack_idx then
@@ -527,6 +591,24 @@ function BTN_HANDLERS.pick_stage(lobby, btn)
         end
     elseif lobby.role == "client" then
         if lobby.transport and lobby.transport:is_online() and lobby.server_guest_stage_ok ~= true then
+            if lobby.server_voice_ok == true then
+                if lobby.is_room_link_alive and not lobby:is_room_link_alive() then
+                    lobby.overlay:show_toast("与房间连接已断开，切关请求未能同步！", 3.5)
+                    return
+                end
+                local sent = lobby.transport:send({
+                    t = "VOICE",
+                    d = "!STAGE:" .. tostring(math.floor(btn.level_idx)),
+                    l = -1,
+                })
+                if sent then
+                    lobby.sub_modal = nil
+                    lobby.overlay:show_toast("已同步切关至房主：" .. catalog.get_stage_label(btn.level_idx), 2.4)
+                else
+                    lobby.overlay:show_toast("发送切关请求失败：网络连接已中断！", 3.2)
+                end
+                return
+            end
             lobby.overlay:show_toast(
                 "当前公网中继服为旧版 (v" .. tostring(lobby.server_ver or "旧") .. ")，暂不支持 2P 换关；请房主重启更新服务端或由房主切关！", 4.5)
             return
@@ -548,13 +630,20 @@ end
 
 function BTN_HANDLERS.pick_hero(lobby, btn)
     if not btn.hero_idx then return end
+    lobby.ensure_room_defaults(lobby.room)
     if lobby.sub_modal == "hero1" and lobby.role == "host" then
-        lobby.room.heroes[1] = btn.hero_idx
+        if lobby.room.heroes[1] ~= btn.hero_idx then
+            lobby.room.heroes[1] = btn.hero_idx
+            lobby.room.hero_skills.p1 = { mode = "auto" }
+        end
         lobby.sub_modal = nil
         lobby:save_prefs()
         lobby:broadcast_room_state()
     elseif lobby.sub_modal == "hero2" then
-        lobby.room.heroes[2] = btn.hero_idx
+        if lobby.room.heroes[2] ~= btn.hero_idx then
+            lobby.room.heroes[2] = btn.hero_idx
+            lobby.room.hero_skills.p2 = { mode = "auto" }
+        end
         lobby.sub_modal = nil
         if lobby.role == "host" then
             lobby:save_prefs()
@@ -570,23 +659,174 @@ function BTN_HANDLERS.tower_pack(lobby, btn)
 end
 
 function BTN_HANDLERS.pick_tower(lobby, btn)
-    if not (btn.tower_idx and lobby.role == "host") then return end
+    if not btn.tower_idx or (lobby.role ~= "host" and lobby.role ~= "client") then return end
     lobby.ensure_room_defaults(lobby.room)
     local ok, msg = toggle_tower_in_deck(lobby.room.towers, btn.tower_idx)
     if not ok and msg then
         lobby.overlay:show_toast(msg, 2.5)
-    else
+    elseif lobby.role == "host" then
         lobby:save_prefs()
         lobby:broadcast_room_state()
+    else
+        send_guest_room_patch(lobby, { towers = lobby.copy_array(lobby.room.towers) })
     end
 end
 
 function BTN_HANDLERS.towers_default(lobby)
-    if lobby.role ~= "host" then return end
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
     lobby.room.towers = lobby.copy_array(catalog.DEFAULT_TOWERS)
-    lobby:save_prefs()
-    lobby:broadcast_room_state()
-    lobby.overlay:show_toast("已恢复默认 5 代 12 座防御塔！", 2.0)
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        lobby.overlay:show_toast("已恢复默认 5 代 12 座防御塔！", 2.0)
+    else
+        send_guest_room_patch(lobby, { towers = lobby.copy_array(lobby.room.towers) }, "已恢复默认 5 代 12 座防御塔！")
+    end
+end
+
+function BTN_HANDLERS.set_tower_era(lobby, btn)
+    if (lobby.role ~= "host" and lobby.role ~= "client") or not (btn and btn.era_id) then return end
+    lobby.ensure_room_defaults(lobby.room)
+    lobby.room.tower_era = loadout.normalize_tower_era(btn.era_id)
+    local info = loadout.get_tower_era_info(lobby.room.tower_era)
+    local msg = "局内建塔菜单：" .. (info and info.desc or lobby.room.tower_era)
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        lobby.overlay:show_toast(msg, 2.8)
+    else
+        send_guest_room_patch(lobby, { tower_era = lobby.room.tower_era }, msg)
+    end
+end
+
+function BTN_HANDLERS.toggle_tower_era(lobby)
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
+    lobby.ensure_room_defaults(lobby.room)
+    lobby.room.tower_era = loadout.cycle_tower_era(lobby.room.tower_era)
+    local info = loadout.get_tower_era_info(lobby.room.tower_era)
+    local msg = "局内建塔菜单：" .. (info and info.desc or lobby.room.tower_era)
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        lobby.overlay:show_toast(msg, 2.8)
+    else
+        send_guest_room_patch(lobby, { tower_era = lobby.room.tower_era }, msg)
+    end
+end
+
+-- Apply whitelisted guest room_patch updates on Host (LAN/Sakura SET_GUEST & legacy online !PATCH: relay).
+-- Everything EXCEPT Host-controlled Cataclysm (and P1 seat hero/reinf/skills) is freely configurable by 2P.
+function M.apply_guest_patch(lobby, patch)
+    if type(patch) ~= "table" or not lobby or not lobby.room then return false end
+    lobby.ensure_room_defaults(lobby.room)
+    local r = lobby.room
+    local changed = false
+    local toast = nil
+
+    if type(patch.hero_skills_p2) == "table" then
+        r.hero_skills.p2 = hero_skills.normalize_seat_config(patch.hero_skills_p2, r.heroes[2])
+        changed = true
+        local b = hero_skills.get_summary_badge(r.hero_skills, 2, r.heroes[2])
+        toast = "2P 队友已调整英雄技能：" .. (b or "默认自动成长")
+    end
+    if tonumber(patch.level_idx) then
+        local lv = math.floor(tonumber(patch.level_idx))
+        if lv >= 1 and lv <= 999 and lv ~= r.level_idx then
+            r.level_idx = lv; changed = true
+            toast = "2P 队友已切换关卡：" .. catalog.get_stage_label(lv)
+        end
+    end
+    if tonumber(patch.level_difficulty) then
+        local d = math.floor(tonumber(patch.level_difficulty))
+        if d >= 1 and d <= 4 and d ~= r.level_difficulty then
+            r.level_difficulty = d; changed = true
+            local dn = { "休闲", "普通", "老兵", "不可能" }
+            toast = "2P 队友已切换难度：" .. (dn[d] or tostring(d))
+        end
+    end
+    if (patch.econ_mode == "independent" or patch.econ_mode == "shared") and patch.econ_mode ~= r.econ_mode then
+        r.econ_mode = patch.econ_mode; changed = true
+        toast = "2P 队友已切换军费：" .. (patch.econ_mode == "independent" and "独立 50/50" or "共享金库")
+    end
+    if (patch.tower_mode == "owned" or patch.tower_mode == "open") and patch.tower_mode ~= r.tower_mode then
+        r.tower_mode = patch.tower_mode; changed = true
+        toast = "2P 队友已切换塔权：" .. (patch.tower_mode == "owned" and "红蓝保护" or "自由共享")
+    end
+    if type(patch.auto_next_stage) == "boolean" and patch.auto_next_stage ~= (r.auto_next_stage ~= false) then
+        r.auto_next_stage = patch.auto_next_stage; changed = true
+        toast = "2P 队友已" .. (patch.auto_next_stage and "开启" or "关闭") .. "【自动下一关】"
+    end
+    if type(patch.max_tech) == "boolean" and patch.max_tech ~= (r.max_tech ~= false) then
+        r.max_tech = patch.max_tech; changed = true
+        toast = "2P 队友已切为：" .. (patch.max_tech and "全满级科技" or "跟随房主存档科技")
+    end
+    if type(patch.tower_era) == "string" then
+        local ne = loadout.normalize_tower_era(patch.tower_era)
+        if ne ~= loadout.normalize_tower_era(r.tower_era) then
+            r.tower_era = ne; changed = true
+            local info = loadout.get_tower_era_info(ne)
+            toast = "2P 队友已切建塔菜单：" .. (info and info.name or ne)
+        end
+    end
+    if tonumber(patch.input_delay_turns) then
+        local nd = lobby.normalize_delay_turns(patch.input_delay_turns)
+        if nd ~= lobby.normalize_delay_turns(r.input_delay_turns) then
+            r.input_delay_turns = nd; changed = true
+            toast = "2P 队友已调整缓冲：" .. (lobby.DELAY_LABELS[nd] or tostring(nd))
+        end
+    end
+    if type(patch.towers) == "table" and #patch.towers >= 1 then
+        local max_tid = catalog.MAX_TOWER_ID or 59
+        local deck, seen = {}, {}
+        for i = 1, math.min(#patch.towers, 12) do
+            local tid = tonumber(patch.towers[i])
+            if tid then
+                tid = math.floor(tid)
+                if tid >= 1 and tid <= max_tid and not seen[tid] then
+                    seen[tid] = true
+                    deck[#deck + 1] = tid
+                end
+            end
+        end
+        if #deck >= 1 then
+            r.towers = deck; changed = true
+            toast = string.format("2P 队友已更新防御塔盘 (%d/12)", #deck)
+        end
+    end
+
+    if changed then
+        lobby:save_prefs()
+        if toast and lobby.overlay then lobby.overlay:show_toast(toast, 2.4) end
+    end
+    return changed
+end
+
+function M.try_handle_voice_relay(lobby, msg)
+    if type(msg) ~= "table" or msg.l ~= -1 or type(msg.d) ~= "string" then return false end
+    local req_lvl_s = msg.d:match("^!STAGE:(%d+)$")
+    if req_lvl_s then
+        if lobby.role == "host" and lobby.view == "room" and not (lobby.coop and lobby.coop:is_active()) then
+            local req_lvl = math.floor(tonumber(req_lvl_s) or 0)
+            if req_lvl >= 1 and req_lvl <= 999 and req_lvl ~= lobby.room.level_idx then
+                lobby.room.level_idx = req_lvl
+                lobby:save_prefs()
+                lobby:broadcast_room_state()
+                lobby.overlay:show_toast("2P 队友已切换关卡：" .. catalog.get_stage_label(req_lvl), 2.5)
+            end
+        end
+        return true
+    end
+    local patch_s = msg.d:match("^!PATCH:(.+)$")
+    if patch_s then
+        if lobby.role == "host" and lobby.view == "room" and not (lobby.coop and lobby.coop:is_active()) then
+            local p_tbl = proto.decode(patch_s)
+            if type(p_tbl) == "table" and M.apply_guest_patch(lobby, p_tbl) then
+                lobby:broadcast_room_state()
+            end
+        end
+        return true
+    end
+    return false
 end
 
 function M.handle_button(lobby, btn)

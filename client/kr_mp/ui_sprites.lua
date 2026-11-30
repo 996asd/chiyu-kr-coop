@@ -197,6 +197,116 @@ function ui.make_font_map(scale)
     }
 end
 
+local function utf8_char_len(s, i, n)
+    local b1 = s:byte(i)
+    if not b1 then return 0 end
+    if b1 < 0x80 then return 1 end
+    if b1 >= 0xC2 and b1 <= 0xDF then
+        local b2 = s:byte(i + 1)
+        if b2 and b2 >= 0x80 and b2 <= 0xBF then return 2 end
+    elseif b1 >= 0xE0 and b1 <= 0xEF then
+        local b2, b3 = s:byte(i + 1, i + 2)
+        if b2 and b3 and b3 >= 0x80 and b3 <= 0xBF then
+            if (b1 == 0xE0 and b2 >= 0xA0 and b2 <= 0xBF)
+                or (b1 == 0xED and b2 >= 0x80 and b2 <= 0x9F)
+                or (b1 ~= 0xE0 and b1 ~= 0xED and b2 >= 0x80 and b2 <= 0xBF) then
+                return 3
+            end
+        end
+    elseif b1 >= 0xF0 and b1 <= 0xF4 then
+        local b2, b3, b4 = s:byte(i + 1, i + 3)
+        if b2 and b3 and b4 and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+            if (b1 == 0xF0 and b2 >= 0x90 and b2 <= 0xBF)
+                or (b1 == 0xF4 and b2 >= 0x80 and b2 <= 0x8F)
+                or (b1 > 0xF0 and b1 < 0xF4 and b2 >= 0x80 and b2 <= 0xBF) then
+                return 4
+            end
+        end
+    end
+    return 0
+end
+
+-- Zero-alloc fast-path UTF-8 sanitizer: prevents LÖVE2D printf/print/getWidth "UTF-8 decoding error: Not enough space".
+function ui.utf8_sanitize(str)
+    local s = tostring(str or "")
+    local n = #s
+    if n == 0 then return s end
+    local i = 1
+    while i <= n do
+        local clen = utf8_char_len(s, i, n)
+        if clen == 0 then
+            local out = {}
+            if i > 1 then out[1] = s:sub(1, i - 1) end
+            i = i + 1
+            local seg_start = i
+            while i <= n do
+                local cl = utf8_char_len(s, i, n)
+                if cl > 0 then
+                    i = i + cl
+                else
+                    if i > seg_start then out[#out + 1] = s:sub(seg_start, i - 1) end
+                    i = i + 1
+                    seg_start = i
+                end
+            end
+            if seg_start <= n then out[#out + 1] = s:sub(seg_start, n) end
+            return table.concat(out)
+        end
+        i = i + clen
+    end
+    return s
+end
+
+-- UTF-8 codepoint-safe head truncation (never splits a multi-byte character).
+function ui.utf8_trunc_head(str, max_bytes, suffix)
+    local s = ui.utf8_sanitize(str)
+    local lim = tonumber(max_bytes) or 32
+    if #s <= lim then return s end
+    local cut, i, n = 0, 1, #s
+    while i <= n do
+        local clen = utf8_char_len(s, i, n)
+        if clen <= 0 then break end
+        if (i + clen - 1) > lim then break end
+        cut = i + clen - 1
+        i = i + clen
+    end
+    return s:sub(1, cut) .. (suffix or "..")
+end
+
+-- UTF-8 codepoint-safe tail truncation (keeps up to max_bytes from the end, advancing to a char start).
+function ui.utf8_trunc_tail(str, max_bytes, prefix)
+    local s = ui.utf8_sanitize(str)
+    local lim = tonumber(max_bytes) or 32
+    local n = #s
+    if n <= lim then return s end
+    local start = math.max(1, n - lim + 1)
+    while start <= n do
+        local b = s:byte(start)
+        if b < 0x80 or b >= 0xC0 then break end
+        start = start + 1
+    end
+    return (prefix or "...") .. s:sub(start)
+end
+
+-- UTF-8 codepoint-safe pixel-width tail truncation (for single-line editable input boxes).
+function ui.utf8_fit_tail(font, str, max_w, prefix)
+    local s = ui.utf8_sanitize(str):gsub("[\r\n]+", " ")
+    if not font or not max_w or ui.font_w(font, s) <= max_w then
+        return s
+    end
+    local pre = prefix or "..."
+    local i, n = 1, #s
+    while i <= n do
+        local clen = utf8_char_len(s, i, n)
+        i = i + ((clen > 0) and clen or 1)
+        local cand = pre .. s:sub(i)
+        if ui.font_w(font, cand) <= max_w then
+            return cand
+        end
+    end
+    return pre
+end
+
 function ui.font_h(f)
     if not f then return 13 end
     return f:getHeight() / (_tf.s > 0 and _tf.s or 1)
@@ -204,7 +314,7 @@ end
 
 function ui.font_w(f, text)
     if not f then return 0 end
-    return f:getWidth(tostring(text or "")) / (_tf.s > 0 and _tf.s or 1)
+    return f:getWidth(ui.utf8_sanitize(text)) / (_tf.s > 0 and _tf.s or 1)
 end
 
 -- Crisp 1:1 physical-pixel text draw (snapped to exact integer screen pixels, never bilinear-stretched)
@@ -215,6 +325,7 @@ function ui.text(text, x, y, col, font, align_w, align)
     if f then G.setFont(f) end
     local px = math.floor(ox + x * s + 0.5)
     local py = math.floor(oy + y * s + 0.5)
+    local safe_text = ui.utf8_sanitize(text)
     G.push()
     G.origin()
     if col then
@@ -222,9 +333,9 @@ function ui.text(text, x, y, col, font, align_w, align)
     end
     if align_w then
         local pw = math.max(1, math.floor(align_w * s + 0.5))
-        G.printf(tostring(text or ""), px, py, pw, align or "left")
+        G.printf(safe_text, px, py, pw, align or "left")
     else
-        G.print(tostring(text or ""), px, py)
+        G.print(safe_text, px, py)
     end
     G.pop()
 end
