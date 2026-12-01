@@ -18,6 +18,7 @@ local overlay = {
     _last_toast_rect = nil,
     _wait_banner_until = 0,
     _leave_confirm_until = 0,
+    _chat_enable_confirm_until = 0,
     voice_panel_open = false,
     -- Movable collapsed floating badge ("小标") state (logical HUD coordinates)
     mini_x = nil,
@@ -164,6 +165,14 @@ function overlay:mousepressed(x, y, button)
                     ui.play_sfx("coin")
                     if self.on_action then self.on_action("mp_send_gold", 200) end
                     return true
+                elseif b.id == "mp_chat" then
+                    if self.state and self.state.mp_chat_enabled ~= false then
+                        self._chat_enable_confirm_until = 0
+                        ui.play_sfx("close")
+                        if self.on_action then self.on_action("mp_chat_toggle", false) end
+                        return true
+                    end
+                    return false
                 end
                 return false
             end
@@ -187,6 +196,21 @@ function overlay:mousepressed(x, y, button)
                     and (love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift"))
                 if self.on_action then self.on_action("mp_send_gold", shift and 200 or 50) end
                 return true
+            elseif b.id == "mp_chat" then
+                if self.state and self.state.mp_chat_enabled == false then
+                    local now = (love and love.timer and love.timer.getTime()) or 0
+                    if now < (self._chat_enable_confirm_until or 0) then
+                        self._chat_enable_confirm_until = 0
+                        ui.play_sfx("open")
+                        if self.on_action then self.on_action("mp_chat_toggle", true) end
+                    else
+                        self._chat_enable_confirm_until = now + 3.0
+                        ui.play_sfx("click")
+                        self:show_toast("当前已屏蔽队聊（防直播误触）：再点一次「恢复?」重新开启聊天", 3.0)
+                    end
+                    return true
+                end
+                ui.play_sfx("click")
             elseif b.id == "mp_leave" then
                 local now = (love and love.timer and love.timer.getTime()) or 0
                 if now < (self._leave_confirm_until or 0) then
@@ -390,12 +414,17 @@ local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_
         cx = cx + 36
     end
 
-    local ch_un = tonumber(s.mp_chat_unread) or 0
-    local ch_on = (s.mp_chat_open == true)
-    add_btn("mp_chat", ch_un > 0 and ("聊" .. tostring(math.min(9, ch_un))) or "聊", cx, cy, 32, 24,
-        ch_on and "azure" or (ch_un > 0 and "battle" or "wood"), {
-            tiny = true, fg = (ch_on or ch_un > 0) and { 255, 252, 236, 255 } or T.gold_bright,
-        })
+    local ch_en = (s.mp_chat_enabled ~= false)
+    local ch_un = ch_en and (tonumber(s.mp_chat_unread) or 0) or 0
+    local ch_on = ch_en and (s.mp_chat_open == true)
+    local ch_arm = (not ch_en) and (now_hud < (self._chat_enable_confirm_until or 0))
+    local ch_lbl = ch_en and (ch_un > 0 and ("聊" .. tostring(math.min(9, ch_un))) or "聊")
+        or (ch_arm and "恢复?" or "禁聊")
+    local ch_style = (not ch_en) and "crimson" or (ch_on and "azure" or (ch_un > 0 and "battle" or "wood"))
+    local ch_fg = ch_arm and { 255, 248, 136, 255 }
+        or ((not ch_en) and { 255, 224, 218, 255 }
+            or ((ch_on or ch_un > 0) and { 255, 252, 236, 255 } or T.gold_bright))
+    add_btn("mp_chat", ch_lbl, cx, cy, 32, 24, ch_style, { tiny = true, fg = ch_fg })
     cx = cx + 36
 
     add_btn("mp_return_lobby", "战桌", cx, cy, 36, 24, "azure", { tiny = true })
@@ -496,8 +525,9 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
         ui.draw_parchment_card(x + 12, tip_y, w - 24, 24, { radius = 6 })
         local net_lbl = s.mp_online and ("公网 #" .. tostring(s.mp_room_code or "----")) or "樱花/局域网"
         local phase_cn = PHASE_LABELS[s.mp_phase] or tostring(s.mp_phase)
-        ui.text(string.format("%s · %s · √%d · T打字 · Alt/G发信号 · P暂停 · Space选英雄 · 转50(右200)",
-            net_lbl, phase_cn, s.mp_sync_ok or 0),
+        local chat_tip = (s.mp_chat_enabled == false) and "已禁聊(双击恢复)" or "T打字(右禁聊)"
+        ui.text(string.format("%s · %s · √%d · %s · Alt/G信号 · P暂停 · Space英雄 · 转50(右200)",
+            net_lbl, phase_cn, s.mp_sync_ok or 0, chat_tip),
             x + 16, tip_y + (24 - ui.font_h(font_map.tiny)) * 0.5, T.ink_text, font_map.tiny, w - 32, "center")
     elseif s.mp_voice_ok and (s.mp_voice_p1_talk or s.mp_voice_p2_talk) then
         widgets.draw_voice_speaking_indicators(G, T, font_map, s, x, y, w, h, ptt_btn_offset_y)

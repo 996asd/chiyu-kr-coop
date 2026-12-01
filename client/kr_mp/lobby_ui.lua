@@ -39,6 +39,7 @@ local lobby = {
     sakura = nil,
     server_host = nil,
     privacy_mask = false,
+    chat_enabled = true,
     sakura_show_wizard = false,
     sakura_wizard_dismissed = false,
 

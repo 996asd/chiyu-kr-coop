@@ -583,12 +583,15 @@ function M.apply_to_snapshot(snap, heroes, hero_skills_tbl)
     local h1 = (heroes and heroes[1]) or (catalog.DEFAULT_HERO_1 or 53)
     local h2 = (heroes and heroes[2]) or (catalog.DEFAULT_HERO_2 or 54)
     local pair = { [1] = h1, [2] = h2 }
+    local name1 = resolve_hero_name(h1)
+    local name2 = resolve_hero_name(h2)
+    local same_hero = (name1 ~= nil and name1 == name2)
 
     for pid = 1, 2 do
         local hidx = pair[pid]
         local cfg = M.get_seat_config(hero_skills_tbl, pid, hidx)
         if cfg.mode == "custom" then
-            local name = resolve_hero_name(hidx)
+            local name = (pid == 1) and name1 or name2
             if name then
                 if ok_h6 and type(h6) == "table" and h6.is_hero and h6.is_hero(name) and type(cfg.nodes) == "table" then
                     if h6.normalize then h6.normalize(snap) end
@@ -600,7 +603,10 @@ function M.apply_to_snapshot(snap, heroes, hero_skills_tbl)
                         end
                     end
                     snap.hero_upgrades_6[name] = dst
-                elseif type(cfg.levels) == "table" then
+                elseif type(cfg.levels) == "table" and not same_hero then
+                    -- When both players pick the exact same KR2..5 hero, keep snap.heroes.status[name] at the
+                    -- clean Scheme-B baseline; apply_to_hero_entity applies per-seat overrides pre-insert so
+                    -- one seat's cancellations/pins never clobber the other seat's hero instance.
                     snap.heroes = snap.heroes or { status = {} }
                     snap.heroes.status = snap.heroes.status or {}
                     local st = snap.heroes.status[name]
@@ -617,13 +623,14 @@ function M.apply_to_snapshot(snap, heroes, hero_skills_tbl)
     end
 end
 
--- Apply per-seat custom skill levels directly onto a hero entity BEFORE fn_level_up / tick 1.
+-- Apply per-seat custom skill levels directly onto a hero entity BEFORE orig_insert / fn_level_up / tick 1.
 -- Supports two players picking the EXACT same hero with completely different skill levels,
 -- and supports KR1 xp_level_steps cancellation/pinning!
 function M.apply_to_hero_entity(hero_entity, pid, hero_skills_tbl, hero_idx)
     if not (hero_entity and hero_entity.hero and type(hero_entity.hero.skills) == "table") then
         return false
     end
+    hero_entity._mp_skills_applied = true
     local cfg = M.get_seat_config(hero_skills_tbl, pid, hero_idx)
     if cfg.mode ~= "custom" then
         hero_entity._mp_skill_overrides = nil
@@ -678,6 +685,26 @@ function M.apply_to_hero_entity(hero_entity, pid, hero_skills_tbl, hero_idx)
     end
     hero_entity._mp_skill_overrides = overrides
     return applied
+end
+
+-- Post-insert enforcement after orig_insert (specifically after sys.game_upgrades_6:on_insert may reset KR6 ult.active).
+function M.apply_post_insert(hero_entity, pid, hero_skills_tbl, hero_idx)
+    if not (hero_entity and hero_entity.hero and type(hero_entity.hero.skills) == "table") then
+        return false
+    end
+    if hero_entity._mp_skills_applied ~= true then
+        return M.apply_to_hero_entity(hero_entity, pid, hero_skills_tbl, hero_idx)
+    end
+    local cfg = M.get_seat_config(hero_skills_tbl, pid, hero_idx)
+    if cfg.mode == "custom" and type(cfg.nodes) == "table" and cfg.nodes.ulti == false then
+        local ult = hero_entity.hero.skills.ultimate
+        if type(ult) == "table" then
+            ult.active = false
+            ult.level = 0
+        end
+        return true
+    end
+    return false
 end
 
 -- Check whether a player's hero ultimate is enabled (false when player canceled ultimate to Lv.0 / KR6 ulti=false).

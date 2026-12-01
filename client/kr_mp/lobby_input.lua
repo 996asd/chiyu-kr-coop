@@ -510,6 +510,23 @@ function BTN_HANDLERS.toggle_room_chat(lobby)
     if lobby.chat then lobby.chat:toggle_input("lobby") end
 end
 
+function BTN_HANDLERS.toggle_chat_enabled(lobby)
+    local cur = (lobby.chat_enabled ~= false)
+    if lobby.chat and lobby.chat.is_enabled then cur = lobby.chat:is_enabled() end
+    local next_on = not cur
+    lobby.chat_enabled = next_on
+    if lobby.chat and lobby.chat.set_enabled then
+        lobby.chat:set_enabled(next_on)
+    elseif lobby.overlay then
+        lobby.overlay:show_toast(
+            next_on and "已开启双人队聊：可按 T / Enter 收发文字消息。"
+                or "已关闭双人队聊（直播安全模式）：已清屏并彻底屏蔽一切聊天消息！",
+            3.0
+        )
+    end
+    lobby:save_prefs()
+end
+
 -- Sub-Modal Pickers
 function BTN_HANDLERS.stage_pack(lobby, btn)
     if btn.pack_idx then

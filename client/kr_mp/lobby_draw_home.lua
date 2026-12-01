@@ -451,8 +451,17 @@ function M.draw_home(ctx)
     local rep_x = guide_x - 6 - rep_w
     add_btn("export_report", has_issue and "报错反馈!" or "报错反馈", rep_x, y + 1, rep_w, 26,
         has_issue and "crimson" or "parchment", { tiny = true })
+    local chat_on = (lobby.chat_enabled ~= false)
+    if lobby.chat and lobby.chat.is_enabled then chat_on = lobby.chat:is_enabled() end
+    local chat_sw_w = 62
+    local chat_sw_x = rep_x - 6 - chat_sw_w
+    add_btn("toggle_chat_enabled", chat_on and "队聊:开" or "队聊:关", chat_sw_x, y + 1, chat_sw_w, 26,
+        chat_on and "parchment" or "crimson", {
+            tiny = true,
+            fg = (not chat_on) and { 255, 240, 234, 255 } or { 38, 102, 48, 255 },
+        })
     local ver_x = cx + 288
-    local ver_w = rep_x - ver_x - 8
+    local ver_w = chat_sw_x - ver_x - 8
     if ver_w >= 64 then
         local ver_txt = (ver_w >= 146)
             and string.format("FL %s · v%s · F10", tostring(KR_FL_VERSION), proto.MOD_VERSION)

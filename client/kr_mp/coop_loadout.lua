@@ -433,8 +433,9 @@ function M.apply_hero_scheme_b_to_snapshot(snap, heroes)
 end
 
 -- Scheme B in-battle automatic skill tier upgrade on hero-level-increased (100% deterministic inside do_tick)
-function M.upgrade_hero_skills_for_level(hero, store)
+function M.upgrade_hero_skills_for_level(hero, store, coop_ref)
     if not (hero and hero.hero and type(hero.hero.skills) == "table") then return false end
+    if hero.hero.stage_hero == true then return false end
     local lvl = tonumber(hero.hero.level) or 1
     local target_sl = (lvl >= 7) and 3 or ((lvl >= 4) and 2 or 1)
     if target_sl <= 1 then return false end
@@ -448,13 +449,33 @@ function M.upgrade_hero_skills_for_level(hero, store)
     local overrides = hero._mp_skill_overrides
     if overrides and overrides._kr6 then return false end
 
+    -- Defense-in-depth fallback: consult coop.cfg.hero_skills directly if _mp_skill_overrides wasn't stamped
+    local seat_levels = nil
+    if not overrides and coop_ref and coop_ref.cfg and coop_ref.cfg.hero_skills then
+        local pid = hero._mp_owner
+        if not pid and coop_ref.hero_ids and hero.id then
+            if coop_ref.hero_ids[1] == hero.id then pid = 1
+            elseif coop_ref.hero_ids[2] == hero.id then pid = 2 end
+        end
+        if pid == 1 or pid == 2 then
+            local hidx = coop_ref.cfg.heroes and coop_ref.cfg.heroes[pid]
+            local cfg = hero_skills.get_seat_config(coop_ref.cfg.hero_skills, pid, hidx)
+            if cfg.mode == "custom" then
+                if type(cfg.nodes) == "table" then return false end
+                if type(cfg.levels) == "table" then seat_levels = cfg.levels end
+            end
+        end
+    end
+
     local changed = false
     for i = 1, #keys do
         local sk = keys[i]
         local s = hero.hero.skills[sk]
+        local ov = overrides and overrides[sk]
+        if ov == nil and seat_levels then ov = seat_levels[sk] end
         -- Skip ultimate (already max Lv.3), KR1 auto-stepped skills (xp_level_steps),
         -- and any skill explicitly customized or canceled by the player!
-        if sk ~= "ultimate" and (not overrides or overrides[sk] == nil) and type(s) == "table" and s.xp_level_steps == nil and s.hr_cost ~= nil then
+        if sk ~= "ultimate" and ov == nil and type(s) == "table" and s.xp_level_steps == nil and s.hr_cost ~= nil then
             local cur = tonumber(s.level) or 0
             if cur < target_sl then
                 s.level = target_sl

@@ -244,6 +244,14 @@ function M.draw_idle_or_replay_hud(G, T, font_map, s, vsw, add_btn)
         { 152, 34, 28, 245 }, T.gold_mid, T.gold_bright, font_map.tiny_bold)
     local st_ty = y + 7 + (19 - ui.font_h(font_map.tiny)) * 0.5
     ui.print_shadow(string.format("%s · %s %s", m_cn, sock_txt, extra), x + 108, st_ty, { 255, 242, 206, 245 }, nil, nil, nil, font_map.tiny)
+    if mode == "IDLE" then
+        local ch_en = (s.mp_chat_enabled ~= false)
+        add_btn("mp_chat_toggle", ch_en and "队聊:开" or "队聊:关", x + w - 74, y + 7, 58, 19,
+            ch_en and "wood" or "crimson", {
+                tiny = true, radius = 5,
+                fg = ch_en and { 226, 255, 218, 255 } or { 255, 236, 230, 255 },
+            })
+    end
 
     local bx, by = x + 16, y + 34
     if mode == "RECORDING" then

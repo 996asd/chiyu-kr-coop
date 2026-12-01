@@ -113,6 +113,9 @@ local function wrap_render_update_callbacks(self)
         if self.voice then
             self.voice:update(dt, self.lobby, self.coop)
         end
+        if self.chat and self.chat.update then
+            self.chat:update(dt)
+        end
         if self.diagnostics and self.diagnostics.update then
             self.diagnostics:update(dt)
         end
@@ -252,6 +255,7 @@ local function wrap_lifecycle_callbacks(self)
         if self.sakura then self.sakura:shutdown() end
         if self.server_host then self.server_host:shutdown() end
         if self.voice then self.voice:shutdown() end
+        if self.chat and self.chat.shutdown then self.chat:shutdown() end
         if self.diagnostics and self.diagnostics.shutdown then self.diagnostics:shutdown() end
         -- Do NOT send LEAVE_ROOM on window close so Online matches retain their 300s reconnect window!
         if self.transport then self.transport:close() end
@@ -367,6 +371,7 @@ function boot:on_update(dt)
         mp_voice_p2_lvl = v2_lvl,
         mp_hero1 = h1_idx,
         mp_hero2 = h2_idx,
+        mp_chat_enabled = (self.chat == nil) or self.chat:is_enabled(),
         mp_chat_open = self.chat and self.chat:is_typing() or false,
         mp_chat_unread = self.chat and self.chat:get_unread_count() or 0,
 
@@ -569,6 +574,17 @@ local HUD_ACTIONS = {
     mp_chat = function(self)
         if self.chat then self.chat:toggle_input("battle") end
     end,
+    mp_chat_toggle = function(self, arg)
+        if not self.chat then return end
+        local next_on
+        if arg ~= nil then
+            next_on = (arg == true)
+        else
+            next_on = not self.chat:is_enabled()
+        end
+        self.chat:set_enabled(next_on)
+        save_lobby_prefs(self)
+    end,
     mp_export_report = function(self)
         if self.diagnostics then self.diagnostics:export_user_report("battle_hud") end
     end,
@@ -665,6 +681,8 @@ function boot:init(source)
     end)
     self:check_luasocket()
     self:wrap_love_callbacks()
+    -- Disable SDL2's default desktop text-input until an input box focuses (prevents IME hijacking hotkeys).
+    if love and love.keyboard and love.keyboard.setTextInput then pcall(love.keyboard.setTextInput, false) end
 
     -- Load M0 Replay + M1/M2 Co-op Networking & Lockstep modules
     local ok_r, replay_mod = pcall(require, "kr_mp.replay")

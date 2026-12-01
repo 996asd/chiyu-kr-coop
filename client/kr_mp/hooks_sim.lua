@@ -563,6 +563,9 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 end
                 if hooks:is_mp_active() then
                     compat.preserve_tower_swap_owner(st, e)
+                    if st == hooks.active_store and e and e.hero then
+                        hooks.coop:on_before_entity_inserted(e, st)
+                    end
                 end
             end
             local is_poss = not is_local and e and (e._possession_skill_active or e._possession_skill_effect)
@@ -589,7 +592,7 @@ local function install_sim_entity_hooks(hooks, sim, E)
                     bump_sso_gen_for_entity(hooks, e)
                 end
                 if hooks:is_mp_active() and e.hero then
-                    hooks.coop:on_entity_inserted(e)
+                    hooks.coop:on_entity_inserted(e, self_sim.store)
                 end
             end
         end

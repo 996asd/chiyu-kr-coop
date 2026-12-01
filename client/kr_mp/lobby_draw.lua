@@ -248,6 +248,49 @@ local function draw_room_armory_tray(ctx, y, is_host)
     return tray_h
 end
 
+local function draw_room_footer(ctx, y, is_host, link_ok)
+    local lobby, cx, cw, add_btn = ctx.lobby, ctx.cx, ctx.cw, ctx.add_btn
+    local cta_h, close_w, rep_w, chat_w, sw_w = 42, 104, 88, 78, 76
+    local diag = lobby.boot and lobby.boot.diagnostics
+    local has_issue = (diag ~= nil and (diag.has_unread_issue == true or diag.prev_issue_fname ~= nil))
+    local chat_on = (lobby.chat_enabled ~= false)
+    if lobby.chat and lobby.chat.is_enabled then chat_on = lobby.chat:is_enabled() end
+    local chat_open = chat_on and (lobby.chat ~= nil and lobby.chat:is_typing())
+    local chat_unread = chat_on and ((lobby.chat and lobby.chat:get_unread_count()) or 0) or 0
+    local chat_lbl = (not chat_on) and "已禁聊"
+        or (chat_open and "收起聊天" or (chat_unread > 0 and string.format("聊天(%d)", chat_unread) or "聊天"))
+    local chat_style = (not chat_on) and "parchment"
+        or (chat_open and "azure" or (chat_unread > 0 and "battle" or "wood"))
+    local main_w = cw - close_w - rep_w - chat_w - sw_w - 32
+    local sw_x = cx + main_w + 8
+    local chat_x = sw_x + sw_w + 8
+    local rep_x = chat_x + chat_w + 8
+    local disc_lbl = lobby.transport:is_online() and "公网连接断开 · 重连中..." or "已与房主断开连接"
+    if is_host then
+        local can_start = link_ok and lobby.peer_connected
+        local start_lbl = (lobby.transport:is_online() and not link_ok) and disc_lbl
+            or (lobby.peer_connected and "出征守关！" or "等待 2P 队友加入...")
+        add_btn("start_match", start_lbl,
+            cx, y, main_w, cta_h, "battle", { large = true, disabled = not can_start, radius = 9 })
+    else
+        local ready_lbl = (not link_ok) and disc_lbl
+            or (lobby.local_ready and "已就绪 · 等待房主开局" or "点击准备就绪！")
+        add_btn("toggle_ready", ready_lbl,
+            cx, y, main_w, cta_h, "battle", { large = true, disabled = not link_ok, radius = 9 })
+    end
+    add_btn("toggle_chat_enabled", chat_on and "队聊:开" or "队聊:关", sw_x, y, sw_w, cta_h,
+        chat_on and "parchment" or "crimson", {
+            small = true, radius = 9,
+            fg = (not chat_on) and { 255, 240, 234, 255 } or { 38, 102, 48, 255 },
+        })
+    add_btn("toggle_room_chat", chat_lbl, chat_x, y, chat_w, cta_h, chat_style, {
+        small = true, radius = 9, disabled = not chat_on,
+    })
+    add_btn("export_report", has_issue and "报错反馈!" or "报错反馈",
+        rep_x, y, rep_w, cta_h, has_issue and "crimson" or "parchment", { small = true, radius = 9 })
+    add_btn("leave_room", is_host and "关闭房间" or "离开房间", cx + cw - close_w, y, close_w, cta_h, "crimson", { radius = 9 })
+end
+
 local function draw_room(ctx)
     local lobby, G, T, cx, cw, py, fm, add_btn = ctx.lobby, ctx.G, ctx.T, ctx.cx, ctx.cw, ctx.py, ctx.font_map, ctx.add_btn
     lobby.ensure_room_defaults(lobby.room)
@@ -362,34 +405,7 @@ local function draw_room(ctx)
     local tray_h = draw_room_armory_tray(ctx, y, is_host)
     y = y + tray_h + 11
 
-    -- Row 4: Start / Ready CTA + Room Chat + Bug Report + Leave Button
-    local cta_h, close_w, rep_w, chat_w = 42, 110, 92, 84
-    local diag = lobby.boot and lobby.boot.diagnostics
-    local has_issue = (diag ~= nil and (diag.has_unread_issue == true or diag.prev_issue_fname ~= nil))
-    local chat_open = (lobby.chat ~= nil and lobby.chat:is_typing())
-    local chat_unread = (lobby.chat and lobby.chat:get_unread_count()) or 0
-    local chat_lbl = chat_open and "收起聊天" or (chat_unread > 0 and string.format("聊天(%d)", chat_unread) or "聊天")
-    local chat_style = chat_open and "azure" or (chat_unread > 0 and "battle" or "wood")
-    local main_w = cw - close_w - rep_w - chat_w - 28
-    local chat_x = cx + main_w + 9
-    local rep_x = chat_x + chat_w + 9
-    local disc_lbl = lobby.transport:is_online() and "公网连接断开 · 重连中..." or "已与房主断开连接"
-    if is_host then
-        local can_start = link_ok and lobby.peer_connected
-        local start_lbl = (lobby.transport:is_online() and not link_ok) and disc_lbl
-            or (lobby.peer_connected and "出征守关！" or "等待 2P 队友加入...")
-        add_btn("start_match", start_lbl,
-            cx, y, main_w, cta_h, "battle", { large = true, disabled = not can_start, radius = 9 })
-    else
-        local ready_lbl = (not link_ok) and disc_lbl
-            or (lobby.local_ready and "已就绪 · 等待房主开局" or "点击准备就绪！")
-        add_btn("toggle_ready", ready_lbl,
-            cx, y, main_w, cta_h, "battle", { large = true, disabled = not link_ok, radius = 9 })
-    end
-    add_btn("toggle_room_chat", chat_lbl, chat_x, y, chat_w, cta_h, chat_style, { small = true, radius = 9 })
-    add_btn("export_report", has_issue and "报错反馈!" or "报错反馈",
-        rep_x, y, rep_w, cta_h, has_issue and "crimson" or "parchment", { small = true, radius = 9 })
-    add_btn("leave_room", is_host and "关闭房间" or "离开房间", cx + cw - close_w, y, close_w, cta_h, "crimson", { radius = 9 })
+    draw_room_footer(ctx, y, is_host, link_ok)
 end
 
 function M.draw(lobby)

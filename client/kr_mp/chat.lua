@@ -6,6 +6,7 @@
 local proto = require("kr_mp.proto")
 local transport = require("kr_mp.transport")
 local ui = require("kr_mp.ui_assets")
+local ime_win = require("kr_mp.ime_win")
 
 local MAX_HISTORY = 40
 local MAX_DRAFT_BYTES = 180
@@ -38,17 +39,23 @@ local chat = {
 
     messages = {},       -- { { pid=1|2, text="...", ts=now, is_self=bool }, ... }
     unread = 0,
+    enabled = true,      -- Local streamer-safe chat switch (persisted in kr_mp_prefs.json)
     input_open = false,
     input_context = nil, -- "battle" | "lobby"
     draft = "",
     ime_text = "",
     ime_start = 0,
     ime_len = 0,
+    ime_candidates = nil,
     scroll_offset = 0,
     last_send_ts = 0,
 
     _prev_key_repeat = nil,
     _ime_rect_key = nil,
+    _ime_poll_accum = 0,
+    _defer_textinput = false,
+    _swallow_open_char = nil,
+    _swallow_open_until = 0,
     _panel_rect = nil,   -- screen pixel rect { x, y, w, h }
     _buttons = {},       -- screen pixel buttons { id, x, y, w, h, text }
     _consumed_down = false,
@@ -155,7 +162,34 @@ function chat:init(boot, transport, lobby, coop, overlay)
     self.lobby = lobby
     self.coop = coop
     self.overlay = overlay
+    self.enabled = (lobby == nil) or (lobby.chat_enabled ~= false)
     self:reset()
+end
+
+function chat:is_enabled()
+    return self.enabled ~= false
+end
+
+function chat:set_enabled(flag, silent)
+    local next_on = (flag ~= false)
+    self.enabled = next_on
+    if self.lobby then self.lobby.chat_enabled = next_on end
+    if not next_on then
+        self:close_input(true)
+        self.messages = {}
+        self.unread = 0
+        self.draft = ""
+        self.ime_text = ""
+        self.ime_candidates = nil
+    end
+    if not silent and self.overlay then
+        self.overlay:show_toast(
+            next_on and "已开启双人队聊：可按 T / Enter 收发文字消息。"
+                or "已关闭双人队聊（直播安全模式）：已清屏并彻底屏蔽一切聊天消息！",
+            3.0
+        )
+    end
+    return next_on
 end
 
 function chat:reset()
@@ -191,6 +225,7 @@ function chat:get_context(lobby, coop)
 end
 
 function chat:can_open_in_current_context()
+    if not self:is_enabled() then return false end
     local lb = self.lobby
     if lb and lb.open then
         return lb.view == "room" and lb.sub_modal == nil and lb.focused_field == nil
@@ -198,8 +233,53 @@ function chat:can_open_in_current_context()
     return (self.coop and self.coop:is_active()) == true
 end
 
+local function activate_deferred_textinput(self)
+    if not self._defer_textinput then return end
+    self._defer_textinput = false
+    if self.input_open and love and love.keyboard and love.keyboard.setTextInput then
+        pcall(love.keyboard.setTextInput, true)
+        self._ime_rect_key = nil
+    end
+end
+
+local function refresh_ime_candidates(self)
+    if not self.input_open then
+        self.ime_candidates = nil
+        return
+    end
+    local res = ime_win.poll_candidates()
+    if not res or res.native_shown then
+        self.ime_candidates = nil
+        return
+    end
+    local has_comp = (type(self.ime_text) == "string" and #self.ime_text > 0)
+        or (type(res.reading) == "string" and #res.reading > 0)
+    if not has_comp then
+        self.ime_candidates = nil
+        return
+    end
+    self.ime_candidates = res
+end
+
+function chat:update(dt)
+    if not self.input_open then return end
+    if self._defer_textinput then
+        activate_deferred_textinput(self)
+    end
+    self._ime_poll_accum = (self._ime_poll_accum or 0) + (tonumber(dt) or 0)
+    if self._ime_poll_accum >= 0.03 then
+        self._ime_poll_accum = 0
+        refresh_ime_candidates(self)
+    end
+end
+
+function chat:shutdown()
+    self:close_input(true)
+    ime_win.shutdown()
+end
+
 local function update_ime_rect(self, sx, sy, sw, sh)
-    if not self.input_open or not love or not love.keyboard or not love.keyboard.setTextInput then
+    if not self.input_open or self._defer_textinput or not love or not love.keyboard or not love.keyboard.setTextInput then
         return
     end
     local ix = math.max(0, math.floor(sx + 0.5))
@@ -213,9 +293,17 @@ local function update_ime_rect(self, sx, sy, sw, sh)
     end
 end
 
-function chat:open_input(ctx_override)
+function chat:open_input(ctx_override, opts)
+    if not self:is_enabled() then
+        if self.overlay then
+            self.overlay:show_toast("队聊已关闭（直播保护中），如需聊天请先打开「队聊」开关。", 2.6)
+        end
+        return false
+    end
     local ctx = ctx_override or self:get_context()
     if not ctx then return false end
+    local defer_key = (type(opts) == "table" and type(opts.defer_key) == "string" and #opts.defer_key > 0)
+        and opts.defer_key:lower() or nil
     if self.lobby and self.lobby.open and self.lobby.sub_modal ~= nil then
         self.lobby.sub_modal = nil
     end
@@ -233,8 +321,19 @@ function chat:open_input(ctx_override)
         if love.keyboard.setKeyRepeat then
             pcall(love.keyboard.setKeyRepeat, true)
         end
-        if love.keyboard.setTextInput then
-            pcall(love.keyboard.setTextInput, true)
+        if defer_key then
+            -- Defer setTextInput(true) until next update/keyrelease so the opening hotkey's
+            -- trailing WM_CHAR / IME composition never leaks into the chat box (e.g. pressing T typing "t").
+            self._defer_textinput = true
+            self._swallow_open_char = defer_key
+            self._swallow_open_until = now_sec() + 0.15
+        else
+            self._defer_textinput = false
+            self._swallow_open_char = nil
+            self._swallow_open_until = 0
+            if love.keyboard.setTextInput then
+                pcall(love.keyboard.setTextInput, true)
+            end
         end
     end
     self.input_open = true
@@ -243,6 +342,8 @@ function chat:open_input(ctx_override)
     self.ime_text = ""
     self.ime_start = 0
     self.ime_len = 0
+    self.ime_candidates = nil
+    self._ime_poll_accum = 0
     self._ime_rect_key = nil
     ui.play_sfx("open")
     return true
@@ -255,10 +356,18 @@ function chat:close_input(silent)
     self.ime_text = ""
     self.ime_start = 0
     self.ime_len = 0
+    self.ime_candidates = nil
+    self._ime_poll_accum = 0
     self._ime_rect_key = nil
+    self._defer_textinput = false
+    self._swallow_open_char = nil
+    self._swallow_open_until = 0
     self._panel_rect = nil
     self._buttons = {}
     self._consumed_down = false
+    if was_open then
+        ime_win.clear_composition()
+    end
     if was_open and love and love.keyboard then
         if self._prev_key_repeat ~= nil and love.keyboard.setKeyRepeat then
             pcall(love.keyboard.setKeyRepeat, self._prev_key_repeat)
@@ -303,6 +412,7 @@ function chat:push_message(pid, text, is_self)
 end
 
 function chat:send_text(raw_text)
+    if not self:is_enabled() then return false, "disabled" end
     local clean = chat.trim_text(chat.sanitize_text(raw_text, MAX_DRAFT_BYTES))
     if #clean == 0 then return false, "empty" end
     local now = now_sec()
@@ -362,6 +472,7 @@ function chat:try_handle_legacy_voice_chat(msg)
 end
 
 function chat:on_remote_message(pid, text)
+    if not self:is_enabled() then return false end
     if type(text) ~= "string" then return false end
     local local_pid = (self.coop and self.coop:is_active() and self.coop.local_pid)
         or (self.lobby and self.lobby.local_pid) or 1
@@ -371,14 +482,39 @@ end
 
 function chat:textedited(text, start, length)
     if not self.input_open then return false end
-    self.ime_text = (type(text) == "string") and text or ""
+    local s = (type(text) == "string") and text or ""
+    if self._swallow_open_char and now_sec() <= (self._swallow_open_until or 0) then
+        if #s > 0 and #(self.ime_text or "") == 0 and s:lower() == self._swallow_open_char then
+            self._swallow_open_char = nil
+            self.ime_text = ""
+            self.ime_start = 0
+            self.ime_len = 0
+            self.ime_candidates = nil
+            ime_win.clear_composition()
+            return true
+        end
+        if #s > 0 then
+            self._swallow_open_char = nil
+        end
+    end
+    self.ime_text = s
     self.ime_start = tonumber(start) or 0
     self.ime_len = tonumber(length) or 0
+    refresh_ime_candidates(self)
     return true
 end
 
 function chat:textinput(t)
     if not self.input_open or type(t) ~= "string" then return false end
+    if self._swallow_open_char and now_sec() <= (self._swallow_open_until or 0) then
+        local sw = self._swallow_open_char
+        self._swallow_open_char = nil
+        if t:lower() == sw then
+            return true
+        end
+    else
+        self._swallow_open_char = nil
+    end
     self.ime_text = ""
     self.ime_start = 0
     self.ime_len = 0
@@ -387,6 +523,7 @@ function chat:textinput(t)
         local merged = chat.sanitize_text((self.draft or "") .. clean, MAX_DRAFT_BYTES)
         self.draft = merged
     end
+    refresh_ime_candidates(self)
     return true
 end
 
@@ -418,11 +555,24 @@ end
 
 function chat:keypressed(key, isrepeat)
     if self.input_open then
-        local has_ime = (type(self.ime_text) == "string" and #self.ime_text > 0)
+        if not isrepeat then
+            self._swallow_open_char = nil
+            if self._defer_textinput then
+                activate_deferred_textinput(self)
+            end
+        elseif self._swallow_open_char and type(key) == "string"
+            and key:lower() == self._swallow_open_char and now_sec() <= (self._swallow_open_until or 0) then
+            return true
+        end
+        local has_cands = (self.ime_candidates ~= nil and self.ime_candidates.candidates ~= nil
+            and #self.ime_candidates.candidates > 0)
+        local has_ime = (type(self.ime_text) == "string" and #self.ime_text > 0) or has_cands
         if key == "escape" or key == "acback" then
             if isrepeat then return true end
             if has_ime then
                 self.ime_text = ""
+                self.ime_candidates = nil
+                ime_win.clear_composition()
             else
                 self:close_input()
             end
@@ -465,8 +615,9 @@ function chat:keypressed(key, isrepeat)
         elseif ctx == "battle" then
             -- In battle, keep bare Enter for FL 8.2.0's native next-wave shortcut; open chat with T or Shift+Enter!
             local conflict_t = self.boot and self.boot.is_game_shortcut_conflict and self.boot.is_game_shortcut_conflict("t")
-            if (key == "t" and not ctrl and not alt and not shift and not conflict_t)
-                or ((key == "return" or key == "kpenter") and shift and not ctrl and not alt) then
+            if key == "t" and not ctrl and not alt and not shift and not conflict_t then
+                return self:open_input("battle", { defer_key = "t" })
+            elseif (key == "return" or key == "kpenter") and shift and not ctrl and not alt then
                 return self:open_input("battle")
             end
         end
@@ -475,7 +626,11 @@ function chat:keypressed(key, isrepeat)
 end
 
 function chat:keyreleased()
-    return self.input_open == true
+    if not self.input_open then return false end
+    if self._defer_textinput then
+        activate_deferred_textinput(self)
+    end
+    return true
 end
 
 local function normalize_xy(x, y)
@@ -503,6 +658,9 @@ function chat:mousepressed(x, y, button)
             if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
                 if b.id == "chat_close" then
                     self:close_input()
+                elseif b.id == "chat_disable" then
+                    self:set_enabled(false)
+                    if self.lobby and self.lobby.save_prefs then self.lobby:save_prefs() end
                 elseif b.id == "chat_send" then
                     self:submit_draft()
                 elseif b.id == "chat_quick" and b.text then
@@ -660,6 +818,9 @@ local function draw_chat_input_row(self, G, T, fm, in_x, in_y, in_w, input_h, se
 
     local draft = self.draft or ""
     local ime = self.ime_text or ""
+    if #ime == 0 and self.ime_candidates and type(self.ime_candidates.reading) == "string" then
+        ime = self.ime_candidates.reading
+    end
     local show_caret = (math.floor(now * 2) % 2 == 0)
     local pad_in = 6
     local avail_w = in_w - pad_in * 2
@@ -721,7 +882,8 @@ local function draw_chat_drawer(self, G, T, fm, scale, ox, oy, x, y, w, h, ctx_m
     G.rectangle("line", x, y, w, h, 9, 9)
 
     local title = (ctx_mode == "lobby") and "战桌队聊 · Enter发送 · Esc关闭" or "双人队聊 · Enter发送 · Esc关闭"
-    ui.print_shadow(title, x + 10, y + 6, T.gold_bright, w - 38, "left", nil, fm.tiny_bold)
+    ui.print_shadow(title, x + 10, y + 6, T.gold_bright, w - 78, "left", nil, fm.tiny_bold)
+    add_btn("chat_disable", "屏蔽", x + w - 62, y + 4, 34, 18, "crimson", { tiny = true })
     add_btn("chat_close", "×", x + w - 24, y + 4, 18, 18, "crimson", { tiny = true })
 
     local chips = (ctx_mode == "lobby") and QUICK_CHIPS_LOBBY or QUICK_CHIPS_BATTLE
@@ -747,12 +909,20 @@ local function draw_chat_drawer(self, G, T, fm, scale, ox, oy, x, y, w, h, ctx_m
             ui.draw_button(b, hover, fm)
         end
     end
+    local cand_max_w = math.min(440, math.max(w - 20, ((love.graphics.getWidth() - ox) / scale) - in_x - 10))
+    ime_win.draw_candidate_bar(G, T, ui, fm, self.ime_candidates, in_x, in_y, cand_max_w)
     self._buttons = screen_btns
     update_ime_rect(self, ox + in_x * scale, oy + in_y * scale, in_w * scale, input_h * scale)
 end
 
 function chat:draw(lobby, coop)
     if not love or not love.graphics then return end
+    if not self:is_enabled() then
+        if self.input_open then self:close_input(true) end
+        self._panel_rect = nil
+        self._buttons = {}
+        return
+    end
     local ctx_mode = self:get_context(lobby, coop)
     if not ctx_mode then
         if self.input_open then self:close_input(true) end

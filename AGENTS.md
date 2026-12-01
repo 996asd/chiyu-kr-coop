@@ -89,7 +89,8 @@ kr-mp-mod/
 │       ├── autotest.lua        # M1/M2 多进程自动化联机回归测试驱动（与正式 UI 完全解耦）
 │       ├── overlay.lua         # 顶部居中紧凑中文战地 HUD 主栏与交互处理
 │       ├── overlay_widgets.lua # HUD 次级浮窗组件（折叠小标、语音调音浮窗、说话波纹、单机回放条与语义 Toast）
-│       ├── chat.lua            # 双人实时文字队聊（战桌Enter/局内T或Shift+Enter、中文IME候框跟随、快捷短语、旧服透明兼容）
+│       ├── chat.lua            # 双人实时文字队聊（战桌Enter/局内T或Shift+Enter、防T键泄漏、直播安全屏蔽开关、快捷短语、旧服透明兼容）
+│       ├── ime_win.lua         # Windows 中文输入法候选框桥接与渲染（TSF ITfUIElementMgr + IMM32 双路径，解决 SDL2 UI-less 候选框隐身）
 │       ├── ping_wheel.lua      # LOL 风格战场信号轮盘（Alt+左键拖动/按住G 4方向信号、零延迟暂停可发、专属光柱与边缘指向）
 │       ├── voice.lua           # 内置低延迟双向连麦语音控制状态机与安卓 LÖVE Audio 后端
 │       ├── voice_codec.lua     # 共享 RFC 4648 Base64 与 16kHz IMA-ADPCM 编解码（PC/安卓逐位互通单点实现）

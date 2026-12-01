@@ -122,7 +122,7 @@ function coop:init(boot, lockstep, overlay)
         -- Scheme B: automatically scale KR2..5 non-ultimate hero skills at Hero Lv.4 (Lv.2) and Lv.7 (Lv.3)
         signal.register("hero-level-increased", function(hero)
             if self.active and hero and game and game.store then
-                loadout.upgrade_hero_skills_for_level(hero, game.store)
+                loadout.upgrade_hero_skills_for_level(hero, game.store, self)
             end
         end)
         -- Post-match Victory / Defeat seamless stage chaining
@@ -482,7 +482,7 @@ function coop:on_after_sim_init(store)
     end
     for i = 1, #heroes do
         local h = heroes[i]
-        if h._mp_owner == 1 or h._mp_owner == 2 then
+        if (h._mp_owner == 1 or h._mp_owner == 2) and not h._mp_skills_applied then
             local applied = hero_skills.apply_to_hero_entity(h, h._mp_owner, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[h._mp_owner])
             if applied and store.entities[h.id] == h and h.hero.fn_level_up then
                 pcall(h.hero.fn_level_up, h, store, true)
@@ -516,42 +516,76 @@ function coop:on_game_ready()
     end
 end
 
-function coop:on_entity_inserted(e)
+local function resolve_player_hero_seat(self, e, st)
+    if not e or not e.hero or not e.id or e._kr_mp_local then return nil end
+    if is_durax_clone(e) or is_stage_hero(e) then return nil end
+    if e._mp_owner == 1 or e._mp_owner == 2 then return e._mp_owner end
+    if self.hero_ids[1] == e.id then return 1 end
+    if self.hero_ids[2] == e.id then return 2 end
+    if st and st.main1_hero == e and not self.hero_ids[1] then return 1 end
+    if st and st.main_hero == e and st.main1_hero and st.main1_hero ~= e and not self.hero_ids[2] then return 2 end
+    if st and type(st.hero_team) == "table" then
+        if st.hero_team[1] == e and not self.hero_ids[1] then return 1 end
+        if st.hero_team[2] == e and not self.hero_ids[2] then return 2 end
+    end
+    if not self.hero_ids[1] then return 1 end
+    if self.hero_ids[1] ~= e.id and not self.hero_ids[2] then return 2 end
+    return nil
+end
+
+local function assign_durax_clone_owner(self, e, st)
+    st = st or (game and game.store)
+    for pid = 1, 2 do
+        local hid = self.hero_ids[pid]
+        local he = hid and st and st.entities and st.entities[hid]
+        if he and he.template_name == "hero_durax" then
+            e._mp_owner = pid
+            return pid
+        end
+    end
+    return nil
+end
+
+-- Apply per-seat custom hero skills BEFORE orig_insert runs scripts.hero_*.insert -> fn_level_up(this, store, true).
+-- Critical for Tick-1 / delayed-spawn heroes (LU.insert_double_hero in sys.level:on_update), KR1 xp_level_steps,
+-- and same-hero 2P divergent builds, so cancelled skills never initialize or resurrect on Hero Lv.4 / Lv.7!
+function coop:on_before_entity_inserted(e, st)
+    if not self.active or not self.cfg or not e or not e.hero or not e.id or e._kr_mp_local then return end
+    if is_durax_clone(e) then
+        local pid = assign_durax_clone_owner(self, e, st)
+        if pid then
+            hero_skills.apply_to_hero_entity(e, pid, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[pid])
+        end
+        return
+    end
+    local pid = resolve_player_hero_seat(self, e, st)
+    if not pid then return end
+    e._mp_owner = pid
+    hero_skills.apply_to_hero_entity(e, pid, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[pid])
+end
+
+function coop:on_entity_inserted(e, st)
     if not self.active or not e or not e.hero or not e.id or e._kr_mp_local then return end
+    st = st or (game and game.store)
     -- Durax clones & temporary summoned hero copies inherit owner from their original hero rather than taking P1/P2 seat
     if is_durax_clone(e) then
-        local st = game and game.store
-        for pid = 1, 2 do
-            local hid = self.hero_ids[pid]
-            local he = hid and st and st.entities and st.entities[hid]
-            if he and he.template_name == "hero_durax" then
-                e._mp_owner = pid
-                break
-            end
-        end
+        assign_durax_clone_owner(self, e, st)
         return
     end
     -- Stage companion heroes (e.g. Captain hero_steam_frigate, Blackburn, Dwarf, Vampiress, Alleria) are shared by both players
     if is_stage_hero(e) then return end
-    if self.hero_ids[1] == e.id or self.hero_ids[2] == e.id then return end
 
-    local st = game and game.store
-    if st and st.main1_hero == e and not self.hero_ids[1] then
-        self.hero_ids[1] = e.id
-        e._mp_owner = 1
-        self:log("Registered P1 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
-    elseif st and st.main_hero == e and st.main1_hero and st.main1_hero ~= e and not self.hero_ids[2] then
-        self.hero_ids[2] = e.id
-        e._mp_owner = 2
-        self:log("Registered P2 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
-    elseif not self.hero_ids[1] then
-        self.hero_ids[1] = e.id
-        e._mp_owner = 1
-        self:log("Registered P1 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
-    elseif self.hero_ids[1] ~= e.id and not self.hero_ids[2] then
-        self.hero_ids[2] = e.id
-        e._mp_owner = 2
-        self:log("Registered P2 Hero: id=%d tpl=%s", e.id, tostring(e.template_name))
+    local pid = resolve_player_hero_seat(self, e, st)
+    if not pid then return end
+    if self.hero_ids[pid] ~= e.id then
+        self.hero_ids[pid] = e.id
+        e._mp_owner = pid
+        self:log("Registered P%d Hero: id=%d tpl=%s", pid, e.id, tostring(e.template_name))
+    else
+        e._mp_owner = pid
+    end
+    if self.cfg then
+        hero_skills.apply_post_insert(e, pid, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[pid])
     end
 end
 

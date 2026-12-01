@@ -220,6 +220,12 @@ function M.load_prefs(lobby)
     if obj.privacy_mask ~= nil then
         lobby.privacy_mask = (obj.privacy_mask == true)
     end
+    if obj.chat_enabled ~= nil then
+        lobby.chat_enabled = (obj.chat_enabled ~= false)
+        if lobby.chat and lobby.chat.set_enabled then
+            lobby.chat:set_enabled(lobby.chat_enabled, true)
+        end
+    end
     if lobby.sakura then
         if type(obj.sakura_token) == "string" and #obj.sakura_token > 0 then
             lobby.sakura:set_token(obj.sakura_token)
@@ -235,6 +241,10 @@ function M.save_prefs(lobby)
         return
     end
     local r = lobby.room or {}
+    local chat_on = (lobby.chat_enabled ~= false)
+    if lobby.chat and lobby.chat.is_enabled then
+        chat_on = lobby.chat:is_enabled()
+    end
     local prefs = {
         sakura_ip_input = lobby.sakura_ip_input or "",
         lan_ip_input = lobby.lan_ip_input or "127.0.0.1",
@@ -267,6 +277,7 @@ function M.save_prefs(lobby)
         hud_mini_y = lobby.overlay and tonumber(lobby.overlay.mini_y) or nil,
         seen_guide = (lobby.seen_guide == true),
         privacy_mask = (lobby.privacy_mask == true),
+        chat_enabled = chat_on,
         sakura_token = (lobby.sakura and type(lobby.sakura.token) == "string") and lobby.sakura.token or "",
         sakura_public_mode = (lobby.sakura and lobby.sakura.public_mode == true) or false,
     }
