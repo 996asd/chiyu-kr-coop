@@ -277,6 +277,13 @@ function coop:prepare_match(local_pid, cfg, reconnect_data)
     local storage = require("storage")
     -- Clear direct storage.slot cache so hero_enhance_mod always reads the synced Co-op slot_snapshot
     storage.slot = nil
+    local compat = require("kr_mp.hooks_sim_compat")
+    if compat and compat.enforce_canonical_60hz then
+        compat.enforce_canonical_60hz(self.hooks, nil)
+    end
+    if compat and compat.guard_hero_enhance_mod then
+        compat.guard_hero_enhance_mod(self.hooks)
+    end
     local ok_hem, hem = pcall(require, "hero_enhance_mod")
     if ok_hem and hem and hem.set_enabled and hem.is_enabled then
         pcall(hem.set_enabled, hem, false)

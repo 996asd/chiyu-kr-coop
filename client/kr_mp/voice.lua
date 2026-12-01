@@ -705,11 +705,20 @@ function voice:update(dt, lobby, coop)
                 self:log("WinMM ready: mic_devs=%d spk_devs=%d", self.in_devs, self.out_devs)
             end
         elseif ev.kind == "status" then
-            if ev.mic_open ~= nil then self.mic_open = ev.mic_open end
-            if ev.spk_open ~= nil then self.spk_open = ev.spk_open end
+            if ev.mic_open ~= nil then
+                self.mic_open = ev.mic_open
+                if ev.mic_open then self._logged_dev_err = nil end
+            end
+            if ev.spk_open ~= nil then
+                self.spk_open = ev.spk_open
+                if ev.spk_open then self._logged_dev_err = nil end
+            end
             if ev.err then
                 self.last_err = ev.err
-                self:log("Audio device status err=%s", tostring(ev.err))
+                if ev.err ~= self._logged_dev_err then
+                    self._logged_dev_err = ev.err
+                    self:log("Audio device status err=%s", tostring(ev.err))
+                end
             end
         elseif ev.kind == "lvl" then
             local norm = math.min(1.0, (tonumber(ev.level) or 0) * 5.0)

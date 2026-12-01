@@ -611,6 +611,19 @@ function M.configure_local_power_bar(coop, game_gui)
         end
     end
 
+    -- Fit any oversized/undersized power button icons & hero portraits already created during game_gui:init
+    local p2 = game_gui.power_2
+    M.fit_power_button_view(p1)
+    M.fit_power_button_view(p2)
+    M.fit_power_button_view(p3)
+    M.fit_power_button_view(pa)
+    M.fit_power_button_view(ps)
+    if type(game_gui.heroes) == "table" then
+        for i = 1, #game_gui.heroes do
+            M.fit_hero_portrait_view(game_gui.heroes[i])
+        end
+    end
+
     if ps then ps.hidden = true end
 
     if my_ult_btn == pa and p3 and pa then
@@ -639,22 +652,105 @@ function M.configure_local_power_bar(coop, game_gui)
     end
 end
 
--- Fit untrimmed undersized hero portraits (e.g. kr6_hero_portraits_silent 76x68 vs standard 144x142 frame)
--- cleanly into the golden HeroPortrait window (x=24/144, y=14/142, w=96/144, h=91/142).
+-- Fit undersized (e.g. kr6_hero_portraits_silent 76x68) and oversized (e.g. KR5/dianyun 280x260) hero
+-- portraits cleanly into the HeroPortrait frame so portraits never shrink off-center or overflow the metal border.
 function M.fit_hero_portrait_view(hp)
     local img = hp and hp.portrait
     local frm = hp and hp.frame
     if not (img and frm and img.size and frm.size and img.pos and img.scale) then return false end
     local fw, fh = frm.size.x or 0, frm.size.y or 0
     local pw, ph = img.size.x or 0, img.size.y or 0
-    if fw > 0 and fh > 0 and pw > 0 and ph > 0 and pw < fw * 0.85 then
+    if not (fw > 0 and fh > 0 and pw > 0 and ph > 0) then return false end
+
+    if pw < fw * 0.85 or ph < fh * 0.85 then
         img.pos.x = fw * (24 / 144)
         img.pos.y = fh * (14 / 142)
         img.scale.x = (fw * (96 / 144)) / pw
         img.scale.y = (fh * (91 / 142)) / ph
         return true
     end
+
+    if pw > fw * 1.04 or ph > fh * 1.04 then
+        local ss = img.image_ss
+        local trim = ss and ss.trim
+        local raw_w = ss and ss.size and ss.size[1] or 0
+        local raw_h = ss and ss.size and ss.size[2] or 0
+        local has_outer_trim = type(trim) == "table" and raw_w > 0 and raw_h > 0
+            and ((trim[1] or 0) + (trim[3] or 0)) >= raw_w * 0.08
+            and ((trim[2] or 0) + (trim[4] or 0)) >= raw_h * 0.06
+        if has_outer_trim then
+            img.pos.x = 0
+            img.pos.y = 0
+            img.scale.x = fw / pw
+            img.scale.y = fh / ph
+        else
+            img.pos.x = fw * (24 / 144)
+            img.pos.y = fh * (14 / 142)
+            img.scale.x = (fw * (96 / 144)) / pw
+            img.scale.y = (fh * (91 / 142)) / ph
+        end
+        return true
+    end
+
+    img.pos.x = 0
+    img.pos.y = 0
+    img.scale.x = 1
+    img.scale.y = 1
     return false
+end
+
+-- Fit oversized PowerButton / HeroUltimateButton icons (e.g. KR5/KR6 160x160 portraits_power_hero_*)
+-- cleanly inside power_button_mask_0001 so the iron gate never lifts upward or exposes icon edges.
+function M.fit_power_button_view(btn)
+    local mask = btn and btn.mask
+    if not (btn and mask and mask.size and btn.size) then return false end
+    local mw, mh = mask.size.x or 0, mask.size.y or 0
+    if not (mw > 0 and mh > 0) then return false end
+
+    local ss = btn.image_ss
+    local iw, ih
+    if ss and type(ss.size) == "table" and (ss.size[1] or 0) > 0 and (ss.size[2] or 0) > 0 then
+        local rs = ss.ref_scale or 1
+        iw = ss.size[1] * rs
+        ih = ss.size[2] * rs
+    else
+        iw = btn.size.x or 0
+        ih = btn.size.y or 0
+    end
+    if not (iw > 0 and ih > 0) then return false end
+
+    local already_fitted = (btn.image_scale and btn.image_scale < 0.99
+        and (btn.size.x or 0) <= mw * 1.04 and (btn.size.y or 0) <= mh * 1.04)
+    if already_fitted or (iw <= mw * 1.04 and ih <= mh * 1.04) then
+        return false
+    end
+
+    local s = math.min((mw * 0.88) / iw, (mh * 0.88) / ih)
+    btn.image_scale = s
+    btn.size.x = mw
+    btn.size.y = mh
+    if btn.anchor then
+        btn.anchor.x = 0
+        btn.anchor.y = mh
+    end
+    local ox = (mw - iw * s) * 0.5
+    local oy = (mh - ih * s) * 0.5
+    if btn.image_offset then
+        btn.image_offset.x = ox
+        btn.image_offset.y = oy
+    else
+        btn.image_offset = { x = ox, y = oy }
+    end
+    local cv = btn.cooldown_view
+    if cv and cv.size and cv.pos then
+        local cw = math.max(1, mw - 18)
+        local ch = math.max(1, mh - 19)
+        cv.size.x = cw
+        cv.size.y = ch
+        cv.pos.x = 9
+        cv.pos.y = 10 + ch
+    end
+    return true
 end
 
 -- Mirrors FL 8.2.0 game_gui.lua:hero_ultimate_assignments() & power_selection.get() so every

@@ -367,7 +367,7 @@ function M.host_start_match(self, is_chain)
         level_mode = self.room.level_mode or 1,
         level_difficulty = self.room.level_difficulty or 2,
         seed = seed,
-        tick_len = TICK_LENGTH or (1 / 60),
+        tick_len = 1 / 60,
         turn_ticks = proto.TURN_TICKS,
         input_delay_turns = delay_turns,
         econ_mode = self.room.econ_mode,

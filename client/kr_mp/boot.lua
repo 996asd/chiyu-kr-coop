@@ -595,6 +595,23 @@ function boot:on_hud_action(action_id, arg)
     if fn then fn(self, arg) end
 end
 
+local function lock_boot_60hz()
+    local prev_draw_fps = DRAW_FPS
+    local prev_param_fps = main and main.params and main.params.fps
+    DRAW_FPS = 60
+    TICK_LENGTH = 1 / 60
+    if main and main.params then
+        main.params.fps = 60
+    end
+    for _, adb_name in ipairs({ "animation_db", "animation_db_5", "klove.animation_db" }) do
+        local adb = package.loaded[adb_name]
+        if type(adb) == "table" then
+            adb.tick_length = TICK_LENGTH
+        end
+    end
+    return prev_draw_fps, prev_param_fps
+end
+
 function boot:init(source)
     if self.initialized then
         return self
@@ -602,17 +619,7 @@ function boot:init(source)
     self.initialized = true
     self.source = source or "unknown"
     self.smoke_mode = (os.getenv("KR_MP_SMOKE_TEST") == "1")
-
-    -- Lock deterministic 60Hz sim tick on Android high-refresh phones (120Hz/144Hz)
-    if proto.is_android() then
-        if DRAW_FPS ~= 60 then
-            DRAW_FPS = 60
-            TICK_LENGTH = 1 / 60
-        end
-        if main and main.params and main.params.fps ~= 60 then
-            main.params.fps = 60
-        end
-    end
+    local prev_draw_fps, prev_param_fps = lock_boot_60hz()
 
     local base = get_base_dir()
     local env_log = os.getenv("KR_MP_LOG_FILE")
@@ -644,6 +651,12 @@ function boot:init(source)
     end
     self:log("=== KR-MP v%s Booting (entry=%s, os=%s, love=%s, FL=%s, hash=%s, font=%s) ===",
         proto.MOD_VERSION, self.source, os_name, lv_str, tostring(KR_FL_VERSION), self.script_hash, fonts.get_path())
+    local p_draw = tonumber(prev_draw_fps)
+    local p_param = tonumber(prev_param_fps)
+    if (p_draw and p_draw ~= 60) or (p_param and p_param ~= 60) then
+        self:log("Normalized non-60Hz FPS to canonical 60Hz (prev DRAW_FPS=%s, params.fps=%s)",
+            tostring(prev_draw_fps), tostring(prev_param_fps))
+    end
     self:log("Base dir: %s | Save dir: %s", base,
         (love.filesystem and love.filesystem.getSaveDirectory and love.filesystem.getSaveDirectory()) or "?")
 

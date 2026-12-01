@@ -112,6 +112,34 @@ for i = 0, NUM_IN - 1 do
     in_bufs[i] = ffi.new("int16_t[?]", FRAME_SAMPLES)
 end
 
+local RETRY_BACKOFF = { 2.0, 5.0, 15.0, 30.0 }
+local mic_retry_at, mic_fail_count, last_mic_err = 0, 0, nil
+local spk_retry_at, spk_fail_count, last_spk_err = 0, 0, nil
+
+local function now_sec()
+    return (ok_timer and ltimer and ltimer.getTime) and ltimer.getTime() or os.clock()
+end
+
+local function record_mic_fail(err_code)
+    mic_fail_count = mic_fail_count + 1
+    local delay = RETRY_BACKOFF[math.min(mic_fail_count, #RETRY_BACKOFF)]
+    mic_retry_at = now_sec() + delay
+    if err_code ~= last_mic_err then
+        last_mic_err = err_code
+        ch_out:push({ kind = "status", mic_open = false, err = err_code })
+    end
+end
+
+local function record_spk_fail(err_code)
+    spk_fail_count = spk_fail_count + 1
+    local delay = RETRY_BACKOFF[math.min(spk_fail_count, #RETRY_BACKOFF)]
+    spk_retry_at = now_sec() + delay
+    if err_code ~= last_spk_err then
+        last_spk_err = err_code
+        ch_out:push({ kind = "status", spk_open = false, err = err_code })
+    end
+end
+
 local function close_mic()
     if not hwi then return end
     winmm.waveInStop(hwi)
@@ -129,7 +157,7 @@ local function open_mic()
     if in_devs <= 0 then
         in_devs = tonumber(winmm.waveInGetNumDevs()) or 0
         if in_devs <= 0 then
-            ch_out:push({ kind = "status", mic_open = false, err = "no_mic" })
+            record_mic_fail("no_mic")
             return false
         end
     end
@@ -137,7 +165,7 @@ local function open_mic()
     local phwi = ffi.new("HWAVEIN[1]")
     local r = winmm.waveInOpen(phwi, WAVE_MAPPER, wfx, 0, 0, 0)
     if r ~= 0 then
-        ch_out:push({ kind = "status", mic_open = false, err = "waveInOpen_" .. tostring(tonumber(r)) })
+        record_mic_fail("waveInOpen_" .. tostring(tonumber(r)))
         return false
     end
     hwi = phwi[0]
@@ -152,9 +180,12 @@ local function open_mic()
     local sr = winmm.waveInStart(hwi)
     if sr ~= 0 then
         close_mic()
-        ch_out:push({ kind = "status", mic_open = false, err = "waveInStart_" .. tostring(tonumber(sr)) })
+        record_mic_fail("waveInStart_" .. tostring(tonumber(sr)))
         return false
     end
+    mic_fail_count = 0
+    mic_retry_at = 0
+    last_mic_err = nil
     ch_out:push({ kind = "status", mic_open = true })
     return true
 end
@@ -191,17 +222,23 @@ local function open_spk()
     if hwo then return true end
     if out_devs <= 0 then
         out_devs = tonumber(winmm.waveOutGetNumDevs()) or 0
-        if out_devs <= 0 then return false end
+        if out_devs <= 0 then
+            record_spk_fail("no_spk")
+            return false
+        end
     end
     local wfx = make_wfx()
     local phwo = ffi.new("HWAVEOUT[1]")
     local r = winmm.waveOutOpen(phwo, WAVE_MAPPER, wfx, 0, 0, 0)
     if r ~= 0 then
-        ch_out:push({ kind = "status", spk_open = false, err = "waveOutOpen_" .. tostring(tonumber(r)) })
+        record_spk_fail("waveOutOpen_" .. tostring(tonumber(r)))
         return false
     end
     hwo = phwo[0]
     for i = 0, NUM_OUT - 1 do out_in_use[i] = false end
+    spk_fail_count = 0
+    spk_retry_at = 0
+    last_spk_err = nil
     ch_out:push({ kind = "status", spk_open = true })
     return true
 end
@@ -213,10 +250,6 @@ local vad_threshold, self_test = 0.018, false
 local vad_hangover, ptt_hangover = 0, 0
 local running = true
 
-local function now_sec()
-    return (ok_timer and ltimer and ltimer.getTime) and ltimer.getTime() or os.clock()
-end
-
 while running do
     while true do
         local cmd = ch_cmd:pop()
@@ -225,6 +258,7 @@ while running do
             running = false
             break
         elseif cmd.kind == "cfg" then
+            local prev_mic, prev_spk, prev_mode = want_mic, want_spk, mode
             want_mic = (cmd.want_mic == true)
             want_spk = (cmd.want_spk == true)
             mode = cmd.mode or mode
@@ -234,6 +268,24 @@ while running do
             peer_volume = tonumber(cmd.peer_volume) or 1.0
             vad_threshold = tonumber(cmd.vad_threshold) or 0.018
             self_test = (cmd.self_test == true)
+            if (want_mic and not prev_mic) or (want_mic and mode ~= prev_mode) then
+                mic_fail_count = 0
+                mic_retry_at = 0
+                last_mic_err = nil
+            elseif not want_mic then
+                mic_fail_count = 0
+                mic_retry_at = 0
+                last_mic_err = nil
+            end
+            if want_spk and not prev_spk then
+                spk_fail_count = 0
+                spk_retry_at = 0
+                last_spk_err = nil
+            elseif not want_spk and not self_test then
+                spk_fail_count = 0
+                spk_retry_at = 0
+                last_spk_err = nil
+            end
         elseif cmd.kind == "rx" and type(cmd.data) == "string" then
             if not peer_muted and (want_spk or self_test) then
                 if #play_q >= 8 then table.remove(play_q, 1) end
@@ -245,13 +297,13 @@ while running do
     if not running then break end
 
     if want_mic then
-        if not hwi then open_mic() end
+        if not hwi and now_sec() >= mic_retry_at then open_mic() end
     elseif hwi then
         close_mic()
     end
 
     if (want_spk or self_test) and (#play_q > 0 or hwo) then
-        if not hwo then open_spk() end
+        if not hwo and now_sec() >= spk_retry_at then open_spk() end
     elseif not want_spk and not self_test and hwo then
         close_spk()
     end

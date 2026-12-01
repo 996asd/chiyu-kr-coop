@@ -481,6 +481,8 @@ local function install_sim_init_hook(hooks, sim, E)
             end
 
             if hooks:is_sync_active() then
+                compat.enforce_canonical_60hz(hooks, store)
+                compat.guard_hero_enhance_mod(hooks)
                 compat.canonicalize_visible_coords(store)
                 compat.reset_dirty_templates(hooks, E)
             end
@@ -506,6 +508,10 @@ local function install_sim_init_hook(hooks, sim, E)
             if not ok then error(err) end
 
             -- Re-attach template & script_utils hooks AFTER orig_init (E:load() creates/reloads E.entities & script_utils)
+            if hooks:is_sync_active() then
+                compat.enforce_canonical_60hz(hooks, store)
+                compat.guard_hero_enhance_mod(hooks)
+            end
             compat.wrap_medical_kit(hooks, E)
             compat.wrap_g5_reinforcements(hooks, E)
             compat.wrap_reinf_drag_script_utils(hooks)
@@ -796,6 +802,17 @@ function M.install_game(hooks, g)
             return orig_game_update(self_g, dt)
         end
     end)
+
+    if type(g.debug_keypressed) == "function" then
+        hooks.wrap_once(g, "debug_keypressed", "game_core", function(orig_dbg_key)
+            return function(self_g, key, isrepeat)
+                if hooks:is_sync_active() then
+                    return false
+                end
+                return orig_dbg_key(self_g, key, isrepeat)
+            end
+        end)
+    end
 
     hooks.wrap_once(g, "destroy", "game_core", function(orig_game_destroy)
         return function(self_g, ...)

@@ -218,9 +218,14 @@ local function wrap_ui_info_query(hooks, tbl, method_name)
                 local restores = hooks._ui_info_restores
                 hooks._ui_info_restores = prev_restores
                 if restores then
-                    for b, saved in hooks.orig_pairs(restores) do
-                        b.damage_min = saved.min
-                        b.damage_max = saved.max
+                    for tbl_ref, saved in hooks.orig_pairs(restores) do
+                        if saved.kind == "bullet" then
+                            tbl_ref.damage_min = saved.min
+                            tbl_ref.damage_max = saved.max
+                            tbl_ref.damage_factor = saved.df
+                        elseif saved.kind == "unit" then
+                            tbl_ref.damage_factor = saved.df
+                        end
                     end
                 end
             end
@@ -238,13 +243,23 @@ local function install_local_ui_isolation(hooks, game_gui)
         hooks.wrap_once(E, "get_template", "info_tpl_guard", function(orig_gt)
             return function(self_e, name)
                 local tpl = orig_gt(self_e, name)
-                if hooks.in_ui_info_query > 0 and tpl and type(tpl.bullet) == "table" then
+                if hooks.in_ui_info_query > 0 and tpl then
                     local restores = hooks._ui_info_restores
-                    if restores and restores[tpl.bullet] == nil then
-                        restores[tpl.bullet] = {
-                            min = tpl.bullet.damage_min,
-                            max = tpl.bullet.damage_max,
-                        }
+                    if restores then
+                        if type(tpl.bullet) == "table" and restores[tpl.bullet] == nil then
+                            restores[tpl.bullet] = {
+                                kind = "bullet",
+                                min = tpl.bullet.damage_min,
+                                max = tpl.bullet.damage_max,
+                                df = tpl.bullet.damage_factor,
+                            }
+                        end
+                        if type(tpl.unit) == "table" and restores[tpl.unit] == nil then
+                            restores[tpl.unit] = {
+                                kind = "unit",
+                                df = tpl.unit.damage_factor,
+                            }
+                        end
                     end
                 end
                 return tpl
@@ -476,11 +491,46 @@ local function install_drag_guards(hooks, game_gui)
     end)
 end
 
+local function install_hud_visual_guards(hooks)
+    local loadout = require("kr_mp.coop_loadout")
+    if HeroPortrait and type(HeroPortrait.update) == "function" then
+        hooks.wrap_once(HeroPortrait, "update", "hud_fit", function(orig_hp_upd)
+            return function(self_hp, dt, ...)
+                local prev_name = self_hp and self_hp.portrait_image_name
+                local r = orig_hp_upd(self_hp, dt, ...)
+                if self_hp and self_hp.portrait_image_name ~= prev_name then
+                    loadout.fit_hero_portrait_view(self_hp)
+                end
+                return r
+            end
+        end)
+    end
+    if PowerButton and type(PowerButton.initialize) == "function" then
+        hooks.wrap_once(PowerButton, "initialize", "hud_fit", function(orig_pb_init)
+            return function(self_pb, ...)
+                local r = orig_pb_init(self_pb, ...)
+                loadout.fit_power_button_view(self_pb)
+                return r
+            end
+        end)
+    end
+    if HeroUltimateButton and type(HeroUltimateButton.initialize) == "function" then
+        hooks.wrap_once(HeroUltimateButton, "initialize", "hud_fit", function(orig_hu_init)
+            return function(self_hu, ...)
+                local r = orig_hu_init(self_hu, ...)
+                loadout.fit_power_button_view(self_hu)
+                return r
+            end
+        end)
+    end
+end
+
 function M.install(hooks, game_gui)
     install_sim_field_guards(hooks, game_gui)
     install_local_ui_isolation(hooks, game_gui)
     install_coop_menu_guards(hooks, game_gui)
     install_drag_guards(hooks, game_gui)
+    install_hud_visual_guards(hooks)
 end
 
 return M

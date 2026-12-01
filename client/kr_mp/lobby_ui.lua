@@ -588,6 +588,7 @@ function MSG_HANDLERS.HELLO(self, msg)
         return
     end
     if not validate_direct_guest_compat(self, msg, true) then
+        self.transport:drop_peer_socket("hello_compat_mismatch", true)
         return
     end
     accept_direct_guest_into_room(self, msg, false)
@@ -676,6 +677,14 @@ end
 
 function MSG_HANDLERS.START_MATCH(self, msg)
     if not msg.cfg then return end
+    local req_tl = tonumber(msg.cfg.tick_len)
+    if req_tl and math.abs(req_tl - (1 / 60)) > 1e-4 then
+        self.boot:log("[LOBBY] Host START_MATCH had non-60Hz tick_len=%.6f; forcing canonical 60Hz!", req_tl)
+        msg.cfg.tick_len = 1 / 60
+        if self.overlay then
+            self.overlay:show_toast("检测到房主帧率步长异常，已自动锁定 60Hz 同步！", 3.5)
+        end
+    end
     self._pending_chain_stage = nil
     if self.room then
         if tonumber(msg.cfg.level_idx) then

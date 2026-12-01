@@ -39,6 +39,7 @@ local orig_pairs = pairs
 local orig_next = next
 local orig_coroutine_create = coroutine.create
 local wrapped_registry = setmetatable({}, { __mode = "k" })
+local wrapped_fn_tags = setmetatable({}, { __mode = "k" })
 
 local hooks = {
     LOCAL_ID_BASE = LOCAL_ID_BASE,
@@ -108,22 +109,39 @@ function hooks.is_isolated_main_script_entity(e)
     return false
 end
 
--- Idempotent hook registration backed by a weak-keyed table (zero `_kr_mp_*_wrapped` pollution on engine tables).
+-- Self-healing idempotent hook registration backed by weak-keyed tables (zero `_kr_mp_*_wrapped` pollution).
+-- Tracks active wrapper chains on function identities so if external FL 8.2.0 code (e.g. hero_enhance_mod:restore_runtime_originals)
+-- overwrites tbl[key] back to an unwrapped function, subsequent wrap_once calls automatically detect the clobber and re-wrap cleanly.
 function hooks.wrap_once(tbl, key, tag, builder)
     if type(tbl) ~= "table" then return false end
     local orig = tbl[key]
     if type(orig) ~= "function" then return false end
+    local reg_key = tostring(tag or "default") .. ":" .. tostring(key)
+    local orig_tags = wrapped_fn_tags[orig]
+    if orig_tags and orig_tags[reg_key] then
+        return false
+    end
     local rec = wrapped_registry[tbl]
     if not rec then
         rec = {}
         wrapped_registry[tbl] = rec
     end
-    local reg_key = tostring(tag or "default") .. ":" .. tostring(key)
-    if rec[reg_key] then return false end
-    rec[reg_key] = true
+    if rec[reg_key] == orig then
+        return false
+    end
     local wrapped = builder(orig)
     if type(wrapped) == "function" then
+        local new_tags = { [reg_key] = true }
+        if orig_tags then
+            for k in orig_pairs(orig_tags) do
+                new_tags[k] = true
+            end
+        end
+        wrapped_fn_tags[wrapped] = new_tags
+        rec[reg_key] = wrapped
         tbl[key] = wrapped
+    else
+        rec[reg_key] = orig
     end
     return true
 end

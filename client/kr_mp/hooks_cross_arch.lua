@@ -125,13 +125,16 @@ local function install_utils_xarch_guards(hooks, U, P_fallback)
         hooks.wrap_once(U, "find_foremost_enemy", "det_xarch_ffe", function(orig_ffe)
             return function(...)
                 local first, enemies, ppos = orig_ffe(...)
-                if hooks:is_sync_active() and type(enemies) == "table" and #enemies > 1 then
+                if hooks:is_sync_active() and type(enemies) == "table" and #enemies > 1
+                    and enemies[1] and (enemies[1].nav_path ~= nil or enemies[1].__ffe_ntg ~= nil) then
                     local P = P_fallback or package.loaded["path_db"]
-                    for i = 1, #enemies do
-                        local e = enemies[i]
-                        if e and e.__ffe_ntg == nil and e.nav_path and P and P.nodes_to_goal then
-                            local np = e.nav_path
-                            e.__ffe_ntg = P:nodes_to_goal(np.pi, np.spi, np.ni)
+                    if P and P.nodes_to_goal then
+                        for i = 1, #enemies do
+                            local e = enemies[i]
+                            if e and e.nav_path then
+                                local np = e.nav_path
+                                e.__ffe_ntg = P:nodes_to_goal(np.pi, np.spi, np.ni)
+                            end
                         end
                     end
                     table.sort(enemies, cmp_ffe_det)

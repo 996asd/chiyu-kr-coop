@@ -652,7 +652,112 @@ end
 
 local cross_arch = require("kr_mp.hooks_cross_arch")
 
+local ANIM_DB_MODULES = { "animation_db", "animation_db_5", "klove.animation_db" }
+
+-- Enforce canonical 60Hz (TICK_LENGTH = 1/60) across globals, store, animation DBs, and FL 8.2.0 adaptive_fps.
+-- Prevents 30Hz/120Hz/144Hz desktop settings or Android adaptive FPS from desynchronizing sim ticks.
+local function enforce_canonical_60hz(hooks, store)
+    local canon_tl = 1 / 60
+    DRAW_FPS = 60
+    TICK_LENGTH = canon_tl
+    if main and main.params then
+        main.params.fps = 60
+    end
+    if type(store) == "table" then
+        store.tick_length = canon_tl
+    end
+    for i = 1, #ANIM_DB_MODULES do
+        local adb = package.loaded[ANIM_DB_MODULES[i]]
+        if type(adb) == "table" then
+            adb.tick_length = canon_tl
+        end
+    end
+    local afps = package.loaded["dove_modules.perf.adaptive_fps"]
+    if type(afps) == "table" and hooks and hooks.wrap_once then
+        if type(afps.set_fps) == "function" then
+            hooks.wrap_once(afps, "set_fps", "det_60hz", function(orig_set)
+                return function(self_a, fps, ...)
+                    if hooks:is_sync_active() then
+                        fps = 60
+                    end
+                    return orig_set(self_a, fps, ...)
+                end
+            end)
+        end
+        if type(afps.set_scene) == "function" then
+            hooks.wrap_once(afps, "set_scene", "det_60hz", function(orig_sc)
+                return function(self_a, scene, ...)
+                    local res = orig_sc(self_a, scene, ...)
+                    if hooks:is_sync_active() then
+                        DRAW_FPS = 60
+                        TICK_LENGTH = canon_tl
+                        if type(scene) == "table" and type(scene.store) == "table" then
+                            scene.store.tick_length = canon_tl
+                        end
+                    end
+                    return res
+                end
+            end)
+        end
+        if type(afps.update) == "function" then
+            hooks.wrap_once(afps, "update", "det_60hz", function(orig_upd)
+                return function(self_a, dt, ...)
+                    if hooks:is_sync_active() then
+                        return dt
+                    end
+                    return orig_upd(self_a, dt, ...)
+                end
+            end)
+        end
+    end
+end
+
+-- Guard FL 8.2.0's hero_enhance_mod so Co-op never loads UH overrides AND its restore_runtime_originals()
+-- never leaves utils.find_foremost_enemy / find_nearest_enemy or script_utils stripped of KR-MP wrappers.
+local function guard_hero_enhance_mod(hooks)
+    if not (hooks and hooks.wrap_once) then return end
+    local hem = package.loaded["hero_enhance_mod"]
+    if type(hem) ~= "table" then
+        local ok_h, loaded = pcall(require, "hero_enhance_mod")
+        if ok_h and type(loaded) == "table" then
+            hem = loaded
+        end
+    end
+    if type(hem) ~= "table" then return end
+
+    if type(hem.is_enabled) == "function" then
+        hooks.wrap_once(hem, "is_enabled", "det_hem_guard", function(orig_en)
+            return function(self_h, ...)
+                if hooks:is_sync_active() then
+                    return false
+                end
+                return orig_en(self_h, ...)
+            end
+        end)
+    end
+
+    if type(hem.restore_runtime_originals) == "function" then
+        hooks.wrap_once(hem, "restore_runtime_originals", "det_hem_guard", function(orig_restore)
+            return function(self_h, ...)
+                local res = orig_restore(self_h, ...)
+                if hooks:is_sync_active() or hooks.installed_sim then
+                    wrap_reinf_drag_script_utils(hooks)
+                    cross_arch.install(hooks)
+                    local perf = package.loaded["kr_mp.hooks_perf"]
+                    local S_sys = package.loaded["systems"]
+                    if perf and perf.install_sim and S_sys then
+                        perf.install_sim(hooks, S_sys)
+                    end
+                end
+                return res
+            end
+        end)
+    end
+end
+
 M.canonicalize_visible_coords = canonicalize_visible_coords
+M.enforce_canonical_60hz = enforce_canonical_60hz
+M.guard_hero_enhance_mod = guard_hero_enhance_mod
 M.snapshot_clean_templates = snapshot_clean_templates
 M.reset_dirty_templates = reset_dirty_templates
 M.wrap_render_system = wrap_render_system
