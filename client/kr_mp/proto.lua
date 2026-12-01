@@ -3,7 +3,7 @@
 local bit = require("bit")
 
 local proto = {
-    MOD_VERSION = "2.5.8",
+    MOD_VERSION = "2.5.9",
     PROTOCOL_VER = 3,
     DEFAULT_TCP_PORT = 17777,
     LAN_DISCOVERY_PORT = 17778,
@@ -14,9 +14,19 @@ local proto = {
     _script_hash = nil,
 }
 
+function proto.get_os_name()
+    if love and love.system and love.system.getOS then
+        local ok, os_name = pcall(love.system.getOS)
+        if ok and type(os_name) == "string" and #os_name > 0 then
+            return os_name
+        end
+    end
+    return (IS_ANDROID == true) and "Android" or "Windows"
+end
+
 function proto.is_android()
     if IS_ANDROID == true then return true end
-    return (love and love.system and love.system.getOS and love.system.getOS() == "Android") == true
+    return proto.get_os_name() == "Android"
 end
 
 function proto.is_love11_plus()

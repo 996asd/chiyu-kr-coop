@@ -823,13 +823,15 @@ end
 
 -- 7. Exact same-tick AABB pre-filter for non-SSO range searches (zero 1-tick lag, zero GC via pooled buffers)
 function M.wrap_entities_aabb_swap(hooks, tbl, fn_names, tag, getter, has_prediction_arg)
+    local is_enemy_swap = (tag == "perf_u_enemy")
     for i = 1, #fn_names do
         local fn_name = fn_names[i]
         if type(tbl[fn_name]) == "function" then
             hooks.wrap_once(tbl, fn_name, tag, function(orig_fn)
                 return function(entities, origin, min_range, max_range, a5, ...)
                     local st = hooks.active_store
-                    if st and entities == st.entities and st._kr_mp_perf_ready then
+                    if st and entities == st.entities and st._kr_mp_perf_ready
+                        and not (is_enemy_swap and hooks.is_possession_context and hooks.is_possession_context(st)) then
                         local compact = getter(st)
                         if compact then
                             local use_aabb = type(origin) == "table" and origin.x and origin.y
@@ -874,6 +876,49 @@ function M.wrap_entities_aabb_swap(hooks, tbl, fn_names, tag, getter, has_predic
                 end
             end)
         end
+    end
+end
+
+function M.install_possession_hooks(hooks, perf)
+    local PS = package.loaded["possession_skill"]
+    if type(PS) ~= "table" then return end
+
+    if type(PS.convert_enemy) == "function" then
+        hooks.wrap_once(PS, "convert_enemy", "perf_poss", function(orig_conv)
+            return function(entity, permanent)
+                local ok = orig_conv(entity, permanent)
+                if ok and perf and perf.sync_entity_faction then
+                    perf.sync_entity_faction(hooks.active_store, entity)
+                end
+                return ok
+            end
+        end)
+    end
+
+    if type(PS.restore_enemy) == "function" then
+        hooks.wrap_once(PS, "restore_enemy", "perf_poss", function(orig_rest)
+            return function(entity, store)
+                local res = orig_rest(entity, store)
+                if perf and perf.sync_entity_faction then
+                    perf.sync_entity_faction(store or hooks.active_store, entity)
+                end
+                return res
+            end
+        end)
+    end
+
+    if type(PS.install) == "function" then
+        hooks.wrap_once(PS, "install", "perf_poss", function(orig_inst)
+            return function(...)
+                local res = orig_inst(...)
+                if hooks and hooks.refresh_runtime_hooks then
+                    hooks:refresh_runtime_hooks()
+                elseif perf and perf.install_util_hooks then
+                    perf.install_util_hooks(hooks)
+                end
+                return res
+            end
+        end)
     end
 end
 

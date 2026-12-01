@@ -459,7 +459,7 @@ function diagnostics:build_report(reason, extra)
     local ls = extra.lockstep or (b and b.lockstep)
     local tr = b and b.transport
 
-    local os_name = (love and love.system and love.system.getOS and love.system.getOS()) or "unknown"
+    local os_name = proto.get_os_name()
     local lv_str = "?"
     if love and love.getVersion then
         local maj, min, rev = love.getVersion()
@@ -499,6 +499,8 @@ function diagnostics:build_report(reason, extra)
             delay_turns = (ls and ls.input_delay_turns) or 2,
             hot_resumes = (ls and ls.hot_resume_count) or 0,
             cold_reconnects = (ls and ls.cold_reconnect_count) or 0,
+            peer_mod_ver = (b and b.lobby and b.lobby.peer_mod_ver) or nil,
+            peer_os = (b and b.lobby and b.lobby.peer_os) or nil,
         },
         logs = safe_logs,
     }
@@ -579,6 +581,11 @@ function diagnostics:build_clipboard_summary(report, saved_path)
     }
     if integ.modified and #integ.modified > 0 then
         lines[#lines + 1] = "本地改动文件：" .. table.concat(integ.modified, ", ")
+    end
+    local net = report.network
+    if type(net) == "table" and (net.peer_mod_ver or net.peer_os) then
+        lines[#lines + 1] = string.format("队友环境：v%s (%s)",
+            tostring(net.peer_mod_ver or "?"), tostring(net.peer_os or "?"))
     end
     if m then
         lines[#lines + 1] = string.format("对局：%dP | 关卡 %s | 难度 %d | 英雄 %s & %s | 帧 %d (校验√%d)",

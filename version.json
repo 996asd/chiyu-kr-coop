@@ -1,9 +1,9 @@
 {
-  "version": "2.5.8",
+  "version": "2.5.9",
   "protocol": 3,
   "fl_version": "8.2.0",
   "released_at": "2026-12-01",
-  "notes": "v2.5.8 确定性同步与 2P 界面全面修复（零协议破坏，PC/安卓无缝热更）：1)【全平台强制锁定 60Hz 确定性步长】拦截 PC 端 30/120/144Hz 帧率设置、游戏内自适应帧率及联机 START_MATCH 异常 tick_len，彻底根治开局 60 帧秒不同步；2)【hooks.wrap_once 自愈 + 英雄增强模组隔离】联机时禁用单机英雄增强并拦截 restore_runtime_originals() 覆写，自动重挂 utils 与 script_utils 确定性包装器；3)【KR6 utils_6 寻敌与联机调试热键防护】修复 find_foremost_enemy 陈旧 __ffe_ntg 缓存与非敌方单位误排，联机中禁用单机调试热键，扩展图鉴查询防污染守卫；4)【左下角 2P 英雄头像与大招铁闸适配】自动缩放 KR5/KR6 异形头像与 160x160 大招图标并精准对齐铁闸锚点，修复头像溢出与 3 号大招槽抬起露红剑；5)【语音设备无麦日志防刷屏】为 WinMM 麦克风/扬声器打开失败增加 2s->5s->15s->30s 指数退避与同错误去重日志。",
+  "notes": "v2.5.9 联机多局同步稳定性重大修复（零协议破坏，PC/安卓无缝热更）：1)【彻底根治单机后进联机/多局 utils_5 孤儿分裂不同步】启动即在 E:load 内外双层挂钩并保活干净工具单例，叠加弱表历史实例全覆盖加壳，根治先玩单机再进联机时 game_scripts-45h 英雄与召唤物（露西娜/阿斯拉/坦克等）寻敌分叉；2)【根治跨局模块单例属性叠乘不同步】首次 E:load 自动拍下 scripts_123.dove43_config（瘟疫医院/狙击塔等 5 座塔）与 balance/balance.towers 出厂纯净快照，每局联机前原地递归还原，杜绝跨局血量与伤害叠乘；3)【附身技能与剩余排序确定性补全】同步 possession_skill 附身/还原时的 hooks_perf 实体分桶并隔离附身上下文寻敌，补齐 utils_lh 强敌/末敌与附身寻敌的 e.id 平局决胜；4)【联机握手对端版本/系统遥测与版本差异提示】直连与公网握手记录队友补丁版本与系统平台并写入报错黑匣子，双方版本不同时弹出非阻塞更新提示。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "9E96CCFD039870189AC5CC7297DABDA6553112175E8DAC1B3CDBFA5D407A736E",

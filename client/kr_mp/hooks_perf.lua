@@ -67,9 +67,8 @@ local function insert_sorted_unique(arr, e)
     return true
 end
 
-local function remove_from_bucket(by_key, key, e)
-    local list = by_key and by_key[key]
-    if not list then return end
+local function remove_entity_from_list(list, e)
+    if not list then return 0 end
     local n = #list
     local w = 0
     for i = 1, n do
@@ -82,7 +81,13 @@ local function remove_from_bucket(by_key, key, e)
     for i = w + 1, n do
         list[i] = nil
     end
-    if w == 0 then
+    return w
+end
+
+local function remove_from_bucket(by_key, key, e)
+    local list = by_key and by_key[key]
+    if not list then return end
+    if remove_entity_from_list(list, e) == 0 then
         by_key[key] = nil
     end
 end
@@ -281,6 +286,32 @@ function M.on_remove(store, e)
     if eid ~= nil and masks then masks[eid] = nil end
 end
 
+function M.sync_entity_faction(store, e)
+    if not (store and store._kr_mp_perf_ready and e and not e._kr_mp_local) then return end
+    local eid = e.id
+    if eid == nil or store.entities[eid] ~= e then return end
+    local masks = store._kr_mp_masks
+    local mask = (masks and masks[eid]) or 0
+    if e.enemy ~= nil then
+        if band(mask, BIT_ENEMY) == 0 then
+            insert_sorted_unique(store._kr_mp_enemies, e)
+            mask = bor(mask, BIT_ENEMY)
+        end
+    elseif band(mask, BIT_ENEMY) ~= 0 then
+        remove_entity_from_list(store._kr_mp_enemies, e)
+        mask = band(mask, bit.bnot(BIT_ENEMY))
+    end
+    if (e.enemy ~= nil or e.soldier ~= nil) and band(mask, BIT_UNIT) == 0 then
+        insert_sorted_unique(store._kr_mp_units, e)
+        mask = bor(mask, BIT_UNIT)
+    end
+    if is_alive_candidate(e) and band(mask, BIT_ALIVE) == 0 then
+        insert_sorted_unique(store._kr_mp_alive_cands, e)
+        mask = bor(mask, BIT_ALIVE)
+    end
+    if masks then masks[eid] = mask end
+end
+
 function M.get_target_modifiers(store, target_id)
     if not store or not store._kr_mp_perf_ready or target_id == nil then
         return nil
@@ -357,45 +388,20 @@ function M.get_source_auras(store, source_id)
     return list
 end
 
-function M.get_live_enemies(store)
+local function get_compacted_array(store, arr_key, dirty_key)
     if not store or not store._kr_mp_perf_ready then return nil end
-    local arr = store._kr_mp_enemies
-    if store._kr_mp_enemies_dirty then
+    local arr = store[arr_key]
+    if store[dirty_key] then
         compact_entity_array(arr, store.entities)
-        store._kr_mp_enemies_dirty = false
+        store[dirty_key] = false
     end
     return arr
 end
 
-function M.get_live_units(store)
-    if not store or not store._kr_mp_perf_ready then return nil end
-    local arr = store._kr_mp_units
-    if store._kr_mp_units_dirty then
-        compact_entity_array(arr, store.entities)
-        store._kr_mp_units_dirty = false
-    end
-    return arr
-end
-
-function M.get_live_towers(store)
-    if not store or not store._kr_mp_perf_ready then return nil end
-    local arr = store._kr_mp_towers
-    if store._kr_mp_towers_dirty then
-        compact_entity_array(arr, store.entities)
-        store._kr_mp_towers_dirty = false
-    end
-    return arr
-end
-
-function M.get_alive_cands(store)
-    if not store or not store._kr_mp_perf_ready then return nil end
-    local arr = store._kr_mp_alive_cands
-    if store._kr_mp_alive_dirty then
-        compact_entity_array(arr, store.entities)
-        store._kr_mp_alive_dirty = false
-    end
-    return arr
-end
+function M.get_live_enemies(store) return get_compacted_array(store, "_kr_mp_enemies", "_kr_mp_enemies_dirty") end
+function M.get_live_units(store) return get_compacted_array(store, "_kr_mp_units", "_kr_mp_units_dirty") end
+function M.get_live_towers(store) return get_compacted_array(store, "_kr_mp_towers", "_kr_mp_towers_dirty") end
+function M.get_alive_cands(store) return get_compacted_array(store, "_kr_mp_alive_cands", "_kr_mp_alive_dirty") end
 
 local function resync_tween_bucket(store, entity_ids)
     local arr = store._kr_mp_comp.tween
@@ -563,9 +569,6 @@ local function install_mod_lifecycle_fastpath(hooks, S_sys)
 end
 
 -- 3. O(1) modifier queries + compact enemy/unit/tower/health search fast-paths across all FL 8.2.0 utils* modules
-local ALL_UTILS_MODS = {
-    "utils", "utils_123", "utils_4", "utils_5", "utils_57", "utils_6", "utils_pld", "utils_v",
-}
 local NON_SSO_UTILS_SET = {
     utils = true,
     utils_123 = true,
@@ -574,13 +577,15 @@ local NON_SSO_UTILS_SET = {
 }
 
 local function wrap_entities_swap(hooks, tbl, fn_names, tag, getter)
+    local is_enemy_swap = (tag == "perf_u_enemy")
     for i = 1, #fn_names do
         local fn_name = fn_names[i]
         if type(tbl[fn_name]) == "function" then
             hooks.wrap_once(tbl, fn_name, tag, function(orig_fn)
                 return function(entities, ...)
                     local st = hooks.active_store
-                    if st and entities == st.entities and st._kr_mp_perf_ready then
+                    if st and entities == st.entities and st._kr_mp_perf_ready
+                        and not (is_enemy_swap and hooks.is_possession_context and hooks.is_possession_context(st)) then
                         local compact = getter(st)
                         if compact then
                             return orig_fn(compact, ...)
@@ -913,45 +918,67 @@ local function wrap_level_utils_module(hooks, LU, mode)
 end
 
 function M.install_core(hooks)
+    hooks.perf_ref = M
+    if hooks.register_runtime_refresher then
+        hooks:register_runtime_refresher("perf_utils", M.install_util_hooks)
+    end
     perf_sys.install_table_filter_fastpath(hooks)
     local fast_dc = perf_sys.make_fast_deepclone(hooks.orig_pairs)
     M.fast_deepclone = fast_dc
     perf_sys.install_entity_db_clone_accel(hooks, M, fast_dc)
 end
 
+local seen_utils = setmetatable({}, { __mode = "k" })
+local seen_script_utils = setmetatable({}, { __mode = "k" })
+local seen_utils_lh = setmetatable({}, { __mode = "k" })
+local seen_level_utils = setmetatable({}, { __mode = "k" })
+local LEVEL_UTILS_MODES = {
+    level_utils = "kr1234",
+    level_utils_5 = "kr5",
+    level_utils_57 = "kr57_6",
+    level_utils_6 = "kr57_6",
+}
+
+function M.install_util_hooks(hooks)
+    hooks.perf_ref = M
+    if hooks.register_runtime_refresher then
+        hooks:register_runtime_refresher("perf_utils", M.install_util_hooks)
+    end
+    local orig_pairs = hooks.orig_pairs
+    local util_names = hooks.FL_UTILS_MODULES or {}
+    for i = 1, #util_names do
+        local uname = util_names[i]
+        local U = package.loaded[uname]
+        if type(U) == "table" then seen_utils[U] = uname end
+    end
+    for U, uname in orig_pairs(seen_utils) do wrap_utils_module(hooks, uname, U) end
+
+    local ULH = package.loaded["utils_lh"]
+    if type(ULH) == "table" then seen_utils_lh[ULH] = true end
+    for ulh_tbl in orig_pairs(seen_utils_lh) do
+        wrap_entities_swap(hooks, ulh_tbl, { "find_first_enemy" }, "perf_u_enemy", M.get_live_enemies)
+    end
+
+    for mod_name, mod_tbl in orig_pairs(package.loaded) do
+        if type(mod_name) == "string" and type(mod_tbl) == "table" and mod_name:find("^script_utils") then
+            seen_script_utils[mod_tbl] = true
+        end
+    end
+    for su_tbl in orig_pairs(seen_script_utils) do wrap_script_utils_module(hooks, su_tbl) end
+
+    for lu_name, mode in orig_pairs(LEVEL_UTILS_MODES) do
+        local LU = package.loaded[lu_name]
+        if type(LU) == "table" then seen_level_utils[LU] = mode end
+    end
+    for lu_tbl, mode in orig_pairs(seen_level_utils) do wrap_level_utils_module(hooks, lu_tbl, mode) end
+
+    perf_sys.install_possession_hooks(hooks, M)
+end
+
 function M.install_sim(hooks, S_sys)
     install_mod_lifecycle_fastpath(hooks, S_sys)
     perf_sys.install_sim_systems(hooks, S_sys, M)
-
-    for _, uname in ipairs(ALL_UTILS_MODS) do
-        local U = package.loaded[uname]
-        if type(U) == "table" then
-            wrap_utils_module(hooks, uname, U)
-        end
-    end
-    local ULH = package.loaded["utils_lh"]
-    if type(ULH) == "table" then
-        wrap_entities_swap(hooks, ULH, { "find_first_enemy" }, "perf_u_enemy", M.get_live_enemies)
-    end
-    for mod_name, mod_tbl in hooks.orig_pairs(package.loaded) do
-        if type(mod_name) == "string" and type(mod_tbl) == "table" then
-            if mod_name:find("^script_utils") then
-                wrap_script_utils_module(hooks, mod_tbl)
-            end
-        end
-    end
-    if type(package.loaded["level_utils"]) == "table" then
-        wrap_level_utils_module(hooks, package.loaded["level_utils"], "kr1234")
-    end
-    if type(package.loaded["level_utils_5"]) == "table" then
-        wrap_level_utils_module(hooks, package.loaded["level_utils_5"], "kr5")
-    end
-    if type(package.loaded["level_utils_57"]) == "table" then
-        wrap_level_utils_module(hooks, package.loaded["level_utils_57"], "kr57_6")
-    end
-    if type(package.loaded["level_utils_6"]) == "table" then
-        wrap_level_utils_module(hooks, package.loaded["level_utils_6"], "kr57_6")
-    end
+    M.install_util_hooks(hooks)
 end
 
 return M

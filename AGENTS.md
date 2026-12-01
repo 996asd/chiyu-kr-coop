@@ -49,7 +49,8 @@ kr-mp-mod/
 │       ├── hooks_determinism.lua # 确定性 pairs/filter/协程、SSO 空间网格、双 ID 空间、A*缓存绕过、跳过漫画、存档快照
 │       ├── hooks_perf.lua      # 确定性 O(1) 仿真索引（modifier/光环/活怪/单位/塔/紧凑组件桶、全量 utils*/script_utils*/LU 加速）
 │       ├── hooks_perf_sys.lua  # 热系统与底层加速（零 GC SSO 网格池、sys.render/tween/sso 直扫、动画帧名缓存、AABB 预过滤、快速浅克隆）
-│       ├── hooks_sim_compat.lua  # FL 8.2.0 兼容垫片（模板快照还原/视觉渲染隔离/医疗包/G5援军拖拽/战桌快退与 Timer 防护）
+│       ├── hooks_fl_env.lua      # FL 8.2.0 确定性环境守卫（60Hz锁频/模板与单例快照还原/hero_enhance_mod与E:load双层防孤儿守卫）
+│       ├── hooks_sim_compat.lua  # FL 8.2.0 战斗兼容垫片（视觉渲染隔离/医疗包/G5援军与全代援军拖拽/换塔防重叠/战桌快退与 Timer 防护）
 │       ├── hooks_cross_arch.lua  # 跨架构确定性护栏（Windows x86_64 <-> Android ARM64 1-ULP 预判、纯 IEEE-754 移动与排序平局决胜）
 │       ├── hooks_sim.lua         # sim.init/update/do_tick 锁步驱动、main_script 隔离排序、game 生命周期
 │       ├── hooks_gui_actions.lua # 战斗操作拦截（技能/英雄/援军拖拽/表驱动塔菜单升级/换塔/打点/出怪/快捷键）

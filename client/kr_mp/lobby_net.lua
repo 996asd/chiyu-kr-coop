@@ -28,6 +28,8 @@ function M.exit_dead_online_room(self, reason_toast)
     self.peer_connected = false
     self.peer_ready = false
     self.local_ready = false
+    self.peer_mod_ver = nil
+    self.peer_os = nil
     self.online_room_code = nil
     self.online_token = nil
     self.view = "home"
@@ -82,6 +84,8 @@ function M.host_lan_room(self)
     self.peer_ready = false
     self.local_ready = true
     self.peer_name = "等待 2P 加入..."
+    self.peer_mod_ver = nil
+    self.peer_os = nil
     self.view = "room"
     self.sub_modal = nil
     self.direct_auto_retry = nil
@@ -140,6 +144,7 @@ function M.on_lan_connected(self, target_ip, target_port)
             pid = 2,
             proto = proto.PROTOCOL_VER,
             mod_ver = proto.MOD_VERSION,
+            os = proto.get_os_name(),
             fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
             script_hash = proto.compute_script_hash(),
             tick_len = TICK_LENGTH or (1 / 60),
@@ -169,6 +174,7 @@ function M.on_lan_connected(self, target_ip, target_port)
         t = "HELLO",
         proto = proto.PROTOCOL_VER,
         mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
         fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
         script_hash = proto.compute_script_hash(),
         tick_len = TICK_LENGTH or (1 / 60),
@@ -248,6 +254,7 @@ function M.on_online_connected(self)
         t = "HELLO",
         proto = proto.PROTOCOL_VER,
         mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
         fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
         script_hash = proto.compute_script_hash(),
         tick_len = TICK_LENGTH or (1 / 60),
@@ -330,6 +337,7 @@ function M.send_create_online_room(self, password, is_public)
         room = self.room,
         proto = proto.PROTOCOL_VER,
         mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
         fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
         script_hash = proto.compute_script_hash(),
         tick_len = TICK_LENGTH or (1 / 60),
@@ -353,6 +361,7 @@ function M.send_join_online_room(self, clean_code, password)
         password = (password ~= nil) and password or self.pw_input or "",
         proto = proto.PROTOCOL_VER,
         mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
         fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
         script_hash = proto.compute_script_hash(),
         tick_len = TICK_LENGTH or (1 / 60),
@@ -389,6 +398,7 @@ function M.send_reconnect_online(self, sess, silent)
         token = sess.token,
         proto = proto.PROTOCOL_VER,
         mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
         fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
         script_hash = proto.compute_script_hash(),
         tick_len = TICK_LENGTH or (1 / 60),
@@ -434,6 +444,8 @@ function M.leave_room(self)
     self.peer_connected = false
     self.peer_ready = false
     self.local_ready = false
+    self.peer_mod_ver = nil
+    self.peer_os = nil
     self.online_room_code = nil
     self.online_token = nil
     self.view = "home"

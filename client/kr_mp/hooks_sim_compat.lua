@@ -1,110 +1,10 @@
--- KR-MP Simulation Compatibility Shims (FL 8.2.0 Templates, Visual Systems & Draggable Reinforcements)
--- Extracted from hooks_sim.lua to separate FL-specific compatibility patches from 60Hz lockstep core.
+-- KR-MP Simulation Compatibility Shims (Visual Systems, Reinforcements, Tower Swaps, Director & Timer)
+-- FL 8.2.0 deterministic environment / template-singleton / E:load guards live in hooks_fl_env.lua.
 local prng = require("kr_mp.prng")
+local fl_env = require("kr_mp.hooks_fl_env")
+local cross_arch = require("kr_mp.hooks_cross_arch")
 
 local M = {}
-
-local function canonicalize_visible_coords(store)
-    if not store then return end
-    local ref_w = REF_W or 1024
-    local ref_h = REF_H or 768
-    local canon_w = ref_h * 16 / 9
-    local panext = store.level and store.level.pan_extension
-    store.visible_coords = {
-        top = (panext and panext.top or 0) + ref_h,
-        bottom = (panext and panext.bottom or 0),
-        left = (ref_w - canon_w) / 2,
-        right = ref_w + (canon_w - ref_w) / 2,
-    }
-end
-
-local clean_tpl_backups = nil
-
-local MAGE_BRILLIANCE_BULLETS = { "bolt_1", "bolt_2", "bolt_3", "bolt_archmage", "bolt_necromancer" }
-
-local function snapshot_clean_templates(hooks, E)
-    if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
-    local bk = {
-        _entities_ref = E.entities,
-        mage_bullets = {},
-        ashbite = {},
-        cfg_bullets = {},
-    }
-    for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
-        local t = E:get_template(bn)
-        if t and t.bullet then
-            bk.mage_bullets[bn] = {
-                min = t.bullet._orig_damage_min or t.bullet.damage_min,
-                max = t.bullet._orig_damage_max or t.bullet.damage_max,
-            }
-        end
-    end
-    local ba = E:get_template("bullet_ashbite")
-    if ba and ba.bullet then
-        bk.ashbite.bullet_mod = ba.bullet.mod
-        bk.ashbite.has_bullet = true
-    end
-    local aa = E:get_template("aura_ashbite_skill_a")
-    if aa and aa.aura then
-        bk.ashbite.aura_mod = aa.aura.mod
-        bk.ashbite.has_aura = true
-    end
-    local ma = E:get_template("mod_ashbite_skill_b_burn")
-    if ma and ma.dps then
-        bk.ashbite.armor_sunder = ma.dps.armor_sunder
-        bk.ashbite.has_mod = true
-    end
-    for name, t in hooks.orig_pairs(E.entities) do
-        if type(t) == "table" and type(t.bullet) == "table"
-            and (t.bullet.damage_min_config ~= nil or t.bullet.damage_max_config ~= nil) then
-            bk.cfg_bullets[name] = {
-                min = t.bullet.damage_min,
-                max = t.bullet.damage_max,
-            }
-        end
-    end
-    clean_tpl_backups = bk
-end
-
--- Restore pristine shared template fields before sim:init so cross-match in-place mutations
--- (mage_brilliance, hero_ashbite talents, get_info bullets) never leak across matches/restarts,
--- while never overwriting upgrades or pre-built mage towers applied during orig_init.
-local function reset_dirty_templates(hooks, E)
-    if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
-    if not clean_tpl_backups or clean_tpl_backups._entities_ref ~= E.entities then
-        snapshot_clean_templates(hooks, E)
-    end
-    if not clean_tpl_backups then return end
-    for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
-        local t = E:get_template(bn)
-        local bk = clean_tpl_backups.mage_bullets[bn]
-        if t and t.bullet and bk then
-            t.bullet.damage_min = bk.min
-            t.bullet.damage_max = bk.max
-            t.bullet._orig_damage_min = bk.min
-            t.bullet._orig_damage_max = bk.max
-        end
-    end
-    if clean_tpl_backups.ashbite.has_bullet then
-        local ba = E:get_template("bullet_ashbite")
-        if ba and ba.bullet then ba.bullet.mod = clean_tpl_backups.ashbite.bullet_mod end
-    end
-    if clean_tpl_backups.ashbite.has_aura then
-        local aa = E:get_template("aura_ashbite_skill_a")
-        if aa and aa.aura then aa.aura.mod = clean_tpl_backups.ashbite.aura_mod end
-    end
-    if clean_tpl_backups.ashbite.has_mod then
-        local ma = E:get_template("mod_ashbite_skill_b_burn")
-        if ma and ma.dps then ma.dps.armor_sunder = clean_tpl_backups.ashbite.armor_sunder end
-    end
-    for name, bk in hooks.orig_pairs(clean_tpl_backups.cfg_bullets) do
-        local t = E:get_template(name)
-        if t and t.bullet then
-            t.bullet.damage_min = bk.min
-            t.bullet.damage_max = bk.max
-        end
-    end
-end
 
 -- Dedicated deterministic wrapper for sys.render:
 -- 1) on_insert uses sim PRNG for non-local entities (so s.random_ts stays 100% synced), visual PRNG for local ones.
@@ -140,7 +40,7 @@ local function wrap_render_system(hooks, S_sys, E)
             local sn = 0
             local entities = store.entities
             local local_base = hooks.LOCAL_ID_BASE
-            local perf = package.loaded["kr_mp.hooks_perf"]
+            local perf = hooks.perf_ref
             local render_bucket = (store == hooks.active_store and perf and perf.get_comp_bucket)
                 and perf.get_comp_bucket(store, "render", hooks.entity_ids) or nil
             local ids = (not render_bucket and store == hooks.active_store) and hooks.entity_ids or nil
@@ -476,11 +376,21 @@ local function handle_augmented_reinf_rally(SU_mod, store, this)
     return true
 end
 
+local seen_reinf_su = setmetatable({}, { __mode = "k" })
+
 local function wrap_reinf_drag_script_utils(hooks)
+    if hooks and hooks.register_runtime_refresher then
+        hooks:register_runtime_refresher("reinf_drag", wrap_reinf_drag_script_utils)
+    end
     local orig_pairs = hooks.orig_pairs
     for mod_name, SU_mod in orig_pairs(package.loaded) do
         if type(mod_name) == "string" and mod_name:find("^script_utils")
             and type(SU_mod) == "table" and type(SU_mod.y_hero_new_rally) == "function" then
+            seen_reinf_su[SU_mod] = true
+        end
+    end
+    for SU_mod in orig_pairs(seen_reinf_su) do
+        if type(SU_mod.y_hero_new_rally) == "function" then
             hooks.wrap_once(SU_mod, "y_soldier_melee_block_and_attacks", "reinf_drag", function(orig_melee)
                 return function(store, this, ...)
                     if handle_augmented_reinf_rally(SU_mod, store, this) then
@@ -650,116 +560,18 @@ local function install_hump_timer_guards(hooks)
     end
 end
 
-local cross_arch = require("kr_mp.hooks_cross_arch")
+-- Thin re-exports for FL 8.2.0 env/lifecycle guards (canonical owner: hooks_fl_env.lua)
+M.canonicalize_visible_coords = fl_env.canonicalize_visible_coords
+M.enforce_canonical_60hz = fl_env.enforce_canonical_60hz
+M.guard_hero_enhance_mod = fl_env.guard_hero_enhance_mod
+M.install_entity_db_load_guard = fl_env.install_entity_db_load_guard
+M.snapshot_clean_templates = fl_env.snapshot_clean_templates
+M.snapshot_clean_singletons = fl_env.snapshot_clean_singletons
+M.restore_clean_singletons = fl_env.restore_clean_singletons
+M.reset_clean_singleton_cache = fl_env.reset_clean_singleton_cache
+M.clear_preserved_clean_utils = fl_env.clear_preserved_clean_utils
+M.reset_dirty_templates = fl_env.reset_dirty_templates
 
-local ANIM_DB_MODULES = { "animation_db", "animation_db_5", "klove.animation_db" }
-
--- Enforce canonical 60Hz (TICK_LENGTH = 1/60) across globals, store, animation DBs, and FL 8.2.0 adaptive_fps.
--- Prevents 30Hz/120Hz/144Hz desktop settings or Android adaptive FPS from desynchronizing sim ticks.
-local function enforce_canonical_60hz(hooks, store)
-    local canon_tl = 1 / 60
-    DRAW_FPS = 60
-    TICK_LENGTH = canon_tl
-    if main and main.params then
-        main.params.fps = 60
-    end
-    if type(store) == "table" then
-        store.tick_length = canon_tl
-    end
-    for i = 1, #ANIM_DB_MODULES do
-        local adb = package.loaded[ANIM_DB_MODULES[i]]
-        if type(adb) == "table" then
-            adb.tick_length = canon_tl
-        end
-    end
-    local afps = package.loaded["dove_modules.perf.adaptive_fps"]
-    if type(afps) == "table" and hooks and hooks.wrap_once then
-        if type(afps.set_fps) == "function" then
-            hooks.wrap_once(afps, "set_fps", "det_60hz", function(orig_set)
-                return function(self_a, fps, ...)
-                    if hooks:is_sync_active() then
-                        fps = 60
-                    end
-                    return orig_set(self_a, fps, ...)
-                end
-            end)
-        end
-        if type(afps.set_scene) == "function" then
-            hooks.wrap_once(afps, "set_scene", "det_60hz", function(orig_sc)
-                return function(self_a, scene, ...)
-                    local res = orig_sc(self_a, scene, ...)
-                    if hooks:is_sync_active() then
-                        DRAW_FPS = 60
-                        TICK_LENGTH = canon_tl
-                        if type(scene) == "table" and type(scene.store) == "table" then
-                            scene.store.tick_length = canon_tl
-                        end
-                    end
-                    return res
-                end
-            end)
-        end
-        if type(afps.update) == "function" then
-            hooks.wrap_once(afps, "update", "det_60hz", function(orig_upd)
-                return function(self_a, dt, ...)
-                    if hooks:is_sync_active() then
-                        return dt
-                    end
-                    return orig_upd(self_a, dt, ...)
-                end
-            end)
-        end
-    end
-end
-
--- Guard FL 8.2.0's hero_enhance_mod so Co-op never loads UH overrides AND its restore_runtime_originals()
--- never leaves utils.find_foremost_enemy / find_nearest_enemy or script_utils stripped of KR-MP wrappers.
-local function guard_hero_enhance_mod(hooks)
-    if not (hooks and hooks.wrap_once) then return end
-    local hem = package.loaded["hero_enhance_mod"]
-    if type(hem) ~= "table" then
-        local ok_h, loaded = pcall(require, "hero_enhance_mod")
-        if ok_h and type(loaded) == "table" then
-            hem = loaded
-        end
-    end
-    if type(hem) ~= "table" then return end
-
-    if type(hem.is_enabled) == "function" then
-        hooks.wrap_once(hem, "is_enabled", "det_hem_guard", function(orig_en)
-            return function(self_h, ...)
-                if hooks:is_sync_active() then
-                    return false
-                end
-                return orig_en(self_h, ...)
-            end
-        end)
-    end
-
-    if type(hem.restore_runtime_originals) == "function" then
-        hooks.wrap_once(hem, "restore_runtime_originals", "det_hem_guard", function(orig_restore)
-            return function(self_h, ...)
-                local res = orig_restore(self_h, ...)
-                if hooks:is_sync_active() or hooks.installed_sim then
-                    wrap_reinf_drag_script_utils(hooks)
-                    cross_arch.install(hooks)
-                    local perf = package.loaded["kr_mp.hooks_perf"]
-                    local S_sys = package.loaded["systems"]
-                    if perf and perf.install_sim and S_sys then
-                        perf.install_sim(hooks, S_sys)
-                    end
-                end
-                return res
-            end
-        end)
-    end
-end
-
-M.canonicalize_visible_coords = canonicalize_visible_coords
-M.enforce_canonical_60hz = enforce_canonical_60hz
-M.guard_hero_enhance_mod = guard_hero_enhance_mod
-M.snapshot_clean_templates = snapshot_clean_templates
-M.reset_dirty_templates = reset_dirty_templates
 M.wrap_render_system = wrap_render_system
 M.wrap_visual_systems = wrap_visual_systems
 M.wrap_medical_kit = wrap_medical_kit

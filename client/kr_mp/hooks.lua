@@ -7,6 +7,7 @@
 --   hooks_gui_guards.lua  : UI-to-sim leak guards, PauseView/DragEntityView safety
 local prng = require("kr_mp.prng")
 local commands = require("kr_mp.commands")
+local cross_arch = require("kr_mp.hooks_cross_arch")
 
 local LOCAL_ID_BASE = 100000000
 local LOCAL_UI_TEMPLATES = {
@@ -44,6 +45,8 @@ local wrapped_fn_tags = setmetatable({}, { __mode = "k" })
 local hooks = {
     LOCAL_ID_BASE = LOCAL_ID_BASE,
     VISUAL_SYSTEMS = VISUAL_SYSTEMS,
+    FL_UTILS_MODULES = cross_arch.FL_UTILS_MODULES,
+    is_possession_context = cross_arch.is_possession_context,
     orig_pairs = orig_pairs,
     orig_next = orig_next,
     orig_coroutine_create = orig_coroutine_create,
@@ -79,7 +82,36 @@ local hooks = {
     in_ui_info_query = 0,
     _ui_info_restores = nil,
     _in_det_pairs = false,
+    perf_ref = nil,
+    _runtime_refreshers = {},
+    _runtime_refresher_map = {},
 }
+
+function hooks.deep_clone_raw(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, val in orig_pairs(v) do
+        out[k] = hooks.deep_clone_raw(val)
+    end
+    return out
+end
+
+function hooks:register_runtime_refresher(name, fn)
+    if type(name) ~= "string" or type(fn) ~= "function" then return end
+    if not self._runtime_refresher_map[name] then
+        self._runtime_refreshers[#self._runtime_refreshers + 1] = name
+    end
+    self._runtime_refresher_map[name] = fn
+end
+
+function hooks:refresh_runtime_hooks()
+    local list = self._runtime_refreshers
+    local map = self._runtime_refresher_map
+    for i = 1, #list do
+        local fn = map[list[i]]
+        if fn then fn(self) end
+    end
+end
 
 function hooks.is_local_template(t)
     local name = (type(t) == "string") and t or (type(t) == "table" and t.template_name) or ""

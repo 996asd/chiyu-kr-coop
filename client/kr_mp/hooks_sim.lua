@@ -470,15 +470,7 @@ local function install_sim_init_hook(hooks, sim, E)
                 hooks.replay:on_before_sim_init(store)
             end
 
-            if E and type(E.load) == "function" then
-                hooks.wrap_once(E, "load", "tpl_clean_snap", function(orig_eload)
-                    return function(self_e, ...)
-                        local res = orig_eload(self_e, ...)
-                        compat.snapshot_clean_templates(hooks, self_e)
-                        return res
-                    end
-                end)
-            end
+            compat.install_entity_db_load_guard(hooks, E)
 
             if hooks:is_sync_active() then
                 compat.enforce_canonical_60hz(hooks, store)
@@ -573,7 +565,14 @@ local function install_sim_entity_hooks(hooks, sim, E)
                     compat.preserve_tower_swap_owner(st, e)
                 end
             end
+            local is_poss = not is_local and e and (e._possession_skill_active or e._possession_skill_effect)
+            if is_poss and st then
+                st._kr_mp_poss_depth = (st._kr_mp_poss_depth or 0) + 1
+            end
             local ok_i, err_i = pcall(orig_insert, self_sim, e)
+            if is_poss and st then
+                st._kr_mp_poss_depth = math.max(0, (st._kr_mp_poss_depth or 1) - 1)
+            end
             if is_local then
                 if st and saved_cnt ~= nil then
                     st.entity_count = saved_cnt
@@ -622,7 +621,14 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 hooks.local_entity_depth = hooks.local_entity_depth + 1
                 prng:enter_visual()
             end
+            local is_poss = not is_local and e and (e._possession_skill_active or e._possession_skill_effect)
+            if is_poss and st then
+                st._kr_mp_poss_depth = (st._kr_mp_poss_depth or 0) + 1
+            end
             local ok_r, err_r = pcall(orig_remove, self_sim, e)
+            if is_poss and st then
+                st._kr_mp_poss_depth = math.max(0, (st._kr_mp_poss_depth or 1) - 1)
+            end
             if is_local then
                 if st and saved_cnt ~= nil then
                     st.entity_count = saved_cnt
@@ -755,6 +761,13 @@ function M.install_simulation(hooks)
     local E = require("entity_db")
 
     if not install_sim_init_hook(hooks, sim, E) then return end
+    if hooks.register_runtime_refresher then
+        hooks:register_runtime_refresher("cross_arch", compat.install_cross_arch_determinism_guards)
+        hooks:register_runtime_refresher("reinf_drag", compat.wrap_reinf_drag_script_utils)
+        hooks:register_runtime_refresher("perf_utils", perf.install_util_hooks)
+    end
+    compat.guard_hero_enhance_mod(hooks)
+    compat.install_entity_db_load_guard(hooks, E)
     install_sim_entity_hooks(hooks, sim, E)
     install_sim_tick_hooks(hooks, sim, km)
     hooks.boot:log("Simulation hooks installed successfully.")

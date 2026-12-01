@@ -106,6 +106,8 @@ local lobby = {
     peer_ready = false,
     local_ready = false,
     peer_name = "等待加入...",
+    peer_mod_ver = nil,
+    peer_os = nil,
 
     room = {
         name = "王国保卫战合作房",
@@ -286,6 +288,37 @@ function lobby:toggle_ready(force_ready) return lobby_room.toggle_ready(self, fo
 
 -- === Incoming Network Message Router (Table-Driven) ===
 
+local function record_peer_telemetry(self, msg, role_label)
+    if type(msg) ~= "table" then return false end
+    local mv = msg.mod_ver or msg.peer_mod_ver or msg.host_mod_ver or msg.guest_mod_ver
+    local pos = msg.os or msg.peer_os or msg.host_os or msg.guest_os
+    if type(mv) == "string" and #mv > 0 then
+        self.peer_mod_ver = mv
+    end
+    if type(pos) == "string" and #pos > 0 then
+        self.peer_os = pos
+    end
+    if self.boot and self.boot.log then
+        self.boot:log("[LOBBY] Peer telemetry (%s): name=%s mod_ver=%s os=%s (local=v%s/%s)",
+            tostring(role_label or "peer"), tostring(self.peer_name),
+            tostring(self.peer_mod_ver or "?"), tostring(self.peer_os or "?"),
+            tostring(proto.MOD_VERSION), proto.get_os_name())
+    end
+    if self.peer_mod_ver and self.peer_mod_ver ~= proto.MOD_VERSION then
+        if self.boot and self.boot.log then
+            self.boot:log("[LOBBY] WARNING: mod_ver mismatch local=v%s peer=v%s",
+                tostring(proto.MOD_VERSION), tostring(self.peer_mod_ver))
+        end
+        if self.overlay and self.overlay.show_toast then
+            self.overlay:show_toast(string.format(
+                "注意：双方联机补丁版本不同（本机 v%s vs 队友 v%s），建议统一更新以防不同步！",
+                tostring(proto.MOD_VERSION), tostring(self.peer_mod_ver)), 6.0)
+        end
+        return true
+    end
+    return false
+end
+
 local MSG_HANDLERS = {}
 
 local COMPAT_VOICE_HANDLERS = {
@@ -369,6 +402,8 @@ function MSG_HANDLERS.ROOM_CREATED(self, msg)
     self.peer_ready = false
     self.local_ready = true
     self.peer_name = "等待 2P 加入..."
+    self.peer_mod_ver = nil
+    self.peer_os = nil
     self.view = "room"
     self.sub_modal = nil
     self:save_session(msg.code, 1, msg.token)
@@ -391,7 +426,9 @@ function MSG_HANDLERS.ROOM_JOINED(self, msg)
     self.sub_modal = nil
     self:save_session(msg.code, self.local_pid, msg.token)
     self.boot:log("[LOBBY] Joined Online Room #%s as P%d", tostring(msg.code), self.local_pid)
-    self.overlay:show_toast("已加入公网房间 #" .. tostring(msg.code) .. "（你是 2P 红方）！", 2.2)
+    if not record_peer_telemetry(self, msg, "online_host") then
+        self.overlay:show_toast("已加入公网房间 #" .. tostring(msg.code) .. "（你是 2P 红方）！", 2.2)
+    end
 end
 
 function MSG_HANDLERS.PEER_JOINED(self, msg)
@@ -399,13 +436,17 @@ function MSG_HANDLERS.PEER_JOINED(self, msg)
     self.peer_ready = (msg.peer_ready ~= false)
     self.peer_name = tostring(msg.name or "2P 队友")
     if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
-    self.overlay:show_toast("2P 队友已加入房间 #" .. tostring(self.online_room_code) .. "，可以开局了！", 2.2)
+    if not record_peer_telemetry(self, msg, "online_guest") then
+        self.overlay:show_toast("2P 队友已加入房间 #" .. tostring(self.online_room_code) .. "，可以开局了！", 2.2)
+    end
 end
 
 function MSG_HANDLERS.PEER_LEFT(self)
     self.peer_connected = false
     self.peer_ready = false
     self.peer_name = "等待 2P 加入..."
+    self.peer_mod_ver = nil
+    self.peer_os = nil
     self.overlay:show_toast("2P 队友离开了房间。", 3.5)
 end
 
@@ -442,6 +483,8 @@ function MSG_HANDLERS.ROOM_CLOSED(self, msg)
     if self.coop and self.coop:is_active() then self.coop:leave_match() end
     self.role = "none"
     self.peer_connected = false
+    self.peer_mod_ver = nil
+    self.peer_os = nil
     self.online_room_code = nil
     self.online_token = nil
     self.view = "home"
@@ -513,13 +556,18 @@ local function accept_direct_guest_into_room(self, msg, fallback_from_reconnect)
         t = "WELCOME",
         pid = 2,
         room = self.room,
+        mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
         fallback_from_reconnect = (fallback_from_reconnect == true) or nil,
     })
     self:broadcast_room_state()
+    local ver_warn = record_peer_telemetry(self, msg, "direct_guest")
     if fallback_from_reconnect then
         self.boot:log("[LOBBY] Accepted reconnecting P2 seamlessly into host War Table (prev match ended)")
-        self.overlay:show_toast("2P 队友重连上局（已结束），已自动同步接入当前战桌！", 3.5)
-    else
+        if not ver_warn then
+            self.overlay:show_toast("2P 队友重连上局（已结束），已自动同步接入当前战桌！", 3.5)
+        end
+    elseif not ver_warn then
         self.overlay:show_toast("2P 队友已加入局域网房间，可以开局了！", 2.2)
     end
 end
@@ -611,11 +659,14 @@ function MSG_HANDLERS.WELCOME(self, msg)
     self.view = "room"
     self.sub_modal = nil
     self.open = true
+    local ver_warn = record_peer_telemetry(self, msg, "direct_host")
     if msg.fallback_from_reconnect then
         self.boot:log("[LOBBY] Reconnect seamlessly fell back into Host War Table (level=%s)",
             tostring(self.room and self.room.level_idx))
-        self.overlay:show_toast("上局已结束，已自动为你同步并进入房主当前战桌！", 3.8)
-    else
+        if not ver_warn then
+            self.overlay:show_toast("上局已结束，已自动为你同步并进入房主当前战桌！", 3.8)
+        end
+    elseif not ver_warn then
         self.overlay:show_toast("已加入局域网房间（你是 2P 红方）！", 2.0)
     end
 end
