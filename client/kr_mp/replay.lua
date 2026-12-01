@@ -3,6 +3,7 @@ local proto = require("kr_mp.proto")
 local prng = require("kr_mp.prng")
 local state_hash = require("kr_mp.state_hash")
 local commands = require("kr_mp.commands")
+local win_util = require("kr_mp.win_util")
 
 local replay = {
     mode = "IDLE", -- "IDLE" | "RECORDING" | "REPLAYING" | "VERIFIED_OK" | "DESYNC"
@@ -162,9 +163,8 @@ function replay:has_saved_replay()
         return self._has_saved_cached
     end
     local paths = self:get_paths()
-    local f = io.open(paths.rep_file, "r")
-    if f then
-        f:close()
+    local fallback = proto.path_join(proto.get_writable_dir(), "kr_mp_last.rep")
+    if win_util.file_exists(paths.rep_file) or win_util.file_exists(fallback) then
         self._has_saved_cached = true
         return true
     end
@@ -268,13 +268,8 @@ end
 local function ensure_parent_dir(file_path)
     local dir = tostring(file_path or ""):match("^(.*)[/\\][^/\\]+$")
     if not dir or #dir == 0 then return end
-    local ok_ffi, ffi = pcall(require, "ffi")
-    if ok_ffi and ffi and ffi.os == "Windows" then
-        pcall(function()
-            ffi.cdef[[ int CreateDirectoryA(const char* lpPathName, void* lpSecurityAttributes); ]]
-        end)
-        pcall(ffi.C.CreateDirectoryA, dir, nil)
-    elseif love and love.filesystem and love.filesystem.createDirectory then
+    if win_util.ensure_dir(dir) then return end
+    if love and love.filesystem and love.filesystem.createDirectory then
         local leaf = dir:match("([^/\\]+)$")
         if leaf then pcall(love.filesystem.createDirectory, leaf) end
     end
@@ -292,21 +287,18 @@ function replay:save_recording(final_tick)
         hashes = self.recorded_hashes,
         slot_snapshot = self.slot_snapshot,
     }
-    local f, err = io.open(paths.rep_file, "w")
-    if not f then
-        local proto = require("kr_mp.proto")
+    local body = "-- KR-MP M0 Replay File\nreturn " .. serialize_lua(payload) .. "\n"
+    local ok_w, err = win_util.write_file_utf8(paths.rep_file, body)
+    if not ok_w then
         local fallback = proto.path_join(proto.get_writable_dir(), "kr_mp_last.rep")
-        f, err = io.open(fallback, "w")
-        if f then paths.rep_file = fallback end
+        ok_w, err = win_util.write_file_utf8(fallback, body)
+        if ok_w then paths.rep_file = fallback end
     end
-    if not f then
+    if not ok_w then
         self.boot:log("ERROR saving replay file %s: %s", paths.rep_file, tostring(err))
         self.overlay:show_toast("ERROR saving replay: " .. tostring(err), 4)
         return false
     end
-    f:write("-- KR-MP M0 Replay File\nreturn " .. serialize_lua(payload) .. "\n")
-    f:flush()
-    f:close()
     self._has_saved_cached = true
     self.boot:log("Saved replay: %s (ticks=%d, cmds=%d, checkpoints=%d)",
         paths.rep_file, self.meta and self.meta.max_tick or 0, #self.recorded_cmds, self:count_table(self.recorded_hashes))
@@ -344,9 +336,21 @@ end
 
 function replay:load_replay_file()
     local paths = self:get_paths()
-    local fn, err = loadfile(paths.rep_file)
+    local used_path = paths.rep_file
+    local raw, rerr = win_util.read_file_utf8(used_path)
+    if not raw then
+        local fallback = proto.path_join(proto.get_writable_dir(), "kr_mp_last.rep")
+        local fraw = win_util.read_file_utf8(fallback)
+        if fraw then
+            raw, used_path = fraw, fallback
+        end
+    end
+    if not raw then
+        return nil, "Cannot read " .. used_path .. ": " .. tostring(rerr)
+    end
+    local fn, err = loadstring(raw, "@" .. used_path)
     if not fn then
-        return nil, "Cannot read " .. paths.rep_file .. ": " .. tostring(err)
+        return nil, "Cannot parse " .. used_path .. ": " .. tostring(err)
     end
     setfenv(fn, {})
     local ok, data = pcall(fn)
@@ -404,7 +408,8 @@ function replay:on_before_sim_init(store)
 
         local paths = self:get_paths()
         self:close_hash_log()
-        self.hash_log_file = io.open(paths.rec_hash_log, "w")
+        ensure_parent_dir(paths.rec_hash_log)
+        self.hash_log_file = win_util.open_writer_utf8(paths.rec_hash_log, false)
 
         self.meta = {
             fl_version = tostring(KR_FL_VERSION),
@@ -431,7 +436,8 @@ function replay:on_before_sim_init(store)
 
         local paths = self:get_paths()
         self:close_hash_log()
-        self.hash_log_file = io.open(paths.rep_hash_log, "w")
+        ensure_parent_dir(paths.rep_hash_log)
+        self.hash_log_file = win_util.open_writer_utf8(paths.rep_hash_log, false)
         if self.hash_log_file then
             self.hash_log_file:write(string.format("# REPLAY seed=%d level=%d max_tick=%d tick_length=%.12f\n",
                 self.seed, store.level_idx or 0, self.loaded_rep.meta.max_tick or 0, TICK_LENGTH or 0))

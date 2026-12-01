@@ -26,6 +26,8 @@
 为了尽量减少用户点安全确认弹窗的次数，**请用下面这一条合并命令一次性完成探测与安装**（优先国内直连 Gitee，自动回退 GitHub）：
 
 ```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
 $inst = Join-Path $env:TEMP "krmp_onekey_install.ps1"
 try {
     Invoke-WebRequest -UseBasicParsing -Uri "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/tools/onekey_install.ps1" -OutFile $inst -TimeoutSec 20

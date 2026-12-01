@@ -170,8 +170,10 @@ function M.poll_connect(conn, now)
         end
         return "refused", "connection refused"
     end
-    -- On Windows Winsock, a failed non-blocking connect clears getpeername() without firing writefds
-    if not peer and (conn.connect_saw_peer or (now - (conn.connect_started_ts or 0)) >= 0.08) then
+    -- On Windows Winsock, a failed non-blocking connect clears a previously non-nil getpeername()
+    -- without firing writefds. Never apply a millisecond guess on Android/POSIX (EINPROGRESS legally
+    -- returns nil getpeername() until SYN-ACK completes, so >80ms RTT would falsely trigger "refused").
+    if not peer and (not proto.is_android()) and conn.connect_saw_peer then
         return "refused", "connection refused"
     end
     if now >= (conn.connect_deadline or 0) then

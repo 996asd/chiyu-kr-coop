@@ -35,19 +35,28 @@ type ReportStoreConfig struct {
 }
 
 // ReportSummary holds lightweight searchable metadata extracted from a stored kr-mp-report-v1 JSON.
+// Kept field-aligned with cloud_report/functions/report/index.js (Diagnostics 2.0).
 type ReportSummary struct {
-	Code       string `json:"code"`
-	Filename   string `json:"filename"`
-	ReceivedAt string `json:"received_at"`
-	Bytes      int    `json:"bytes"`
-	ModVer     string `json:"mod_ver,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	LevelIdx   int    `json:"level_idx,omitempty"`
-	LevelName  string `json:"level_name,omitempty"`
-	DesyncTick int    `json:"desync_tick,omitempty"`
-	HasCrash   bool   `json:"has_crash,omitempty"`
-	Note       string `json:"note,omitempty"`
-	OS         string `json:"os,omitempty"`
+	Code           string `json:"code"`
+	Filename       string `json:"filename"`
+	ReceivedAt     string `json:"received_at"`
+	Bytes          int    `json:"bytes"`
+	ModVer         string `json:"mod_ver,omitempty"`
+	Ver            string `json:"ver,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	LevelIdx       int    `json:"level_idx,omitempty"`
+	LevelName      string `json:"level_name,omitempty"`
+	Seed           int    `json:"seed,omitempty"`
+	Pid            int    `json:"pid,omitempty"`
+	DesyncTick     int    `json:"desync_tick,omitempty"`
+	HasCrash       bool   `json:"has_crash,omitempty"`
+	Note           string `json:"note,omitempty"`
+	OS             string `json:"os,omitempty"`
+	Arch           string `json:"arch,omitempty"`
+	Fingerprint    string `json:"fingerprint,omitempty"`
+	FpHash         string `json:"fp_hash,omitempty"`
+	DesyncFirstSub string `json:"desync_first_sub,omitempty"`
+	Severity       string `json:"severity,omitempty"`
 }
 
 // ReportStore persists player-submitted bug reports with rolling eviction, size limits, and per-IP rate limiting.
@@ -147,6 +156,27 @@ func isAlphaNumUpper(s string) bool {
 	return true
 }
 
+func inferReportArch(env map[string]any, osName string) string {
+	if env != nil {
+		if a, ok := env["arch"].(string); ok {
+			if clean := sanitizeLabel(a, 24, ""); clean != "" {
+				return clean
+			}
+		}
+		if isAnd, ok := env["is_android"].(bool); ok && isAnd {
+			return "arm64"
+		}
+	}
+	low := strings.ToLower(strings.TrimSpace(osName))
+	switch low {
+	case "android":
+		return "arm64"
+	case "windows":
+		return "x86_64"
+	}
+	return sanitizeLabel(osName, 24, "")
+}
+
 func extractReportSummary(code, fname string, receivedAt string, size int, doc map[string]any) ReportSummary {
 	sum := ReportSummary{
 		Code:       code,
@@ -157,16 +187,33 @@ func extractReportSummary(code, fname string, receivedAt string, size int, doc m
 	if r, ok := doc["reason"].(string); ok {
 		sum.Reason = sanitizeLabel(r, 32, "")
 	}
-	if n, ok := doc["user_note"].(string); ok {
-		sum.Note = sanitizeLabel(n, 160, "")
+	if ticket, ok := doc["ticket"].(map[string]any); ok {
+		if ts, ok := ticket["received_at"].(string); ok && ts != "" {
+			sum.ReceivedAt = ts
+		}
+		if tn, ok := ticket["note"].(string); ok {
+			sum.Note = sanitizeLabel(tn, 160, "")
+		}
+	}
+	if sum.Note == "" {
+		if n, ok := doc["note"].(string); ok {
+			sum.Note = sanitizeLabel(n, 160, "")
+		}
+	}
+	if sum.Note == "" {
+		if n, ok := doc["user_note"].(string); ok {
+			sum.Note = sanitizeLabel(n, 160, "")
+		}
 	}
 	if env, ok := doc["env"].(map[string]any); ok {
 		if v, ok := env["mod_version"].(string); ok {
 			sum.ModVer = sanitizeLabel(v, 24, "")
+			sum.Ver = sum.ModVer
 		}
 		if o, ok := env["os"].(string); ok {
 			sum.OS = sanitizeLabel(o, 24, "")
 		}
+		sum.Arch = inferReportArch(env, sum.OS)
 	}
 	if crash, ok := doc["crash"].(map[string]any); ok {
 		if tb, ok := crash["traceback"].(string); ok && len(strings.TrimSpace(tb)) > 0 {
@@ -180,15 +227,30 @@ func extractReportSummary(code, fname string, receivedAt string, size int, doc m
 		if ln, ok := m["level_name"].(string); ok {
 			sum.LevelName = sanitizeLabel(ln, 48, "")
 		}
+		if sd, ok := m["seed"].(float64); ok {
+			sum.Seed = int(sd)
+		}
+		if p, ok := m["pid"].(float64); ok {
+			sum.Pid = int(p)
+		}
 		if d, ok := m["desync"].(map[string]any); ok {
 			if tk, ok := d["tick"].(float64); ok {
 				sum.DesyncTick = int(tk)
 			}
 		}
 	}
-	if ticket, ok := doc["ticket"].(map[string]any); ok {
-		if ts, ok := ticket["received_at"].(string); ok && ts != "" {
-			sum.ReceivedAt = ts
+	if s2, ok := doc["_summary"].(map[string]any); ok {
+		if fp, ok := s2["fingerprint"].(string); ok {
+			sum.Fingerprint = sanitizeLabel(fp, 96, "")
+		}
+		if fph, ok := s2["fp_hash"].(string); ok {
+			sum.FpHash = sanitizeLabel(fph, 24, "")
+		}
+		if sub, ok := s2["desync_first_sub"].(string); ok {
+			sum.DesyncFirstSub = sanitizeLabel(sub, 32, "")
+		}
+		if sev, ok := s2["severity"].(string); ok {
+			sum.Severity = sanitizeLabel(sev, 16, "")
 		}
 	}
 	return sum
@@ -347,6 +409,13 @@ func (s *ReportStore) Save(remoteIP, note string, rawReport json.RawMessage) (*R
 	}
 
 	cleanNote := sanitizeLabel(note, 160, "")
+	if cleanNote == "" {
+		if n, ok := doc["note"].(string); ok {
+			cleanNote = sanitizeLabel(n, 160, "")
+		} else if n, ok := doc["user_note"].(string); ok {
+			cleanNote = sanitizeLabel(n, 160, "")
+		}
+	}
 	if cleanNote != "" {
 		doc["user_note"] = cleanNote
 	}
@@ -361,11 +430,15 @@ func (s *ReportStore) Save(remoteIP, note string, rawReport json.RawMessage) (*R
 
 	code := s.generateUniqueCodeLocked()
 	receivedAt := now.Format(time.RFC3339)
-	doc["ticket"] = map[string]any{
+	ticketObj := map[string]any{
 		"code":        code,
 		"received_at": receivedAt,
 		"server_ver":  ServerVersion,
 	}
+	if cleanNote != "" {
+		ticketObj["note"] = cleanNote
+	}
+	doc["ticket"] = ticketObj
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

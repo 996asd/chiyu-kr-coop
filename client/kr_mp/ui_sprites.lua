@@ -746,7 +746,7 @@ function ui.print_shadow(text, x, y, col, align_w, align, shadow_col, font)
     local py = math.floor(oy + y * s + 0.5)
     local sh_dy = math.max(1, math.floor(s * 0.85 + 0.5))
     local sc = shadow_col or { 20, 10, 4, 210 }
-    local str = tostring(text or "")
+    local str = ui.utf8_sanitize(text)
 
     G.push()
     G.origin()

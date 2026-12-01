@@ -1,11 +1,37 @@
 // KR-MP Cloud Report API (EdgeOne Pages Edge Function): GET / DELETE /reports/:code
-// Maintainer-only endpoint (fail-closed if ADMIN_TOKEN is unset).
-// Uses EdgeOne Pages Blob Storage (strong consistency) with KV fallback.
+// Maintainer-only endpoint (fail-closed if ADMIN_TOKEN is unset or <16 chars).
+// Security: Authorization: Bearer ONLY (URL ?token= rejected 401), no wildcard CORS, full security headers.
 import { getStore } from "@edgeone/pages-blob";
+
+const MIN_ADMIN_TOKEN_LEN = 16;
+
+function normalizeListKeys(res) {
+  let keys = [];
+  if (Array.isArray(res && res.blobs)) {
+    keys = res.blobs.map((b) => (b && b.key) || "").filter(Boolean);
+  } else if (Array.isArray(res && res.keys)) {
+    keys = res.keys.map((x) => (typeof x === "string" ? x : (x && (x.key || x.name)) || "")).filter(Boolean);
+  }
+  keys.sort();
+  return keys;
+}
 
 function openStorage(env) {
   if (typeof globalThis !== "undefined" && globalThis.__KR_TEST_BLOB_STORE) {
-    return { kind: "blob", store: globalThis.__KR_TEST_BLOB_STORE };
+    const mock = globalThis.__KR_TEST_BLOB_STORE;
+    return {
+      kind: "blob",
+      store: {
+        get: (k) => mock.get(k),
+        put: (k, v) => mock.put(k, v),
+        delete: (k) => (typeof mock.delete === "function" ? mock.delete(k) : Promise.resolve()),
+        list: async ({ prefix = "" } = {}) => {
+          if (typeof mock.list !== "function") return [];
+          const res = await mock.list({ prefix, paginate: true });
+          return normalizeListKeys(res);
+        },
+      },
+    };
   }
   try {
     const bs = getStore({ name: "kr-mp-reports", consistency: "strong" });
@@ -15,6 +41,10 @@ function openStorage(env) {
         get: (k) => bs.get(k, { type: "text", consistency: "strong" }),
         put: (k, v) => bs.set(k, v),
         delete: (k) => bs.delete(k),
+        list: async ({ prefix = "" } = {}) => {
+          const res = await bs.list({ prefix, paginate: true, consistency: "strong" });
+          return normalizeListKeys(res);
+        },
       },
     };
   } catch (_blobErr) {
@@ -30,6 +60,11 @@ function openStorage(env) {
           get: (k) => kv.get(k),
           put: (k, v) => kv.put(k, v),
           delete: (k) => (typeof kv.delete === "function" ? kv.delete(k) : Promise.resolve()),
+          list: async ({ prefix = "" } = {}) => {
+            if (typeof kv.list !== "function") return [];
+            const res = await kv.list({ prefix });
+            return normalizeListKeys(res);
+          },
         },
       };
     }
@@ -37,25 +72,44 @@ function openStorage(env) {
   }
 }
 
-function jsonResp(obj, status = 200) {
+function buildAdminHeaders(request, env, extra = {}) {
+  const headers = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    ...extra,
+  };
+  const allowed = env && typeof env.ALLOWED_ORIGIN === "string" ? env.ALLOWED_ORIGIN.trim() : "";
+  const origin = request && request.headers ? (request.headers.get("origin") || "").trim() : "";
+  if (allowed && origin && origin === allowed) {
+    headers["Access-Control-Allow-Origin"] = allowed;
+    headers["Access-Control-Allow-Methods"] = "GET, DELETE, OPTIONS";
+    headers["Access-Control-Allow-Headers"] = "Authorization";
+    headers["Vary"] = "Origin";
+  }
+  return headers;
+}
+
+function jsonResp(request, env, obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: {
+    headers: buildAdminHeaders(request, env, {
       "Content-Type": "application/json; charset=UTF-8",
-      "Cache-Control": "no-store",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    },
+    }),
   });
 }
 
-function timingSafeEqualStr(a, b) {
+async function timingSafeEqualStr(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const enc = new TextEncoder();
-  const ba = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ba.length !== bb.length) return false;
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
   let diff = 0;
   for (let i = 0; i < ba.length; i++) {
     diff |= ba[i] ^ bb[i];
@@ -63,21 +117,29 @@ function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
-function checkAuth(request, env, url) {
+async function checkAuth(request, env, url) {
   const expected = env && typeof env.ADMIN_TOKEN === "string" ? env.ADMIN_TOKEN.trim() : "";
-  if (expected.length < 8) {
-    return { ok: false, status: 503, error: "ADMIN_TOKEN 未配置（至少 8 位），已按安全策略禁止读取" };
+  if (expected.length < MIN_ADMIN_TOKEN_LEN) {
+    return {
+      ok: false,
+      status: 503,
+      error: "ADMIN_TOKEN 未配置（至少 16 位），已按安全策略禁止读取",
+    };
+  }
+  if (url.searchParams.has("token")) {
+    return {
+      ok: false,
+      status: 401,
+      error: "禁止在 URL 中使用 ?token= 传递密钥，请改用 Authorization: Bearer <ADMIN_TOKEN> 请求头",
+    };
   }
   let got = "";
   const auth = request.headers.get("authorization") || "";
   if (auth.toLowerCase().startsWith("bearer ")) {
     got = auth.slice(7).trim();
   }
-  if (!got) {
-    got = (url.searchParams.get("token") || "").trim();
-  }
-  if (!got || !timingSafeEqualStr(got, expected)) {
-    return { ok: false, status: 401, error: "Unauthorized" };
+  if (!got || !(await timingSafeEqualStr(got, expected))) {
+    return { ok: false, status: 401, error: "Unauthorized (Authorization: Bearer header required)" };
   }
   return { ok: true };
 }
@@ -93,38 +155,53 @@ export async function onRequest({ request, params, env }) {
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      },
+      headers: buildAdminHeaders(request, env),
     });
   }
   if (request.method !== "GET" && request.method !== "DELETE") {
-    return jsonResp({ ok: false, error: "Method Not Allowed" }, 405);
+    return jsonResp(request, env, { ok: false, error: "Method Not Allowed" }, 405);
   }
 
   const url = new URL(request.url);
-  const auth = checkAuth(request, env, url);
+  const auth = await checkAuth(request, env, url);
   if (!auth.ok) {
-    return jsonResp({ ok: false, error: auth.error }, auth.status);
+    return jsonResp(request, env, { ok: false, error: auth.error }, auth.status);
   }
 
   const st = openStorage(env);
   if (!st.store) {
-    return jsonResp({ ok: false, error: "云端存储未就绪" }, 503);
+    return jsonResp(request, env, { ok: false, error: "云端存储未就绪" }, 503);
   }
 
   const rawParam = (params && params.code) || url.pathname.split("/").pop() || "";
-  const norm = normalizeCode(decodeURIComponent(rawParam));
+  let decodedParam = "";
+  try {
+    decodedParam = decodeURIComponent(rawParam);
+  } catch (_e) {
+    return jsonResp(request, env, { ok: false, error: "无效的反馈码格式" }, 400);
+  }
+  const norm = normalizeCode(decodedParam);
   if (!norm) {
-    return jsonResp({ ok: false, error: "无效的反馈码格式" }, 400);
+    return jsonResp(request, env, { ok: false, error: "无效的反馈码格式" }, 400);
   }
 
   if (request.method === "DELETE") {
     if (typeof st.store.delete === "function") {
       try { await st.store.delete("reports/" + norm + ".json"); } catch (_e) {}
     }
+    // Delete corresponding lock-free prefix index entry idx/<revTs>_<code>.json
+    try {
+      if (typeof st.store.list === "function") {
+        const idxKeys = await st.store.list({ prefix: "idx/" });
+        const suffix = "_" + norm + ".json";
+        for (const k of idxKeys) {
+          if (k.endsWith(suffix)) {
+            await st.store.delete(k);
+          }
+        }
+      }
+    } catch (_e) {}
+    // Also clean legacy index/list.json ONLY if it already exists
     try {
       const rawIdx = await st.store.get("index/list.json");
       if (rawIdx) {
@@ -135,20 +212,18 @@ export async function onRequest({ request, params, env }) {
         }
       }
     } catch (_e) {}
-    return jsonResp({ ok: true, deleted: norm });
+    return jsonResp(request, env, { ok: true, deleted: norm });
   }
 
   const rawDoc = await st.store.get("reports/" + norm + ".json");
   if (!rawDoc) {
-    return jsonResp({ ok: false, error: "未找到反馈码 #" + norm }, 404);
+    return jsonResp(request, env, { ok: false, error: "未找到反馈码 #" + norm }, 404);
   }
 
   return new Response(rawDoc, {
     status: 200,
-    headers: {
+    headers: buildAdminHeaders(request, env, {
       "Content-Type": "application/json; charset=UTF-8",
-      "Cache-Control": "no-store",
-      "Access-Control-Allow-Origin": "*",
-    },
+    }),
   });
 }

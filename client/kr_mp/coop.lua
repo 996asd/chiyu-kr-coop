@@ -278,11 +278,15 @@ function coop:prepare_match(local_pid, cfg, reconnect_data)
     -- Clear direct storage.slot cache so hero_enhance_mod always reads the synced Co-op slot_snapshot
     storage.slot = nil
     local compat = require("kr_mp.hooks_sim_compat")
+    local h_ref = self.hooks or (self.boot and self.boot.hooks)
     if compat and compat.enforce_canonical_60hz then
-        compat.enforce_canonical_60hz(self.hooks, nil)
+        compat.enforce_canonical_60hz(h_ref, nil)
     end
     if compat and compat.guard_hero_enhance_mod then
-        compat.guard_hero_enhance_mod(self.hooks)
+        compat.guard_hero_enhance_mod(h_ref)
+    end
+    if compat and compat.install_wave_editor_guard then
+        compat.install_wave_editor_guard(h_ref)
     end
     local ok_hem, hem = pcall(require, "hero_enhance_mod")
     if ok_hem and hem and hem.set_enabled and hem.is_enabled then
@@ -418,7 +422,7 @@ function coop:on_before_sim_init(store)
 end
 
 local function is_durax_clone(e)
-    return e ~= nil and (e.clone == true or e.template_name == "hero_durax_clone")
+    return e ~= nil and (e.clone == true or type(e.clone) == "table" or e.template_name == "hero_durax_clone")
 end
 
 local function is_stage_hero(e)
@@ -534,16 +538,36 @@ local function resolve_player_hero_seat(self, e, st)
 end
 
 local function assign_durax_clone_owner(self, e, st)
+    if e and (e._mp_owner == 1 or e._mp_owner == 2) then
+        return e._mp_owner
+    end
     st = st or (game and game.store)
+    local dom = st and st._dominant_entity
+    if dom and (dom._mp_owner == 1 or dom._mp_owner == 2) then
+        e._mp_owner = dom._mp_owner
+        return dom._mp_owner
+    end
+    local best_pid, best_d2 = nil, nil
     for pid = 1, 2 do
         local hid = self.hero_ids[pid]
         local he = hid and st and st.entities and st.entities[hid]
         if he and he.template_name == "hero_durax" then
-            e._mp_owner = pid
-            return pid
+            if e and e.pos and he.pos then
+                local dx = (e.pos.x or 0) - (he.pos.x or 0)
+                local dy = (e.pos.y or 0) - (he.pos.y or 0)
+                local d2 = dx * dx + dy * dy
+                if best_d2 == nil or d2 < best_d2 then
+                    best_d2, best_pid = d2, pid
+                end
+            elseif not best_pid then
+                best_pid = pid
+            end
         end
     end
-    return nil
+    if best_pid then
+        e._mp_owner = best_pid
+    end
+    return best_pid
 end
 
 -- Apply per-seat custom hero skills BEFORE orig_insert runs scripts.hero_*.insert -> fn_level_up(this, store, true).
@@ -634,6 +658,33 @@ function coop:spend_gold(pid, amount)
         self.gold[pid] = math.max(0, (self.gold[pid] or 0) - amount)
     end
     return true
+end
+
+function coop:spend_shared_loss(amount)
+    amount = math.floor((amount or 0) + 0.5)
+    if amount <= 0 then return end
+    if self.econ_mode == "shared" then
+        self.shared_gold = math.max(0, self.shared_gold - amount)
+        self.gold[1], self.gold[2] = self.shared_gold, self.shared_gold
+        return
+    end
+    local g1, g2 = self.gold[1] or 0, self.gold[2] or 0
+    if g1 + g2 <= amount then
+        self.gold[1], self.gold[2] = 0, 0
+        return
+    end
+    local s1 = math.floor(amount / 2)
+    local s2 = amount - s1
+    local d1, d2 = math.min(g1, s1), math.min(g2, s2)
+    local left = amount - (d1 + d2)
+    if left > 0 then
+        local add1 = math.min(g1 - d1, left)
+        d1, left = d1 + add1, left - add1
+        if left > 0 then
+            d2 = d2 + math.min(g2 - d2, left)
+        end
+    end
+    self.gold[1], self.gold[2] = g1 - d1, g2 - d2
 end
 
 function coop:add_player_gold(pid, amount)
@@ -814,7 +865,7 @@ function coop:add_map_ping(pid, wx, wy, kind)
     if self.lockstep and self.lockstep:is_catching_up() then
         return
     end
-    local now = (love.timer and love.timer.getTime()) or 0
+    local now = (love.timer and love.timer.getTime()) or 0 -- lint:allow
     self.pings[#self.pings + 1] = {
         pid = pid,
         wx = wx,
@@ -856,7 +907,7 @@ function coop:before_tower_upgrade(store)
     if not self.active then return end
     local ops = {}
     for _, e in E:filter_iter(store.entities, "tower") do
-        if e.tower.sell then
+        if e.tower.sell and not e.tower.slot_detached then
             local refund = (store.wave_group_number == 0) and (e.tower.spent or 0)
                 or km.round((e.tower.refund_factor or 0.6) * (e.tower.spent or 0))
             local actor = e._mp_owner or e.tower._mp_actor or 1
@@ -893,7 +944,21 @@ function coop:on_system_gold_delta(store, delta, owner_hint)
     if delta > 0 then
         self:add_shared_income(delta)
     else
-        self:spend_gold(owner_hint or 1, -delta)
+        local actor = owner_hint
+        local dom = store and store._dominant_entity
+        if dom then
+            local dom_owner = dom._mp_actor or dom._mp_owner or (dom.tower and dom.tower._mp_actor)
+            actor = (dom_owner == 1 or dom_owner == 2) and dom_owner or nil
+            if dom._mp_click_ephemeral then
+                dom._mp_actor = nil
+                dom._mp_click_ephemeral = nil
+            end
+        end
+        if actor == 1 or actor == 2 then
+            self:spend_gold(actor, -delta)
+        else
+            self:spend_shared_loss(-delta)
+        end
     end
     store.player_gold = self:get_canonical_gold()
 end

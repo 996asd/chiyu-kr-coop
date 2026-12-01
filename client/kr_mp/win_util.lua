@@ -8,6 +8,7 @@ local M = {
     _ffi = nil,
     _k32 = nil,
     _shell32 = nil,
+    _ole32 = nil,
 }
 
 function M.is_windows()
@@ -18,6 +19,15 @@ end
 
 function M.file_exists(path)
     if type(path) ~= "string" or #path == 0 then return false end
+    local ok, _, k32 = M.init_win32()
+    if ok and k32 then
+        local bit = require("bit")
+        local wp = M.utf8_to_wide(path:gsub("/", "\\"))
+        if wp then
+            local attr = k32.GetFileAttributesW(wp)
+            return attr ~= 0xFFFFFFFF and bit.band(attr, 0x10) == 0
+        end
+    end
     local f = io.open(path, "rb")
     if f then
         f:close()
@@ -105,14 +115,23 @@ function M.init_win32()
         "int32_t WriteFile(void* hFile, const void* lpBuffer, uint32_t nNumberOfBytesToWrite, uint32_t* lpNumberOfBytesWritten, void* lpOverlapped);",
         "int32_t ReadFile(void* hFile, void* lpBuffer, uint32_t nNumberOfBytesToRead, uint32_t* lpNumberOfBytesRead, void* lpOverlapped);",
         "int32_t DeleteFileW(const uint16_t* lpFileName);",
+        "int32_t RemoveDirectoryW(const uint16_t* lpPathName);",
+        "int32_t FlushFileBuffers(void* hFile);",
+        "int32_t MoveFileExW(const uint16_t* lpExistingFileName, const uint16_t* lpNewFileName, uint32_t dwFlags);",
+        "int32_t SetFilePointerEx(void* hFile, int64_t liDistanceToMove, int64_t* lpNewFilePointer, uint32_t dwMoveMethod);",
         "uint32_t GetEnvironmentVariableW(const uint16_t* lpName, uint16_t* lpBuffer, uint32_t nSize);",
         "void* ShellExecuteW(void* hwnd, const uint16_t* lpOperation, const uint16_t* lpFile, const uint16_t* lpParameters, const uint16_t* lpDirectory, int32_t nShowCmd);",
+        "typedef struct { uint32_t Data1; uint16_t Data2; uint16_t Data3; uint8_t Data4[8]; } KR_GUID;",
+        "int32_t SHGetKnownFolderPath(const KR_GUID* rfid, uint32_t dwFlags, void* hToken, uint16_t** ppszPath);",
+        "void CoTaskMemFree(void* pv);",
     }
     for _, decl in ipairs(cdefs) do pcall(ffi.cdef, decl) end
     local ok_k, k32 = pcall(ffi.load, "kernel32")
     if ok_k and k32 then M._ffi, M._k32 = ffi, k32 end
     local ok_s, sh32 = pcall(ffi.load, "shell32")
     if ok_s and sh32 then M._shell32 = sh32 end
+    local ok_o, ole32 = pcall(ffi.load, "ole32")
+    if ok_o and ole32 then M._ole32 = ole32 end
     return M._k32 ~= nil, M._ffi, M._k32, M._shell32
 end
 
@@ -302,12 +321,237 @@ function M.delete_file_utf8(path)
     return ok_rm == true
 end
 
+function M.remove_dir_utf8(path)
+    if type(path) ~= "string" or #path == 0 then return false end
+    local ok, _, k32 = M.init_win32()
+    if ok and k32 then
+        local wp = M.utf8_to_wide(path:gsub("/", "\\"))
+        if wp and k32.RemoveDirectoryW(wp) ~= 0 then
+            return true
+        end
+    end
+    local ok_rm = os.remove(path)
+    return ok_rm == true
+end
+
+local function write_win32_handle(ffi, k32, h, bytes)
+    local total = #bytes
+    if total == 0 then return true end
+    local ptr = ffi.cast("const uint8_t*", bytes)
+    local off = 0
+    local written = ffi.new("uint32_t[1]")
+    while off < total do
+        written[0] = 0
+        local chunk = math.min(65536, total - off)
+        local r = k32.WriteFile(h, ptr + off, chunk, written, nil)
+        local nw = tonumber(written[0]) or 0
+        if r == 0 or nw <= 0 then return false end
+        off = off + nw
+    end
+    return true
+end
+
+function M.append_file_utf8(path, bytes)
+    if type(path) ~= "string" or #path == 0 or type(bytes) ~= "string" then
+        return false, "invalid_args"
+    end
+    local ok, ffi, k32 = M.init_win32()
+    if ok and k32 and ffi then
+        local norm = path:gsub("/", "\\")
+        local dir = norm:match("^(.+)\\[^\\]+$")
+        if dir and #dir > 0 then M.ensure_dir(dir) end
+        local wp = M.utf8_to_wide(norm)
+        if wp then
+            -- FILE_APPEND_DATA (0x04) | FILE_SHARE_READ|WRITE (3) | OPEN_ALWAYS (4)
+            local h = k32.CreateFileW(wp, 0x00000004, 3, nil, 4, 0x80, nil)
+            local inv = ffi.cast("void*", -1)
+            if h ~= nil and h ~= inv then
+                local wok = write_win32_handle(ffi, k32, h, bytes)
+                k32.CloseHandle(h)
+                if wok then return true, nil end
+                return false, "win32_append_failed"
+            end
+        end
+    end
+    local f, err = io.open(path, "ab")
+    if not f then return false, tostring(err) end
+    f:write(bytes)
+    f:flush()
+    f:close()
+    return true, nil
+end
+
+-- Lightweight UTF-8 file writer exposing :write / :flush / :close (for logs & hash streams on Chinese paths)
+function M.open_writer_utf8(path, append)
+    if type(path) ~= "string" or #path == 0 then return nil, "invalid_path" end
+    local ok, ffi, k32 = M.init_win32()
+    if ok and k32 and ffi then
+        local norm = path:gsub("/", "\\")
+        local dir = norm:match("^(.+)\\[^\\]+$")
+        if dir and #dir > 0 then M.ensure_dir(dir) end
+        local wp = M.utf8_to_wide(norm)
+        if wp then
+            local disp = append and 4 or 2 -- OPEN_ALWAYS or CREATE_ALWAYS
+            local h = k32.CreateFileW(wp, 0x40000000, 3, nil, disp, 0x80, nil)
+            local inv = ffi.cast("void*", -1)
+            if h ~= nil and h ~= inv then
+                if append then
+                    pcall(k32.SetFilePointerEx, h, 0, nil, 2) -- FILE_END
+                end
+                local guard = ffi.gc(ffi.new("void*[1]", h), function(box)
+                    if box[0] ~= nil then
+                        pcall(k32.CloseHandle, box[0])
+                        box[0] = nil
+                    end
+                end)
+                local w = { _box = guard }
+                function w:write(s)
+                    local cur = self._box and self._box[0]
+                    if cur == nil then return nil, "closed" end
+                    if write_win32_handle(ffi, k32, cur, tostring(s or "")) then return true end
+                    return nil, "win32_write_failed"
+                end
+                function w:flush()
+                    local cur = self._box and self._box[0]
+                    if cur ~= nil then pcall(k32.FlushFileBuffers, cur) end
+                    return true
+                end
+                function w:close()
+                    local cur = self._box and self._box[0]
+                    if cur ~= nil then
+                        self._box[0] = nil
+                        pcall(k32.CloseHandle, cur)
+                    end
+                    return true
+                end
+                return w, nil
+            end
+        end
+    end
+    return io.open(path, append and "ab" or "wb")
+end
+
+-- Same-volume atomic file replacement: write .kr_tmp -> FlushFileBuffers -> MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)
+function M.write_file_atomic_utf8(path, bytes)
+    if type(path) ~= "string" or #path == 0 or type(bytes) ~= "string" then
+        return false, "invalid_args"
+    end
+    local ok, ffi, k32 = M.init_win32()
+    if ok and k32 and ffi then
+        local norm = path:gsub("/", "\\")
+        local dir = norm:match("^(.+)\\[^\\]+$")
+        if dir and #dir > 0 then M.ensure_dir(dir) end
+        local tmp = norm .. ".kr_tmp"
+        local wtmp = M.utf8_to_wide(tmp)
+        local wdst = M.utf8_to_wide(norm)
+        if wtmp and wdst then
+            local h = k32.CreateFileW(wtmp, 0x40000000, 0, nil, 2, 0x80, nil)
+            local inv = ffi.cast("void*", -1)
+            if h ~= nil and h ~= inv then
+                local wok = write_win32_handle(ffi, k32, h, bytes)
+                if wok then pcall(k32.FlushFileBuffers, h) end
+                k32.CloseHandle(h)
+                if not wok then
+                    pcall(k32.DeleteFileW, wtmp)
+                    return false, "win32_atomic_write_failed"
+                end
+                -- 0x09 = MOVEFILE_REPLACE_EXISTING (0x01) | MOVEFILE_WRITE_THROUGH (0x08)
+                if k32.MoveFileExW(wtmp, wdst, 0x09) ~= 0 then
+                    return true, nil
+                end
+                pcall(k32.DeleteFileW, wtmp)
+                return false, "win32_atomic_move_failed"
+            end
+        end
+    end
+    local tmp = path .. ".kr_tmp"
+    local f, err = io.open(tmp, "wb")
+    if not f then return false, tostring(err) end
+    local ok_w, werr = f:write(bytes)
+    f:flush()
+    f:close()
+    if not ok_w then
+        pcall(os.remove, tmp)
+        return false, tostring(werr)
+    end
+    local ok_r, rerr = os.rename(tmp, path)
+    if not ok_r then
+        pcall(os.remove, tmp)
+        return false, tostring(rerr)
+    end
+    return true, nil
+end
+
+function M.move_file_utf8(src, dst)
+    if type(src) ~= "string" or #src == 0 or type(dst) ~= "string" or #dst == 0 then
+        return false, "invalid_args"
+    end
+    local ok, _, k32 = M.init_win32()
+    if ok and k32 then
+        local dnorm = dst:gsub("/", "\\")
+        local dir = dnorm:match("^(.+)\\[^\\]+$")
+        if dir and #dir > 0 then M.ensure_dir(dir) end
+        local wsrc = M.utf8_to_wide(src:gsub("/", "\\"))
+        local wdst = M.utf8_to_wide(dnorm)
+        if wsrc and wdst then
+            if k32.MoveFileExW(wsrc, wdst, 0x09) ~= 0 then
+                return true, nil
+            end
+            return false, "win32_move_failed"
+        end
+    end
+    local ok_r, rerr = os.rename(src, dst)
+    return ok_r == true, rerr
+end
+
+function M.copy_file_utf8(src, dst)
+    if type(src) ~= "string" or #src == 0 or type(dst) ~= "string" or #dst == 0 then
+        return false, "invalid_args"
+    end
+    local ok, _, k32 = M.init_win32()
+    if ok and k32 then
+        local dnorm = dst:gsub("/", "\\")
+        local dir = dnorm:match("^(.+)\\[^\\]+$")
+        if dir and #dir > 0 then M.ensure_dir(dir) end
+        local wsrc = M.utf8_to_wide(src:gsub("/", "\\"))
+        local wdst = M.utf8_to_wide(dnorm)
+        if wsrc and wdst then
+            if k32.CopyFileW(wsrc, wdst, 0) ~= 0 then
+                return true, nil
+            end
+            return false, "win32_copy_failed"
+        end
+    end
+    local data, rerr = M.read_file_utf8(src)
+    if not data then return false, rerr end
+    return M.write_file_utf8(dst, data)
+end
+
 function M.get_desktop_dir()
     if not M.is_windows() then return nil end
+    -- Prefer Shell32 SHGetKnownFolderPath(FOLDERID_Desktop) so Win11 OneDrive redirected Desktop resolves accurately
+    local ok, ffi, _, sh32 = M.init_win32()
+    if ok and ffi and sh32 then
+        local guid = ffi.new("KR_GUID", {
+            Data1 = 0xB4BFCC3A, Data2 = 0xDB2C, Data3 = 0x424C,
+            Data4 = { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 },
+        })
+        local pptr = ffi.new("uint16_t*[1]")
+        local ok_call, hr = pcall(sh32.SHGetKnownFolderPath, guid, 0, nil, pptr)
+        if ok_call and hr == 0 and pptr[0] ~= nil then
+            local desk_k = M.wide_to_utf8(pptr[0], -1)
+            if M._ole32 then pcall(M._ole32.CoTaskMemFree, pptr[0]) end
+            if type(desk_k) == "string" and #desk_k > 0 then
+                desk_k = desk_k:gsub("[/\\]+$", "")
+                if M.dir_exists(desk_k) then return desk_k end
+            end
+        end
+    end
     local prof = M.get_env_utf8("USERPROFILE")
-    if not prof or #prof == 0 then return nil end
-    local desk = prof:gsub("[/\\]+$", "") .. "\\Desktop"
-    if M.dir_exists(desk) then return desk end
+    if prof and #prof > 0 then
+        local desk = prof:gsub("[/\\]+$", "") .. "\\Desktop"
+        if M.dir_exists(desk) then return desk end
+    end
     local od = M.get_env_utf8("OneDrive")
     if od and #od > 0 then
         local odd = od:gsub("[/\\]+$", "") .. "\\Desktop"
@@ -340,7 +584,7 @@ M.WININET_CDEF = [=[
     int32_t InternetSetOptionA(void* hInternet, uint32_t dwOption, void* lpBuffer, uint32_t dwBufferLength);
 ]=]
 
-function M.open_wininet(user_agent, timeout_ms)
+function M.open_wininet(user_agent, timeout_ms, access_type)
     local ok_ffi, ffi = pcall(require, "ffi")
     local ok_bit, bit = pcall(require, "bit")
     if not ok_ffi or not ffi or ffi.os ~= "Windows" or not ok_bit then
@@ -351,22 +595,51 @@ function M.open_wininet(user_agent, timeout_ms)
     if not ok_lib or not wi then
         return nil, nil, 0, "无法加载 Windows 网络组件 (wininet)"
     end
-    local hNet = wi.InternetOpenA(user_agent or "KR-MP-Client/2.4", 0, nil, nil, 0)
+    local ua = user_agent or "KR-MP-Client/2.5"
+    local mode = tonumber(access_type) or 0 -- 0=PRECONFIG, 1=DIRECT
+    local hNet = wi.InternetOpenA(ua, mode, nil, nil, 0)
+    if hNet == nil and access_type == nil then
+        hNet = wi.InternetOpenA(ua, 1, nil, nil, 0)
+    end
     if hNet == nil then
         return nil, nil, 0, "初始化网络句柄失败"
     end
     local timeout = ffi.new("uint32_t[1]", tonumber(timeout_ms) or 15000)
-    pcall(wi.InternetSetOptionA, hNet, 2, timeout, 4)
-    pcall(wi.InternetSetOptionA, hNet, 6, timeout, 4)
+    pcall(wi.InternetSetOptionA, hNet, 2, timeout, 4) -- CONNECT_TIMEOUT
+    pcall(wi.InternetSetOptionA, hNet, 5, timeout, 4) -- SEND_TIMEOUT
+    pcall(wi.InternetSetOptionA, hNet, 6, timeout, 4) -- RECEIVE_TIMEOUT
     local flags = bit.bor(0x00800000, 0x80000000, 0x04000000) -- SECURE | RELOAD | NO_CACHE_WRITE
     return wi, hNet, flags, nil
+end
+
+-- Opens URL on hNet; on connect failure (e.g. stale/closed system proxy), retries once via INTERNET_OPEN_TYPE_DIRECT.
+-- Returns hUrl, tempDirectHNet (caller must close tempDirectHNet if non-nil).
+function M.wininet_open_url(wi, hNet, flags, url, headers, user_agent, timeout_ms)
+    if not wi or hNet == nil then return nil, nil end
+    local hdr_len = (type(headers) == "string") and #headers or 0
+    local hUrl = wi.InternetOpenUrlA(hNet, url, headers, hdr_len, flags, 0)
+    if hUrl ~= nil then return hUrl, nil end
+    local ok_ffi, ffi = pcall(require, "ffi")
+    local hDirect = wi.InternetOpenA(user_agent or "KR-MP-Client/2.5", 1, nil, nil, 0)
+    if hDirect == nil then return nil, nil end
+    if ok_ffi and ffi then
+        local timeout = ffi.new("uint32_t[1]", tonumber(timeout_ms) or 15000)
+        pcall(wi.InternetSetOptionA, hDirect, 2, timeout, 4)
+        pcall(wi.InternetSetOptionA, hDirect, 5, timeout, 4)
+        pcall(wi.InternetSetOptionA, hDirect, 6, timeout, 4)
+    end
+    local hUrl2 = wi.InternetOpenUrlA(hDirect, url, headers, hdr_len, flags, 0)
+    if hUrl2 ~= nil then
+        return hUrl2, hDirect
+    end
+    pcall(wi.InternetCloseHandle, hDirect)
+    return nil, nil
 end
 
 function M.wininet_get_text(wi, hNet, flags, url, headers, max_bytes)
     local ok_ffi, ffi = pcall(require, "ffi")
     if not ok_ffi or not wi or hNet == nil then return nil, 0 end
-    local hdr_len = (type(headers) == "string") and #headers or 0
-    local hUrl = wi.InternetOpenUrlA(hNet, url, headers, hdr_len, flags, 0)
+    local hUrl, hDirect = M.wininet_open_url(wi, hNet, flags, url, headers)
     if hUrl == nil then return nil, 0 end
     local code = ffi.new("uint32_t[1]", 0)
     local clen = ffi.new("uint32_t[1]", 4)
@@ -384,6 +657,7 @@ function M.wininet_get_text(wi, hNet, flags, url, headers, max_bytes)
         total = total + n
     end
     wi.InternetCloseHandle(hUrl)
+    if hDirect ~= nil then pcall(wi.InternetCloseHandle, hDirect) end
     return table.concat(chunks), tonumber(code[0]) or 0
 end
 
@@ -468,6 +742,10 @@ local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
     local st = owns and {} or state
     if not st.hNet then
         local wi, hNet, err = kr_wininet_open(ua, to, st.direct and 1 or 0)
+        if not wi and not st.direct then
+            wi, hNet, err = kr_wininet_open(ua, to, 1)
+            if wi and hNet ~= nil then st.direct = true end
+        end
         if not wi then return nil, err, 0 end
         st.wininet, st.hNet = wi, hNet
     end
@@ -515,7 +793,22 @@ local function kr_parse_http_url(url)
     return scheme, host, port, path
 end
 
-local function kr_wininet_post_once(wininet, access_type, url, body_str, content_type, user_agent, timeout_ms)
+local function kr_wininet_post_headers(content_type, extra_headers)
+    local hdrs = "Content-Type: " .. tostring(content_type or "application/json") .. "\r\n"
+    if type(extra_headers) == "string" and #extra_headers > 0 then
+        local eh = extra_headers
+        if eh:sub(-2) ~= "\r\n" then
+            eh = eh:gsub("[\r\n]+$", "") .. "\r\n"
+        end
+        hdrs = hdrs .. eh
+    end
+    if not hdrs:lower():find("accept:", 1, true) then
+        hdrs = hdrs .. "Accept: application/json\r\n"
+    end
+    return hdrs
+end
+
+local function kr_wininet_post_once(wininet, access_type, url, body_str, content_type, user_agent, timeout_ms, extra_headers)
     local ffi = require("ffi")
     local bit = require("bit")
     local scheme, host, port, path = kr_parse_http_url(url)
@@ -545,7 +838,7 @@ local function kr_wininet_post_once(wininet, access_type, url, body_str, content
         return nil, "wininet_openreq_fail", 0
     end
 
-    local hdrs = "Content-Type: " .. tostring(content_type or "application/json; charset=UTF-8") .. "\r\nAccept: application/json\r\n"
+    local hdrs = kr_wininet_post_headers(content_type, extra_headers)
     local payload = tostring(body_str or "")
     local payload_ptr = (#payload > 0) and ffi.cast("void*", payload) or nil
     local sent = wininet.HttpSendRequestA(hReq, hdrs, #hdrs, payload_ptr, #payload)
@@ -580,7 +873,35 @@ local function kr_wininet_post_once(wininet, access_type, url, body_str, content
     return table.concat(chunks), "wininet", status
 end
 
-local function kr_wininet_post(url, body_str, content_type, user_agent, timeout_ms)
+-- Supports both contract signature kr_wininet_post(url, body, timeout_ms, extra_headers)
+-- and legacy signature kr_wininet_post(url, body, content_type, user_agent, timeout_ms[, extra_headers]).
+local function kr_wininet_post(url, body, timeout_ms, extra_headers, a5, a6)
+    local content_type, user_agent, eff_timeout, eff_extra
+    if type(timeout_ms) == "string" then
+        content_type = timeout_ms
+        if a5 ~= nil or a6 ~= nil then
+            user_agent = extra_headers
+            eff_timeout = a5
+            if type(a6) == "string" and #a6 > 0 then eff_extra = a6 end
+        elseif type(extra_headers) == "string" and extra_headers:find(":", 1, true) then
+            eff_extra = extra_headers
+        else
+            user_agent = extra_headers
+        end
+    elseif timeout_ms == nil then
+        if a5 ~= nil or a6 ~= nil then
+            user_agent = extra_headers
+            eff_timeout = a5
+            if type(a6) == "string" and #a6 > 0 then eff_extra = a6 end
+        elseif type(extra_headers) == "string" and extra_headers:find(":", 1, true) then
+            eff_extra = extra_headers
+        else
+            user_agent = extra_headers
+        end
+    else
+        eff_timeout = timeout_ms
+        if type(extra_headers) == "string" and #extra_headers > 0 then eff_extra = extra_headers end
+    end
     local ok_ffi, ffi = pcall(require, "ffi")
     if not ok_ffi or not ffi or ffi.os ~= "Windows" then return nil, "non_windows", 0 end
     local ok_bit = pcall(require, "bit")
@@ -597,14 +918,14 @@ local function kr_wininet_post(url, body_str, content_type, user_agent, timeout_
     ]=])
     local ok_lib, wininet = pcall(ffi.load, "wininet")
     if not ok_lib or not wininet then return nil, "wininet_load_fail", 0 end
-    local body, tag, status = kr_wininet_post_once(wininet, 0, url, body_str, content_type, user_agent, timeout_ms)
-    if not body and (tag == "wininet_connect_fail" or tag == "wininet_send_fail") then
-        local b2, t2, s2 = kr_wininet_post_once(wininet, 1, url, body_str, content_type, user_agent, timeout_ms)
+    local rbody, tag, status = kr_wininet_post_once(wininet, 0, url, body, content_type, user_agent, eff_timeout, eff_extra)
+    if not rbody and (tag == "wininet_open_fail" or tag == "wininet_connect_fail" or tag == "wininet_send_fail") then
+        local b2, t2, s2 = kr_wininet_post_once(wininet, 1, url, body, content_type, user_agent, eff_timeout, eff_extra)
         if b2 or (s2 and s2 ~= 0) then
             return b2, (t2 == "wininet") and "wininet_direct" or t2, s2
         end
     end
-    return body, tag, status
+    return rbody, tag, status
 end
 ]===]
 

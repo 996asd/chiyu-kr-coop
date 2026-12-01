@@ -122,6 +122,10 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: FL script hash mismatch."})
 		return
 	}
+	if !isLobbyReconnect && r.HistoryCapped {
+		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
+		return
+	}
 
 	// If old zombie socket still attached, detach it cleanly
 	if seat.Client != nil && seat.Client != c {
@@ -177,31 +181,13 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 
 	targetTurn := r.HighestCompleteTurn
 
-	// Compact turn history: only transmit turns 0..targetTurn where at least one player had commands.
-	// All omitted turns in [0..targetTurn] are deterministically empty ({}, {}).
-	history := make([]HistoryTurn, 0, 128)
-	for t := 0; t <= targetTurn; t++ {
-		b := r.Turns[t]
-		if b == nil {
-			continue
-		}
-		e1 := isEmptyJSONArray(b.Cmds[1])
-		e2 := isEmptyJSONArray(b.Cmds[2])
-		if e1 && e2 {
-			continue
-		}
-		ht := HistoryTurn{Turn: t}
-		if !e1 {
-			ht.C1 = b.Cmds[1]
-		}
-		if !e2 {
-			ht.C2 = b.Cmds[2]
-		}
-		history = append(history, ht)
-	}
+	// Bounded Sparse History: r.History already stores all non-empty finalized turns in [0..targetTurn].
+	// All omitted turns in [0..targetTurn] are deterministically empty ([], []).
+	history := make([]SparseTurn, len(r.History))
+	copy(history, r.History)
 
-	// Collect any turns > targetTurn already sent by either peer so nothing in flight is lost
-	extraKeys := make([]int, 0, 8)
+	// Collect any in-flight turns > targetTurn already sent by either peer so nothing in flight is lost
+	extraKeys := make([]int, 0, len(r.Turns))
 	for t := range r.Turns {
 		if t > targetTurn {
 			extraKeys = append(extraKeys, t)
@@ -211,6 +197,9 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 	extra := make([]ExtraTurn, 0, len(extraKeys)*2)
 	for _, t := range extraKeys {
 		b := r.Turns[t]
+		if b == nil {
+			continue
+		}
 		for p := 1; p <= 2; p++ {
 			if b.Cmds[p] != nil {
 				extra = append(extra, ExtraTurn{

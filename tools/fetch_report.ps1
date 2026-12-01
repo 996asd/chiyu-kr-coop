@@ -14,6 +14,11 @@
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $FetchedDir = Join-Path $RepoRoot "logs\fetched_reports"
 New-Item -ItemType Directory -Force -Path $FetchedDir | Out-Null
@@ -34,10 +39,33 @@ if (-not $AdminToken) {
     if (-not $AdminToken) { $AdminToken = [Environment]::GetEnvironmentVariable("KR_MP_REPORT_TOKEN", "User") }
 }
 
+# Auth strictly uses Authorization: Bearer header (never passes secrets via URL query string).
 function Get-HttpHeaders {
     $h = @{}
     if ($AdminToken) { $h["Authorization"] = "Bearer $AdminToken" }
     return $h
+}
+
+function Invoke-HttpGetUtf8([string]$Url) {
+    $resp = Invoke-WebRequest -Uri $Url -Headers (Get-HttpHeaders) -TimeoutSec 12 -UseBasicParsing
+    if ($resp.RawContentStream -and $resp.RawContentStream.Length -gt 0) {
+        $resp.RawContentStream.Position = 0
+        $reader = New-Object System.IO.StreamReader($resp.RawContentStream, [System.Text.Encoding]::UTF8, $true)
+        try {
+            return $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+    }
+    return [string]$resp.Content
+}
+
+function Find-PythonExe {
+    foreach ($cand in @("python", "python3", "py")) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    return ""
 }
 
 function Normalize-TicketCode([string]$raw) {
@@ -47,7 +75,7 @@ function Normalize-TicketCode([string]$raw) {
 }
 
 function Find-LocalReportDir {
-    if ($ReportsDir -and (Test-Path $ReportsDir)) { return $ReportsDir }
+    if ($ReportsDir -and (Test-Path -LiteralPath $ReportsDir)) { return $ReportsDir }
     $candidates = @(
         (Join-Path $RepoRoot "server\reports"),
         (Join-Path $GameDir "server\reports"),
@@ -55,7 +83,7 @@ function Find-LocalReportDir {
         "C:\Users\Public\KR_MP_Bin\reports"
     )
     foreach ($d in $candidates) {
-        if (Test-Path $d) { return $d }
+        if (Test-Path -LiteralPath $d) { return $d }
     }
     return ""
 }
@@ -64,14 +92,13 @@ function Get-JsonListItems($val) {
     if ($null -eq $val) { return @() }
     if ($val -is [System.Array]) { return $val }
     if ($val -is [string]) { return @($val) }
-    # Lua proto.encode({}) emits "{}" which ConvertFrom-Json parses as an empty PSCustomObject
     if (@($val.PSObject.Properties).Count -eq 0) { return @() }
     return @($val)
 }
 
-function Show-ReportSummary([object]$doc, [string]$savedPath) {
+function Show-ReportSummaryFallback([object]$doc, [string]$savedPath) {
     Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "  KR-MP 报错工单诊断速览" -ForegroundColor Yellow
+    Write-Host "  KR-MP 报错工单诊断速览 (PowerShell Fallback)" -ForegroundColor Yellow
     Write-Host "============================================================" -ForegroundColor Cyan
     if ($doc.ticket -and $doc.ticket.code) {
         Write-Host "  反馈码   : #$($doc.ticket.code)  (接收时间: $($doc.ticket.received_at))" -ForegroundColor Green
@@ -81,69 +108,85 @@ function Show-ReportSummary([object]$doc, [string]$savedPath) {
         $tagItems = @(Get-JsonListItems $sm.tags)
         $tagTxt = if ($tagItems.Count -gt 0) { $tagItems -join ", " } else { "无" }
         Write-Host "  自动归因 : $($sm.fingerprint)  [$tagTxt]" -ForegroundColor Cyan
-        if ($sm.player_hint) {
-            Write-Host "  自检提示 : $($sm.player_hint)" -ForegroundColor Yellow
-        }
-        if ($sm.net_brief) {
-            Write-Host "  网络概要 : $($sm.net_brief)" -ForegroundColor Gray
-        }
         if ($sm.desync_first_sub) {
             Write-Host "  首分叉域 : $($sm.desync_first_sub)" -ForegroundColor Red
         }
     }
     Write-Host "  本地文件 : $savedPath" -ForegroundColor Gray
-    Write-Host "  客户端   : v$($doc.env.mod_version) | FL $($doc.env.fl_version) | $($doc.env.os) | $($doc.env.screen_w)x$($doc.env.screen_h) | hash=$($doc.env.script_hash)" -ForegroundColor White
-    if ($doc.integrity) {
-        $modItems = @(Get-JsonListItems $doc.integrity.modified)
-        $missItems = @(Get-JsonListItems $doc.integrity.missing)
-        $mCnt = $modItems.Count
-        $missCnt = $missItems.Count
-        $col = if ($doc.integrity.status -eq "clean") { "Green" } else { "Magenta" }
-        Write-Host "  完整性   : $($doc.integrity.status) (正常 $($doc.integrity.ok_count), 改动 $mCnt, 缺失 $missCnt)" -ForegroundColor $col
-        if ($mCnt -gt 0) { Write-Host "    改动文件: $($modItems -join ', ')" -ForegroundColor Magenta }
-    }
-    $noteVal = if ($doc.ticket -and $doc.ticket.note) { $doc.ticket.note } elseif ($doc.note) { $doc.note } else { $doc.user_note }
+    $noteVal = if ($doc.ticket -and $doc.ticket.note) { $doc.ticket.note } elseif ($doc.note) { $doc.note } elseif ($doc.upload -and $doc.upload.note) { $doc.upload.note } else { $doc.user_note }
     if ($noteVal) {
         Write-Host "  玩家备注 : $noteVal" -ForegroundColor Yellow
     }
     Write-Host "  触发原因 : $($doc.reason) | 创建时间: $($doc.created_at)" -ForegroundColor White
-
-    if ($doc.match) {
-        $m = $doc.match
-        $h1 = if ($m.hero_names -and $m.hero_names.Count -ge 1) { $m.hero_names[0] } else { "?" }
-        $h2 = if ($m.hero_names -and $m.hero_names.Count -ge 2) { $m.hero_names[1] } else { "?" }
-        $bbTurns = if ($doc.blackbox -and $doc.blackbox.turns) { $doc.blackbox.turns.Count } else { 0 }
-        Write-Host "  对局信息 : $($m.pid)P | 关卡 $($m.level_name) (idx=$($m.level_idx)) | 难度 $($m.difficulty) | 英雄 $h1 & $h2" -ForegroundColor Cyan
-        Write-Host "  同步进度 : 第 $($m.last_tick) 帧 | 校验通过 $($m.sync_ok_count) 次 | 黑匣子回合数: $bbTurns" -ForegroundColor Cyan
-        if ($m.desync) {
-            $d = $m.desync
-            Write-Host "  [DESYNC] 第 $($d.tick) 帧分叉! local=$($d.local_hash) vs remote=$($d.remote_hash)" -ForegroundColor Red
-            if ($d.local_snap)  { Write-Host "    LOCAL  SNAP: $($d.local_snap)" -ForegroundColor Yellow }
-            if ($d.remote_snap) { Write-Host "    REMOTE SNAP: $($d.remote_snap)" -ForegroundColor Yellow }
-            if ($d.local_ents)  { Write-Host "    LOCAL  ENTS: $($d.local_ents)" -ForegroundColor Magenta }
-            if ($d.remote_ents) { Write-Host "    REMOTE ENTS: $($d.remote_ents)" -ForegroundColor Magenta }
-        }
-        if ($m.recent_cmds -and $m.recent_cmds.Count -gt 0) {
-            Write-Host ""
-            Write-Host "  最近操作指令 (末尾 10 条):" -ForegroundColor DarkCyan
-            $m.recent_cmds | Select-Object -Last 10 | ForEach-Object {
-                Write-Host "    [T$($_.t)] P$($_.p) $($_.op) id=$($_.id) arg=$($_.arg) pos=($($_.wx),$($_.wy))" -ForegroundColor Gray
-            }
-        }
-    }
-    if ($doc.crash -and $doc.crash.traceback) {
-        Write-Host ""
-        Write-Host "  [LUA CRASH 堆栈]" -ForegroundColor Red
-        Write-Host $doc.crash.traceback -ForegroundColor Red
-    }
-    if ($doc.logs -and $doc.logs.Count -gt 0) {
-        Write-Host ""
-        Write-Host "  末尾日志 (最后 8 行):" -ForegroundColor DarkCyan
-        $doc.logs | Select-Object -Last 8 | ForEach-Object { Write-Host "    $_" -ForegroundColor Gray }
-    }
     Write-Host "============================================================" -ForegroundColor Cyan
 }
 
+function Render-ReportListWithPython([string]$pyExe, [string]$rawListJson, [string]$url) {
+    $tmpList = Join-Path $FetchedDir "_last_list.json"
+    [System.IO.File]::WriteAllText($tmpList, $rawListJson, (New-Object System.Text.UTF8Encoding($false)))
+    $pyCode = @"
+import json, sys
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+data = json.load(open(sys.argv[1], encoding='utf-8'))
+url = sys.argv[2]
+reports = data.get('reports') or []
+count = data.get('count', len(reports))
+print(f'=== 云端报错工单列表 ({url} · 共 {count} 份) ===')
+if not reports:
+    print('  (暂无报错工单)')
+else:
+    for r in reports:
+        if not isinstance(r, dict):
+            continue
+        flags = []
+        if r.get('has_crash'):
+            flags.append('CRASH')
+        dt = int(r.get('desync_tick') or 0)
+        if dt > 0:
+            flags.append(f'DESYNC@{dt}')
+        sub = r.get('desync_first_sub') or ''
+        if sub:
+            flags.append(f'sub={sub}')
+        if not flags:
+            flags.append(str(r.get('reason') or '?'))
+        lvl_idx = int(r.get('level_idx') or 0)
+        lvl_str = f"L{lvl_idx} {r.get('level_name') or ''}".strip() if lvl_idx > 0 else '大厅'
+        ver = r.get('ver') or r.get('mod_ver') or '?'
+        arch = r.get('arch') or r.get('os') or ''
+        arch_str = f'/{arch}' if arch else ''
+        fp = r.get('fingerprint') or ''
+        fp_str = f' [{fp}]' if fp else ''
+        note = (r.get('note') or '').strip()
+        note_str = f' | 备注: {note}' if note else ''
+        kb = float(r.get('bytes') or 0) / 1024.0
+        print(f"  #{r.get('code','?')}  [{','.join(flags)}]{fp_str}  v{ver}{arch_str}  {lvl_str}  ({kb:.1f} KB)  {r.get('received_at','')}{note_str}")
+"@
+    & $pyExe -c $pyCode $tmpList $url
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Extract-ReportReplayMetaWithPython([string]$pyExe, [string]$jsonPath) {
+    $pyCode = @"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding='utf-8', errors='replace'))
+bb = doc.get('blackbox') or {}
+cfg = bb.get('cfg') or {}
+print(json.dumps({
+    'has_cfg': bool(cfg),
+    'turn_count': len(bb.get('turns') or []),
+    'truncated_tail': bool(bb.get('truncated_tail')),
+    'omitted_reason': str(bb.get('omitted_reason') or ''),
+}))
+"@
+    $out = & $pyExe -c $pyCode $jsonPath 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) {
+        return ($out | ConvertFrom-Json)
+    }
+    return $null
+}
+
+$pyExe = Find-PythonExe
 $localDir = Find-LocalReportDir
 
 # Mode 1: List recent tickets
@@ -152,24 +195,30 @@ if (-not $Code) {
     if ($ServerHttp) {
         try {
             $url = "$($ServerHttp.TrimEnd('/'))/reports?limit=$Limit"
-            $resp = Invoke-RestMethod -Uri $url -Headers (Get-HttpHeaders) -TimeoutSec 10
-            Write-Host "=== 云端报错工单列表 ($url · 共 $($resp.count) 份) ===" -ForegroundColor Cyan
-            if (-not $resp.reports -or $resp.reports.Count -eq 0) {
-                Write-Host "  (暂无报错工单)" -ForegroundColor Gray
+            $rawList = Invoke-HttpGetUtf8 $url
+            if ($pyExe -and (Render-ReportListWithPython -pyExe $pyExe -rawListJson $rawList -url $url)) {
+                $listed = $true
             } else {
-                foreach ($r in $resp.reports) {
-                    $flags = @()
-                    if ($r.has_crash) { $flags += "CRASH" }
-                    if ($r.desync_tick -gt 0) { $flags += "DESYNC@$($r.desync_tick)" }
-                    if ($r.desync_first_sub) { $flags += "sub=$($r.desync_first_sub)" }
-                    if ($flags.Count -eq 0) { $flags += $r.reason }
-                    $lvlStr = if ($r.level_idx -gt 0) { "L$($r.level_idx) $($r.level_name)" } else { "大厅" }
-                    $fpStr = if ($r.fingerprint) { " [$($r.fingerprint)]" } else { "" }
-                    $noteStr = if ($r.note) { " | 备注: $($r.note)" } else { "" }
-                    Write-Host ("  #{0}  [{1}]{2}  v{3}  {4}  ({5:N1} KB)  {6}{7}" -f $r.code, ($flags -join ","), $fpStr, $r.mod_ver, $lvlStr, ($r.bytes / 1024.0), $r.received_at, $noteStr) -ForegroundColor White
+                $resp = $rawList | ConvertFrom-Json
+                Write-Host "=== 云端报错工单列表 ($url · 共 $($resp.count) 份) ===" -ForegroundColor Cyan
+                if (-not $resp.reports -or $resp.reports.Count -eq 0) {
+                    Write-Host "  (暂无报错工单)" -ForegroundColor Gray
+                } else {
+                    foreach ($r in $resp.reports) {
+                        $flags = @()
+                        if ($r.has_crash) { $flags += "CRASH" }
+                        if ($r.desync_tick -gt 0) { $flags += "DESYNC@$($r.desync_tick)" }
+                        if ($r.desync_first_sub) { $flags += "sub=$($r.desync_first_sub)" }
+                        if ($flags.Count -eq 0) { $flags += $r.reason }
+                        $lvlStr = if ($r.level_idx -gt 0) { "L$($r.level_idx) $($r.level_name)" } else { "大厅" }
+                        $verStr = if ($r.ver) { $r.ver } else { $r.mod_ver }
+                        $fpStr = if ($r.fingerprint) { " [$($r.fingerprint)]" } else { "" }
+                        $noteStr = if ($r.note) { " | 备注: $($r.note)" } else { "" }
+                        Write-Host ("  #{0}  [{1}]{2}  v{3}  {4}  ({5:N1} KB)  {6}{7}" -f $r.code, ($flags -join ","), $fpStr, $verStr, $lvlStr, ($r.bytes / 1024.0), $r.received_at, $noteStr) -ForegroundColor White
+                    }
                 }
+                $listed = $true
             }
-            $listed = $true
         } catch {
             Write-Host "[提示] HTTP 查询 $ServerHttp 不可达 ($($_.Exception.Message))，尝试扫描本地目录..." -ForegroundColor Yellow
         }
@@ -180,7 +229,7 @@ if (-not $Code) {
             exit 1
         }
         Write-Host "=== 本地服务端报错工单目录 ($localDir) ===" -ForegroundColor Cyan
-        $files = Get-ChildItem $localDir -Filter "R-*.json" -ErrorAction SilentlyContinue |
+        $files = Get-ChildItem -LiteralPath $localDir -Filter "R-*.json" -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First $Limit
         if (-not $files) {
             Write-Host "  (暂无报错工单)" -ForegroundColor Gray
@@ -206,19 +255,18 @@ $rawJson = $null
 $savedPath = Join-Path $FetchedDir "$normCode.json"
 
 if ($localDir) {
-    $hit = Get-ChildItem $localDir -Filter "${normCode}_*.json" -ErrorAction SilentlyContinue |
+    $hit = Get-ChildItem -LiteralPath $localDir -Filter "${normCode}_*.json" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($hit) {
         $rawJson = [System.IO.File]::ReadAllText($hit.FullName, [System.Text.Encoding]::UTF8)
-        Copy-Item $hit.FullName $savedPath -Force
+        Copy-Item -LiteralPath $hit.FullName -Destination $savedPath -Force
     }
 }
 
 if (-not $rawJson -and $ServerHttp) {
     $url = "$($ServerHttp.TrimEnd('/'))/reports/$normCode"
     try {
-        $resp = Invoke-WebRequest -Uri $url -Headers (Get-HttpHeaders) -TimeoutSec 10 -UseBasicParsing
-        $rawJson = $resp.Content
+        $rawJson = Invoke-HttpGetUtf8 $url
         [System.IO.File]::WriteAllText($savedPath, $rawJson, (New-Object System.Text.UTF8Encoding($false)))
     } catch {
         Write-Host "[错误] 从 $url 拉取工单 #$normCode 失败: $($_.Exception.Message)" -ForegroundColor Red
@@ -231,11 +279,33 @@ if (-not $rawJson) {
     exit 1
 }
 
-$doc = $rawJson | ConvertFrom-Json
-Show-ReportSummary -doc $doc -savedPath $savedPath
+# Avoid Windows PS 5.1 ConvertFrom-Json crash on case-insensitive duplicate keys inside slot_snapshot.seen
+# (e.g. TOWER_ARCHMAGE vs tower_archmage): inspect & extract replay header via Python first!
+$hasBlackboxCfg = $false
+$inspectScript = Join-Path $RepoRoot "tools\inspect_report.py"
+if ($pyExe -and (Test-Path -LiteralPath $inspectScript)) {
+    & $pyExe $inspectScript $savedPath
+    $meta = Extract-ReportReplayMetaWithPython -pyExe $pyExe -jsonPath $savedPath
+    if ($meta) {
+        $hasBlackboxCfg = [bool]$meta.has_cfg
+        if ($meta.truncated_tail) {
+            Write-Host "[提示] 该工单黑匣子尾部因体积超限已截断（保留了从 Turn 0 起的完整前缀 $($meta.turn_count) 回合）。" -ForegroundColor Yellow
+        }
+    }
+} else {
+    try {
+        $doc = $rawJson | ConvertFrom-Json
+        Show-ReportSummaryFallback -doc $doc -savedPath $savedPath
+        $hasBlackboxCfg = ($null -ne $doc.blackbox -and $null -ne $doc.blackbox.cfg)
+    } catch {
+        Write-Host "[警告] PowerShell 5.1 ConvertFrom-Json 解析失败（常见于 slot_snapshot.seen 大小写重键），请安装 Python 或用 python tools\inspect_report.py `"$savedPath`" 查看。" -ForegroundColor Yellow
+        Write-Host "  已保存原始报告: $savedPath" -ForegroundColor Cyan
+        $hasBlackboxCfg = ($rawJson -match '"blackbox"\s*:\s*\{' -and $rawJson -match '"cfg"\s*:\s*\{')
+    }
+}
 
 if ($Replay) {
-    if (-not $doc.blackbox -or -not $doc.blackbox.cfg) {
+    if (-not $hasBlackboxCfg) {
         Write-Host "[警告] 该工单不包含可回放对局黑匣子 (blackbox.cfg 缺失)，跳过自动复现。" -ForegroundColor Yellow
         exit 0
     }

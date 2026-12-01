@@ -8,6 +8,12 @@ $ErrorActionPreference = "Stop"
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PkgRoot = Split-Path -Parent $ScriptRoot
 
+function Ensure-Dir([string]$dir) {
+    if ($dir -and -not [System.IO.Directory]::Exists($dir)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+    }
+}
+
 function Find-DefaultGameDir {
     $candidates = @(
         (Get-Location).Path,
@@ -19,7 +25,7 @@ function Find-DefaultGameDir {
         "D:\SteamLibrary\steamapps\common\Kingdom Rush Alliance"
     )
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path (Join-Path $c "kr_mp")) -and (Get-ChildItem -Path $c -Filter "Kingdom Rush FL_Alliance*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        if ($c -and (Test-Path -LiteralPath (Join-Path $c "kr_mp")) -and (Get-ChildItem -LiteralPath $c -Filter "Kingdom Rush FL_Alliance*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
             return $c
         }
     }
@@ -62,84 +68,85 @@ if (-not $TargetDir) {
     }
 }
 
-if (-not $TargetDir -or -not (Test-Path $TargetDir)) {
+if (-not $TargetDir -or -not (Test-Path -LiteralPath $TargetDir)) {
     Write-Host "[错误] 未找到目标游戏目录: $TargetDir" -ForegroundColor Red
     exit 1
 }
+$TargetDir = (Resolve-Path -LiteralPath $TargetDir).Path
 
 if (-not $OutputDir) {
     $desktop = [Environment]::GetFolderPath("Desktop")
-    if ($desktop -and (Test-Path $desktop)) {
+    if ($desktop -and (Test-Path -LiteralPath $desktop)) {
         $OutputDir = $desktop
     } else {
         $OutputDir = $PkgRoot
     }
 }
-New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+Ensure-Dir $OutputDir
 
 $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
 $stage = Join-Path $env:TEMP ("kr_mp_bug_" + $stamp)
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
+Ensure-Dir $stage
 $logsOut = Join-Path $stage "logs"
-New-Item -ItemType Directory -Force -Path $logsOut | Out-Null
+Ensure-Dir $logsOut
 
 # 1. Collect game-directory logs, hashes, and last session
 $logNames = @("kr_mp.log", "kr_mp_prev.log", "kr_mp_hashes.log", "kr_mp_last_session.json")
 $collectedLogs = @()
 foreach ($ln in $logNames) {
     $src = Join-Path $TargetDir $ln
-    if (Test-Path $src) {
-        Copy-Item $src (Join-Path $logsOut $ln) -Force
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $logsOut $ln) -Force
         $collectedLogs += $ln
     }
 }
 
 # Also collect latest 3 auto-archived black-box reports from kr_mp_reports/
 $reportsDir = Join-Path $TargetDir "kr_mp_reports"
-if (Test-Path $reportsDir) {
-    $recentReports = Get-ChildItem $reportsDir -Filter "*.json" -ErrorAction SilentlyContinue |
+if (Test-Path -LiteralPath $reportsDir) {
+    $recentReports = Get-ChildItem -LiteralPath $reportsDir -Filter "*.json" -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -ne "_index.json" } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 3
     foreach ($rr in $recentReports) {
-        Copy-Item $rr.FullName (Join-Path $logsOut ("report_" + $rr.Name)) -Force
+        Copy-Item -LiteralPath $rr.FullName -Destination (Join-Path $logsOut ("report_" + $rr.Name)) -Force
         $collectedLogs += ("report_" + $rr.Name)
     }
 }
 
 # Also check repo logs/ if running inside dev workspace
 $repoLogs = Join-Path $PkgRoot "logs"
-if (Test-Path $repoLogs) {
-    $recentRepoLogs = Get-ChildItem $repoLogs -Filter "*.log" -ErrorAction SilentlyContinue |
+if (Test-Path -LiteralPath $repoLogs) {
+    $recentRepoLogs = Get-ChildItem -LiteralPath $repoLogs -Filter "*.log" -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 6
     foreach ($rf in $recentRepoLogs) {
-        Copy-Item $rf.FullName (Join-Path $logsOut ("dev_" + $rf.Name)) -Force
+        Copy-Item -LiteralPath $rf.FullName -Destination (Join-Path $logsOut ("dev_" + $rf.Name)) -Force
         $collectedLogs += ("dev_" + $rf.Name)
     }
 }
 
 # 2. Inspect installed files vs manifest.json
 $manifestPath = Join-Path $TargetDir "kr_mp\manifest.json"
-if (-not (Test-Path $manifestPath)) {
+if (-not (Test-Path -LiteralPath $manifestPath)) {
     $fallbackM = Join-Path $PkgRoot "patch\kr_mp\manifest.json"
-    if (Test-Path $fallbackM) { $manifestPath = $fallbackM }
+    if (Test-Path -LiteralPath $fallbackM) { $manifestPath = $fallbackM }
 }
 
 $modVer = "未知"
 $fileReport = New-Object System.Collections.Generic.List[string]
 $modifiedFiles = New-Object System.Collections.Generic.List[string]
 
-if (Test-Path $manifestPath) {
-    $mf = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if (Test-Path -LiteralPath $manifestPath) {
+    $mf = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $modVer = [string]$mf.version
     $mf.files.PSObject.Properties | ForEach-Object {
         $rel = $_.Name
         $expected = ([string]$_.Value).ToUpper()
         $localPath = Join-Path $TargetDir ($rel -replace "/", "\")
-        if (-not (Test-Path $localPath)) {
+        if (-not (Test-Path -LiteralPath $localPath)) {
             $fileReport.Add("  [缺失] $rel")
             $modifiedFiles.Add($rel)
         } else {
-            $actual = (Get-FileHash $localPath -Algorithm SHA256).Hash.ToUpper()
+            $actual = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToUpper()
             if ($actual -eq $expected) {
                 $fileReport.Add("  [官方原版] $rel")
             } else {
@@ -150,8 +157,8 @@ if (Test-Path $manifestPath) {
     }
     # Check extra custom lua files
     $localKrMp = Join-Path $TargetDir "kr_mp"
-    if (Test-Path $localKrMp) {
-        Get-ChildItem (Join-Path $localKrMp "*.lua") -ErrorAction SilentlyContinue | ForEach-Object {
+    if (Test-Path -LiteralPath $localKrMp) {
+        Get-ChildItem -LiteralPath $localKrMp -Filter "*.lua" -File -ErrorAction SilentlyContinue | ForEach-Object {
             $rel = "kr_mp/$($_.Name)"
             if (-not $mf.files.PSObject.Properties[$rel]) {
                 $fileReport.Add("  [新增文件] $rel")
@@ -169,8 +176,8 @@ $clueLines = New-Object System.Collections.Generic.List[string]
 
 foreach ($scanName in @("kr_mp.log", "kr_mp_prev.log")) {
     $p = Join-Path $logsOut $scanName
-    if (Test-Path $p) {
-        $lines = Get-Content $p -Encoding UTF8 -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $p) {
+        $lines = Get-Content -LiteralPath $p -Encoding UTF8 -ErrorAction SilentlyContinue
         $crashIdx = -1
         $desyncIdx = -1
         for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -195,7 +202,7 @@ foreach ($scanName in @("kr_mp.log", "kr_mp_prev.log")) {
 }
 
 # 4. Write diagnostic summary & ready-to-paste AI prompt
-$hasExe = [bool](Get-ChildItem -Path $TargetDir -Filter "Kingdom Rush FL_Alliance*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1)
+$hasExe = [bool](Get-ChildItem -LiteralPath $TargetDir -Filter "Kingdom Rush FL_Alliance*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1)
 $diagText = @"
 === KR-MP 联机环境与文件体检报告 ===
 生成时间: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
@@ -238,14 +245,21 @@ $detectedIssue
 
 # Copy AI guide into zip if present
 foreach ($guideCand in @((Join-Path $PkgRoot "AI修复指南.md"), (Join-Path $PkgRoot "AGENTS.md"))) {
-    if (Test-Path $guideCand) {
-        Copy-Item $guideCand $stage -Force
+    if (Test-Path -LiteralPath $guideCand) {
+        Copy-Item -LiteralPath $guideCand -Destination $stage -Force
     }
 }
 
 $zipPath = Join-Path $OutputDir ("KR-MP-报错诊断包-" + $stamp + ".zip")
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
-Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath)
+} catch {
+    $stageItems = @(Get-ChildItem -LiteralPath $stage | ForEach-Object { $_.FullName })
+    Compress-Archive -LiteralPath $stageItems -DestinationPath $zipPath -CompressionLevel Optimal
+}
+Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "[成功] 报错诊断包已生成！" -ForegroundColor Green

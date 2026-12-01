@@ -15,8 +15,7 @@ end
 
 -- Minimal stubs for LÖVE / FL environment
 local sim_clock = 100.0
-local tmp_dir = "C:/Users/work/.gemini/antigravity/brain/d306c676-234d-48be-a774-c79b4e318c0e/scratch/auto_next_tmp"
-os.execute('mkdir "' .. tmp_dir:gsub("/", "\\") .. '" 2>nul')
+local tmp_dir = _KR_TMP
 
 love = {
     timer = { getTime = function() return sim_clock end },
@@ -180,13 +179,15 @@ check(stage_flow.active == true, "VictoryView:show activates banner")
 check(stage_flow.countdown == 6.0, "starts 6s countdown")
 check(stage_flow:is_victory_auto_ready() == true, "is_victory_auto_ready true")
 
--- Combat Stats open pauses countdown!
+-- Combat Stats open pauses countdown and syncs stats_open / stats_close!
+sent_pkts = {}
 game.game_gui.combat_stats_view.hidden = false
 stage_flow:update(0.25)
 check(stage_flow.auto_paused_stats == true and stage_flow.countdown == 6.0, "CombatStatsView pauses countdown")
+check(#sent_pkts == 1 and sent_pkts[1].t == "MATCH_FLOW" and sent_pkts[1].action == "stats_open", "CombatStatsView syncs stats_open")
 game.game_gui.combat_stats_view.hidden = true
 
--- Tick down 6.0s -> Host auto-launches level 46 directly WITHOUT opening lobby!
+-- Tick down 6.0s -> Host sends stats_close then auto-launches level 46 directly WITHOUT opening lobby!
 sent_pkts = {}
 sound_stopped = 0
 for _ = 1, 25 do
@@ -195,7 +196,14 @@ end
 check(lobby.open == false, "Direct auto-next does NOT open lobby UI")
 check(lobby.room.level_idx == 46, "room.level_idx updated to 46")
 check(sound_stopped >= 1, "sound stopped cleanly on stage switch")
-check(#sent_pkts >= 1 and sent_pkts[1].t == "START_MATCH" and sent_pkts[1].direct_chain == true and sent_pkts[1].cfg.level_idx == 46, "Host sent direct START_MATCH for level 46")
+local start_pkt = nil
+local got_stats_close = false
+for _, p in ipairs(sent_pkts) do
+    if p.t == "MATCH_FLOW" and p.action == "stats_close" then got_stats_close = true end
+    if p.t == "START_MATCH" then start_pkt = p end
+end
+check(got_stats_close == true, "Closing CombatStatsView syncs stats_close")
+check(start_pkt ~= nil and start_pkt.direct_chain == true and start_pkt.cfg.level_idx == 46, "Host sent direct START_MATCH for level 46")
 check(coop._pending_launch_args ~= nil and coop._pending_launch_args.level_idx == 46, "coop scheduled level 46 launch")
 check(main.handler.next_item_name == "slots", "coop bounces cleanly through slots while active_item==game")
 
@@ -234,8 +242,9 @@ check(lobby.open == false, "Old server silent bounce does NOT open lobby on Host
 check(lobby.room.level_idx == 48, "Old server silent bounce sets level 48")
 check(#sent_pkts == 2 and sent_pkts[1].t == "UPDATE_ROOM" and sent_pkts[2].t == "START_MATCH" and sent_pkts[2].cfg.level_idx == 48, "Old server bounce sends UPDATE_ROOM + START_MATCH(48)")
 
--- 6. Test New Online Server Direct Chain (server_direct_next_ok == true)
-lobby.server_direct_next_ok = true
+-- 6. Test New Online Server Direct Chain & stats_flow_ok via SERVER_HELLO
+lobby:on_message({ t = "SERVER_HELLO", server_ver = "2.5.12", direct_next_ok = true, stats_flow_ok = true, rooms = {} })
+check(lobby.server_direct_next_ok == true and lobby.server_stats_flow_ok == true, "SERVER_HELLO wires server_direct_next_ok & server_stats_flow_ok")
 sent_pkts = {}
 local ok_new = lobby:launch_chain_stage(49, "next", 1)
 check(ok_new == true, "New online server direct chain succeeds")

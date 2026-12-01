@@ -3,7 +3,7 @@
 local bit = require("bit")
 
 local proto = {
-    MOD_VERSION = "2.5.12",
+    MOD_VERSION = "2.5.13",
     PROTOCOL_VER = 3,
     DEFAULT_TCP_PORT = 17777,
     LAN_DISCOVERY_PORT = 17778,
@@ -11,6 +11,7 @@ local proto = {
     DEFAULT_ONLINE_PORT = 17780,
     TURN_TICKS = 3,        -- 3 ticks per lockstep turn (50ms @ 60Hz)
     INPUT_DELAY_TURNS = 2, -- 2 turns lookahead (100ms LAN; 4 turns = 200ms for SakuraFrp)
+    MAX_DECODE_DEPTH = 64, -- Hard recursion ceiling for untrusted JSON frames (prevents stack overflow)
     _script_hash = nil,
 }
 
@@ -52,7 +53,8 @@ function proto.get_writable_dir()
 end
 
 function proto.path_join(dir, name)
-    local sep = proto.is_android() and "/" or "\\"
+    local is_posix = proto.is_android() or (package.config and package.config:sub(1, 1) == "/")
+    local sep = is_posix and "/" or "\\"
     dir = tostring(dir or "."):gsub("[/\\]+$", "")
     return dir .. sep .. tostring(name or "")
 end
@@ -228,9 +230,16 @@ local function codepoint_to_utf8(cp)
         return string.char(cp)
     elseif cp < 0x800 then
         return string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
-    else
+    elseif cp < 0x10000 then
         return string.char(
             0xE0 + math.floor(cp / 4096),
+            0x80 + (math.floor(cp / 64) % 64),
+            0x80 + (cp % 64)
+        )
+    else
+        return string.char(
+            0xF0 + math.floor(cp / 262144),
+            0x80 + (math.floor(cp / 4096) % 64),
             0x80 + (math.floor(cp / 64) % 64),
             0x80 + (cp % 64)
         )
@@ -264,6 +273,10 @@ local function json_parse_string(st)
             return table.concat(buf)
         elseif c == 92 then -- \
             pos = pos + 1
+            if pos > len then
+                st.pos = pos
+                return nil, "unterminated string"
+            end
             local esc = str:sub(pos, pos)
             pos = pos + 1
             if esc == '"' or esc == '\\' or esc == '/' then
@@ -280,15 +293,43 @@ local function json_parse_string(st)
                 buf[#buf + 1] = '\f'
             elseif esc == 'u' then
                 local hex4 = str:sub(pos, pos + 3)
-                local cp = tonumber(hex4, 16)
-                if cp then
+                if #hex4 == 4 and hex4:match("^[0-9a-fA-F]+$") then
+                    local cp = tonumber(hex4, 16)
                     pos = pos + 4
-                    buf[#buf + 1] = codepoint_to_utf8(cp)
+                    if cp >= 0xD800 and cp <= 0xDBFF then
+                        if str:sub(pos, pos + 1) == "\\u" then
+                            local lo_hex = str:sub(pos + 2, pos + 5)
+                            if #lo_hex == 4 and lo_hex:match("^[0-9a-fA-F]+$") then
+                                local lo = tonumber(lo_hex, 16)
+                                if lo >= 0xDC00 and lo <= 0xDFFF then
+                                    pos = pos + 6
+                                    cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+                                    buf[#buf + 1] = codepoint_to_utf8(cp)
+                                else
+                                    st.pos = pos
+                                    return nil, "invalid surrogate pair"
+                                end
+                            else
+                                st.pos = pos
+                                return nil, "invalid surrogate pair"
+                            end
+                        else
+                            st.pos = pos
+                            return nil, "invalid surrogate pair"
+                        end
+                    elseif cp >= 0xDC00 and cp <= 0xDFFF then
+                        st.pos = pos
+                        return nil, "invalid surrogate pair"
+                    else
+                        buf[#buf + 1] = codepoint_to_utf8(cp)
+                    end
                 else
-                    buf[#buf + 1] = 'u'
+                    st.pos = pos
+                    return nil, "invalid unicode escape"
                 end
             else
-                buf[#buf + 1] = esc
+                st.pos = pos
+                return nil, "invalid escape"
             end
         else
             local start = pos
@@ -321,17 +362,28 @@ local function json_parse_number(st)
     return num
 end
 
+local MAX_DECODE_DEPTH = proto.MAX_DECODE_DEPTH
+
 local function json_parse_array(st)
+    local next_depth = (st.depth or 0) + 1
+    if next_depth > (st.max_depth or MAX_DECODE_DEPTH) then
+        return nil, "json_depth_exceeded"
+    end
+    st.depth = next_depth
     st.pos = st.pos + 1 -- skip [
     local arr = {}
     json_skip_ws(st)
     if st.pos <= st.len and st.str:byte(st.pos) == 93 then
         st.pos = st.pos + 1
+        st.depth = next_depth - 1
         return arr
     end
     while st.pos <= st.len do
         local val, err = json_parse_value(st)
-        if err then return nil, err end
+        if err then
+            st.depth = next_depth - 1
+            return nil, err
+        end
         arr[#arr + 1] = val
         json_skip_ws(st)
         local c = st.str:byte(st.pos)
@@ -339,36 +391,53 @@ local function json_parse_array(st)
             st.pos = st.pos + 1
         elseif c == 93 then -- ]
             st.pos = st.pos + 1
+            st.depth = next_depth - 1
             return arr
         else
+            st.depth = next_depth - 1
             return nil, "expected , or ] at " .. st.pos
         end
     end
+    st.depth = next_depth - 1
     return nil, "unterminated array"
 end
 
 local function json_parse_object(st)
+    local next_depth = (st.depth or 0) + 1
+    if next_depth > (st.max_depth or MAX_DECODE_DEPTH) then
+        return nil, "json_depth_exceeded"
+    end
+    st.depth = next_depth
     st.pos = st.pos + 1 -- skip {
     local obj = {}
     json_skip_ws(st)
     if st.pos <= st.len and st.str:byte(st.pos) == 125 then
         st.pos = st.pos + 1
+        st.depth = next_depth - 1
         return obj
     end
     while st.pos <= st.len do
         json_skip_ws(st)
         if st.str:byte(st.pos) ~= 34 then
+            st.depth = next_depth - 1
             return nil, "expected string key at " .. st.pos
         end
         local key, kerr = json_parse_string(st)
-        if kerr then return nil, kerr end
+        if kerr then
+            st.depth = next_depth - 1
+            return nil, kerr
+        end
         json_skip_ws(st)
         if st.str:byte(st.pos) ~= 58 then -- :
+            st.depth = next_depth - 1
             return nil, "expected : at " .. st.pos
         end
         st.pos = st.pos + 1
         local val, verr = json_parse_value(st)
-        if verr then return nil, verr end
+        if verr then
+            st.depth = next_depth - 1
+            return nil, verr
+        end
         -- Restore numeric keys when string is pure non-negative integer (for sparse Lua tables like slot.levels)
         local nk = key:match("^%d+$")
         if nk and #nk <= 9 then
@@ -382,11 +451,14 @@ local function json_parse_object(st)
             st.pos = st.pos + 1
         elseif c == 125 then -- }
             st.pos = st.pos + 1
+            st.depth = next_depth - 1
             return obj
         else
+            st.depth = next_depth - 1
             return nil, "expected , or } at " .. st.pos
         end
     end
+    st.depth = next_depth - 1
     return nil, "unterminated object"
 end
 
@@ -418,7 +490,8 @@ end
 
 local function decode_json(str)
     if type(str) ~= "string" then return nil, "not a string" end
-    local st = { str = str, pos = 1, len = #str }
+    local max_depth = tonumber(proto.MAX_DECODE_DEPTH) or MAX_DECODE_DEPTH
+    local st = { str = str, pos = 1, len = #str, depth = 0, max_depth = max_depth }
     local ok_val, err = json_parse_value(st)
     if err then return nil, err end
     json_skip_ws(st)

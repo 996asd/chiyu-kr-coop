@@ -29,6 +29,7 @@ local updater = {
     status_text = nil,
     server_win_sha256 = nil,
     server_win_size = 0,
+    server_version = nil,
     server_remote_ver = nil,
 
     -- OTA Hot-Update state
@@ -44,6 +45,7 @@ local updater = {
     ota_manifest_tried_manual = false,
     auto_apply_on_ready = false,
     last_ota_err = nil,
+    ota_blocked_reason = nil,
 
     _thread = nil,
     _channel = nil,
@@ -129,6 +131,7 @@ local sha256_hex = assert(loadstring(SHA256_LUA_SRC .. "\nreturn kr_sha256_hex")
 updater.sha256_hex = sha256_hex
 
 local win_util = require("kr_mp.win_util")
+local updater_ota = require("kr_mp.updater_ota")
 
 local GITEE_API_DECODE_SRC = [===[
 local KR_B64_MAP = {}
@@ -406,95 +409,10 @@ function updater.is_newer(remote_ver, local_ver)
     return rc > lc
 end
 
-local function has_savedir_ota_marker()
-    local FS = love and love.filesystem
-    if not FS then return false end
-    if FS.getInfo then
-        local ok, info = pcall(FS.getInfo, "kr_mp_ota_active.txt")
-        if ok and info ~= nil then return true end
-    elseif FS.isFile then
-        local ok, isf = pcall(FS.isFile, "kr_mp_ota_active.txt")
-        if ok and isf then return true end
-    end
-    return false
-end
-
-local function clear_stale_savedir_ota()
-    if proto.is_android() or not has_savedir_ota_marker() then return end
-    local FS = love and love.filesystem
-    if not FS then return end
-    local function rm_dir(dir)
-        local ok, items = pcall(FS.getDirectoryItems, dir)
-        if not ok or type(items) ~= "table" then return end
-        for _, name in ipairs(items) do
-            pcall(FS.remove, dir .. "/" .. name)
-        end
-    end
-    rm_dir("kr_mp/assets")
-    rm_dir("kr_mp")
-    pcall(FS.remove, "kr_mp/assets")
-    pcall(FS.remove, "kr_mp")
-    pcall(FS.remove, "kr_mp_ota_active.txt")
-end
-
-local function pc_client_path(rel)
-    local base = win_util.get_base_dir()
-    return base:gsub("[/\\]+$", "") .. "\\" .. rel:gsub("/", "\\")
-end
-
-local function probe_pc_gamedir_writable()
-    local probe = pc_client_path("kr_mp/.ota_write_probe")
-    local dir = probe:match("^(.+)\\[^\\]+$")
-    if dir then win_util.ensure_dir(dir) end
-    local ok = win_util.write_file_utf8(probe, "ok")
-    if ok then
-        win_util.delete_file_utf8(probe)
-        return true
-    end
-    return false
-end
-
-local function read_local_client_file(rel)
-    -- Android (or PC using SaveDir fallback OTA) reads through love.filesystem first
-    if proto.is_android() or has_savedir_ota_marker() then
-        if love and love.filesystem and love.filesystem.read then
-            local ok, data = pcall(love.filesystem.read, rel)
-            if ok and type(data) == "string" then return data end
-        end
-        if proto.is_android() then return nil end
-    end
-    -- PC reads directly from source base directory using Win32 CreateFileW (handles Chinese paths!)
-    local data = win_util.read_file_utf8(pc_client_path(rel))
-    if type(data) == "string" then return data end
-    if love and love.filesystem and love.filesystem.read then
-        local ok, ldata = pcall(love.filesystem.read, rel)
-        if ok and type(ldata) == "string" then return ldata end
-    end
-    return nil
-end
-
-local function write_local_client_file(rel, bytes, use_savedir)
-    if proto.is_android() or use_savedir then
-        local FS = love and love.filesystem
-        if not FS or not FS.write then return false, "no_love_fs" end
-        local dir = rel:match("^(.+)/[^/]+$")
-        if dir and dir ~= "" then
-            pcall(FS.createDirectory, dir)
-        end
-        local ok, err = FS.write(rel, bytes)
-        return ok == true, err
-    end
-    -- PC writes directly into source base directory via Win32 WideChar APIs (supports Chinese paths & new subdirs!)
-    local p = pc_client_path(rel)
-    local dir = p:match("^(.+)\\[^\\]+$")
-    if dir and dir ~= "" then
-        win_util.ensure_dir(dir)
-    end
-    return win_util.write_file_utf8(p, bytes)
-end
-
-updater._read_local_client_file = read_local_client_file
-updater._write_local_client_file = write_local_client_file
+updater._read_local_client_file = updater_ota.read_local_client_file
+updater._write_local_client_file = updater_ota.write_local_client_file
+updater.read_bad_version = updater_ota.read_bad_version
+updater.read_pending = updater_ota.read_pending
 
 function updater:init(boot, overlay)
     self.boot = boot
@@ -600,11 +518,19 @@ function updater:start_check(manual)
 end
 
 -- Compute which kr_mp/* files differ from remote manifest.json (never overwrites UH.lua bootloader!)
-function updater:_compute_ota_diff(mf_obj)
+function updater:_compute_ota_diff(mf_obj, expected_ver)
     if type(mf_obj) ~= "table" or type(mf_obj.files) ~= "table" then
-        return nil
+        return nil, "invalid_manifest"
     end
-    -- Do not auto-apply breaking protocol jump silently without checking protocol compatibility
+    -- Reject breaking cross-protocol OTA jumps cleanly (require full package download)
+    if mf_obj.protocol ~= nil and tonumber(mf_obj.protocol) ~= proto.PROTOCOL_VER then
+        return nil, "protocol_mismatch"
+    end
+    -- Guard against mirror CDN skew where version.json and manifest.json disagree
+    if type(expected_ver) == "string" and #expected_ver > 0
+        and mf_obj.version ~= nil and tostring(mf_obj.version) ~= expected_ver then
+        return nil, "manifest_version_mismatch"
+    end
     local changed = {}
     local function inspect_map(tbl)
         if type(tbl) ~= "table" then return end
@@ -618,7 +544,7 @@ function updater:_compute_ota_diff(mf_obj)
         for _, rel in ipairs(keys) do
             local want_sha = tostring(tbl[rel] or ""):upper()
             if #want_sha == 64 then
-                local local_bytes = read_local_client_file(rel)
+                local local_bytes = updater_ota.read_local_client_file(rel)
                 local cur_sha = local_bytes and sha256_hex(local_bytes) or ""
                 if cur_sha ~= want_sha then
                     changed[#changed + 1] = { rel = rel, sha256 = want_sha }
@@ -628,7 +554,7 @@ function updater:_compute_ota_diff(mf_obj)
     end
     inspect_map(mf_obj.files)
     inspect_map(mf_obj.assets)
-    return changed
+    return changed, nil
 end
 
 function updater:start_ota_apply()
@@ -734,6 +660,9 @@ function updater:request_update_action()
     elseif self.ota_ready then
         return self:start_ota_apply()
     elseif self.has_update then
+        if self.ota_blocked_reason == "protocol_mismatch" then
+            return self:open_download_page()
+        end
         if not self.ota_manifest_tried_manual and not self.checking then
             self.ota_manifest_tried_manual = true
             self.auto_apply_on_ready = true
@@ -768,51 +697,44 @@ function updater:open_download_page()
 end
 
 function updater:_commit_ota_files(files_map)
-    local use_savedir = proto.is_android()
-    if not use_savedir and not probe_pc_gamedir_writable() then
-        use_savedir = true
+    local expect_hashes = {}
+    for _, item in ipairs(self.ota_changed_files or {}) do
+        if item.rel and item.sha256 then expect_hashes[item.rel] = item.sha256:upper() end
+    end
+    local target_ver = tostring(self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION)
+    local ok, cerr, written, use_savedir = updater_ota.commit_files({
+        files_map = files_map,
+        expected_hashes = expect_hashes,
+        manifest_raw = self.ota_manifest_raw,
+        target_version = target_ver,
+        prev_version = proto.MOD_VERSION,
+        sha256_fn = sha256_hex,
+        log_fn = self.boot and function(msg) self.boot:log("%s", msg) end or nil,
+    })
+    if not ok then
+        self.last_ota_err = tostring(cerr)
         if self.boot then
-            self.boot:log("[UPDATER] GameDir read-only/UAC; committing OTA to SaveDir fallback")
+            self.boot:log("[UPDATER] Atomic OTA commit failed (savedir=%s): %s", tostring(use_savedir), tostring(cerr))
         end
-    end
-    local written = 0
-    for rel, bytes in pairs(files_map) do
-        local ok_w, werr = write_local_client_file(rel, bytes, use_savedir)
-        if not ok_w then
-            if self.boot then
-                self.boot:log("[UPDATER] OTA write failed for %s (savedir=%s): %s", tostring(rel), tostring(use_savedir), tostring(werr))
-            end
-            if self.overlay then
-                self.overlay:show_toast("写入热更新文件失败：" .. tostring(werr), 4.5)
-            end
-            return false
+        if self.overlay then
+            self.overlay:show_toast("写入热更新失败（已自动保持原文件完整）：" .. tostring(cerr), 4.5)
         end
-        written = written + 1
-    end
-    if self.ota_manifest_raw then
-        write_local_client_file("kr_mp/manifest.json", self.ota_manifest_raw, use_savedir)
-    end
-    if use_savedir then
-        if love and love.filesystem and love.filesystem.write then
-            pcall(love.filesystem.write, "kr_mp_ota_active.txt",
-                tostring(self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION) .. "\n" .. tostring(os.time()))
-        end
-    else
-        clear_stale_savedir_ota()
+        return false
     end
     self.ota_applied = true
-    self.ota_applied_ver = self.ota_manifest_ver or self.latest_version or proto.MOD_VERSION
+    self.ota_applied_ver = target_ver
     self.ota_ready = false
     self.has_update = false
     self.ota_changed_files = nil
     self.last_ota_err = nil
+    self.ota_blocked_reason = nil
     if self.boot then
-        self.boot:log("[UPDATER] OTA hot-update applied! (%d files -> v%s, savedir=%s)",
+        self.boot:log("[UPDATER] Atomic OTA committed! (%d files -> v%s, savedir=%s, pending boot-confirm)",
             written, tostring(self.ota_applied_ver), tostring(use_savedir))
     end
     if self.overlay then
         self.overlay:show_toast(
-            string.format("热更新完成（共更新 %d 个文件至 v%s）！点击右上角「重启生效」或重开游戏即可！",
+            string.format("热更新完成（共更新 %d 个文件至 v%s，支持启动异常自动回滚）！点击「重启生效」即可！",
                 written, tostring(self.ota_applied_ver)),
             6.0
         )
@@ -893,22 +815,58 @@ function updater:update(dt)
         self.server_win_size = math.floor(tonumber(obj.server_win_size))
     end
     self.server_remote_ver = remote_ver
+    self.server_version = (type(obj.server_version) == "string" and #obj.server_version > 0) and obj.server_version or nil
     if obj.download_gitee and tostring(obj.download_gitee) ~= "" then
         self.download_url = tostring(obj.download_gitee)
     elseif obj.download_github and tostring(obj.download_github) ~= "" then
         self.download_url = tostring(obj.download_github)
     end
 
-    -- Inspect manifest.json for incremental file-level OTA updates
+    -- Inspect manifest.json for incremental file-level OTA updates (protocol & bad-version gated)
     local mf_changed = nil
     local mf_ver = remote_ver
-    if type(res.manifest_body) == "string" and #res.manifest_body > 10 then
+    local proto_blocked = (obj.protocol ~= nil and tonumber(obj.protocol) ~= proto.PROTOCOL_VER)
+    local bad_info = updater_ota.read_bad_version()
+    local bad_ver = (type(bad_info) == "table" and type(bad_info.version) == "string") and bad_info.version or nil
+    local skipped_bad = (bad_ver ~= nil and bad_ver == remote_ver)
+    self.ota_blocked_reason = nil
+    self.ota_ready = false
+
+    if proto_blocked then
+        self.ota_blocked_reason = "protocol_mismatch"
+        if self.boot then
+            self.boot:log("[UPDATER] OTA blocked: remote protocol=%s != local=%d (full package required)",
+                tostring(obj.protocol), proto.PROTOCOL_VER)
+        end
+    elseif skipped_bad then
+        self.ota_blocked_reason = "bad_version:" .. bad_ver
+        if self.boot then
+            self.boot:log("[UPDATER] Skipping previously rolled-back bad OTA version v%s", bad_ver)
+        end
+    elseif type(res.manifest_body) == "string" and #res.manifest_body > 10 then
         local mf_obj = proto.decode(res.manifest_body)
         if type(mf_obj) == "table" and type(mf_obj.files) == "table" then
             mf_ver = tostring(mf_obj.version or remote_ver)
-            if not updater.is_newer(proto.MOD_VERSION, mf_ver) then
-                mf_changed = self:_compute_ota_diff(mf_obj)
-                if mf_changed and #mf_changed > 0 then
+            if bad_ver ~= nil and bad_ver == mf_ver then
+                skipped_bad = true
+                self.ota_blocked_reason = "bad_version:" .. bad_ver
+            elseif not updater.is_newer(proto.MOD_VERSION, mf_ver) then
+                local diff, diff_err = self:_compute_ota_diff(mf_obj, remote_ver)
+                if diff_err == "protocol_mismatch" then
+                    proto_blocked = true
+                    self.ota_blocked_reason = "protocol_mismatch"
+                    if self.boot then
+                        self.boot:log("[UPDATER] Manifest protocol=%s != local=%d; rejecting OTA",
+                            tostring(mf_obj.protocol), proto.PROTOCOL_VER)
+                    end
+                elseif diff_err then
+                    self.ota_blocked_reason = diff_err
+                    if self.boot then
+                        self.boot:log("[UPDATER] Skipping OTA diff (%s): remote=%s manifest=%s",
+                            tostring(diff_err), remote_ver, mf_ver)
+                    end
+                elseif diff and #diff > 0 then
+                    mf_changed = diff
                     self.ota_ready = true
                     self.ota_changed_files = mf_changed
                     self.ota_manifest_raw = res.manifest_body
@@ -924,12 +882,21 @@ function updater:update(dt)
     local ver_newer = updater.is_newer(remote_ver, proto.MOD_VERSION)
     local has_hotfix = (mf_changed ~= nil and #mf_changed > 0)
 
-    if ver_newer or has_hotfix then
+    if skipped_bad then
+        self.has_update = false
+        self.ota_ready = false
+        self.status_text = "跳过异常版"
+        if self.manual_notify and self.overlay then
+            self.overlay:show_toast(
+                string.format("版本 v%s 曾因启动异常自动回滚，已跳过热更（请等待新版本修复或前往下载页）。", bad_ver), 5.0)
+        end
+    elseif ver_newer or has_hotfix then
         self.has_update = true
-        self.status_text = ver_newer and ("新版 v" .. remote_ver) or string.format("热补丁(%d)", #mf_changed)
+        self.status_text = proto_blocked and ("需下整包 v" .. remote_ver)
+            or (ver_newer and ("新版 v" .. remote_ver) or string.format("热补丁(%d)", #mf_changed))
         if self.boot then
-            self.boot:log("[UPDATER] Update available: remote=v%s local=v%s ota_files=%d via %s",
-                remote_ver, proto.MOD_VERSION, mf_changed and #mf_changed or 0, tostring(res.backend))
+            self.boot:log("[UPDATER] Update available: remote=v%s local=v%s ota_files=%d blocked=%s via %s",
+                remote_ver, proto.MOD_VERSION, mf_changed and #mf_changed or 0, tostring(self.ota_blocked_reason), tostring(res.backend))
         end
         if want_auto_apply and self.ota_ready then
             self.manual_notify = false
@@ -938,7 +905,9 @@ function updater:update(dt)
         end
         if self.overlay then
             local msg
-            if self.ota_ready then
+            if proto_blocked then
+                msg = string.format("发现跨协议大版本 v%s（协议升级），无法增量热更新，请点击右上角按钮前往下载完整补丁包！", remote_ver)
+            elseif self.ota_ready then
                 msg = string.format("发现联机补丁更新 v%s（仅需增量更新 %d 个文件），点击右上角绿色按钮一键热更新，无需重装！",
                     mf_ver, #self.ota_changed_files)
             else

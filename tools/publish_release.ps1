@@ -5,12 +5,15 @@
     [string]$BodyFile = "",
     [switch]$SkipPackage,
     [switch]$SkipGitPush,
+    [switch]$SkipChecks,
+    [switch]$AllowDirty,
     [switch]$GitHubOnly,
     [switch]$GiteeOnly,
     [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.Net.Http
 
@@ -144,7 +147,7 @@ try {
     }
 
     # --- 1. Load version & notes ---
-    $verObj = Get-Content (Join-Path $Root "version.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $verObj = Get-Content -LiteralPath (Join-Path $Root "version.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $Version) { $Version = [string]$verObj.version }
     $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
     $VerNum = $Tag.TrimStart("v")
@@ -152,8 +155,8 @@ try {
     if (-not $Title) {
         $Title = "$Tag 赤羽的王国保卫战联机器 (FL 8.2.0)"
     }
-    if ($BodyFile -and (Test-Path $BodyFile)) {
-        $Body = Get-Content $BodyFile -Raw -Encoding UTF8
+    if ($BodyFile -and (Test-Path -LiteralPath $BodyFile)) {
+        $Body = Get-Content -LiteralPath $BodyFile -Raw -Encoding UTF8
     } elseif (-not $Body) {
         $Body = @"
 > **新手下载必看（别下错了！）**
@@ -172,16 +175,163 @@ $($verObj.notes)
 "@
     }
 
+    function Resolve-ToolExe([string[]]$CmdNames, [string[]]$FallbackPaths = @()) {
+        foreach ($p in $FallbackPaths) {
+            if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+        }
+        foreach ($n in $CmdNames) {
+            $c = Get-Command $n -ErrorAction SilentlyContinue
+            if ($c -and $c.Source) { return $c.Source }
+        }
+        return $null
+    }
+
+    function Ensure-LocalGitTag([string]$TagName) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & git rev-parse -q --verify "refs/tags/$TagName" *> $null
+            $exists = ($LASTEXITCODE -eq 0)
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        if (-not $exists) {
+            Write-Host "  本地尚未创建标签 $TagName，正在基于 HEAD 创建..." -ForegroundColor Yellow
+            & git tag $TagName
+            if ($LASTEXITCODE -ne 0) { throw "创建本地标签 $TagName 失败" }
+        }
+    }
+
+    function Invoke-ReleasePreflightGate([string]$RootDir, [object]$VerMeta, [bool]$AllowDirtyTree) {
+        Write-Host ""
+        Write-Host ">>> [预检] 正在执行 Release Pre-flight Gate..." -ForegroundColor Cyan
+
+        # Gate 1: Git clean working tree check (unless -AllowDirty)
+        if (-not $AllowDirtyTree) {
+            Write-Host "  [1/6] 检查 Git 工作区洁净度 (git status --porcelain)..." -ForegroundColor Gray
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $dirtyLines = @(& git status --porcelain)
+                $gitRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prev
+            }
+            if ($gitRc -ne 0) { throw "git status 执行失败 (exit=$gitRc)" }
+            if ($dirtyLines.Count -gt 0) {
+                Write-Host "  [FAIL] 检测到未提交或未追踪的文件：" -ForegroundColor Red
+                foreach ($dl in $dirtyLines) {
+                    Write-Host "    $dl" -ForegroundColor Yellow
+                }
+                throw "发版拦停：Git 工作区不洁净！请先提交全部改动（含 manifest.json / version.json），或显式传入 -AllowDirty 跳过。"
+            }
+            Write-Host "  [OK] Git 工作区洁净 √" -ForegroundColor Green
+        } else {
+            Write-Host "  [1/6] 已传入 -AllowDirty，跳过 Git 工作区洁净检查。" -ForegroundColor Yellow
+        }
+
+        $pyExe = Resolve-ToolExe @("python", "python3")
+        if (-not $pyExe) { throw "发版预检失败：未找到 python / python3 命令！" }
+        $goExe = Resolve-ToolExe @("go") @("C:\Program Files\Go\bin\go.exe")
+        if (-not $goExe) { throw "发版预检失败：未找到 Go 工具链！" }
+        $nodeExe = Resolve-ToolExe @("node")
+        if (-not $nodeExe) { throw "发版预检失败：未找到 Node.js 工具链！" }
+
+        # Gate 2: Static constitution lint + version/protocol consistency + manifest SHA-256
+        Write-Host "  [2/6] 运行静态宪法检查与清单校验 (tools/lint_krmp.py --check-manifest)..." -ForegroundColor Gray
+        & $pyExe (Join-Path $RootDir "tools\lint_krmp.py") --check-manifest
+        if ($LASTEXITCODE -ne 0) { throw "发版拦停：lint_krmp.py 静态检查或清单校验失败！" }
+
+        # Gate 3: Full LuaJIT unit tests
+        Write-Host "  [3/6] 运行全量 LuaJIT 单元测试 (tools/run_unit_tests.py --no-lint)..." -ForegroundColor Gray
+        & $pyExe (Join-Path $RootDir "tools\run_unit_tests.py") --no-lint
+        if ($LASTEXITCODE -ne 0) { throw "发版拦停：LuaJIT 单元测试未全部通过！" }
+
+        # Gate 4: Go server vet + test
+        Write-Host "  [4/6] 运行 Go 服务端 vet 与单元测试 (server/: go vet & go test)..." -ForegroundColor Gray
+        Push-Location (Join-Path $RootDir "server")
+        try {
+            & $goExe vet ./...
+            if ($LASTEXITCODE -ne 0) { throw "发版拦停：server go vet ./... 失败！" }
+            & $goExe test ./...
+            if ($LASTEXITCODE -ne 0) { throw "发版拦停：server go test ./... 失败！" }
+        } finally {
+            Pop-Location
+        }
+        Write-Host "  [OK] Go 服务端测试通过 √" -ForegroundColor Green
+
+        # Gate 5: EdgeOne cloud report Node tests
+        Write-Host "  [5/6] 运行 EdgeOne 云端报错单测 (tests/verify_cloud_report_edgeone.mjs)..." -ForegroundColor Gray
+        & $nodeExe (Join-Path $RootDir "tests\verify_cloud_report_edgeone.mjs")
+        if ($LASTEXITCODE -ne 0) { throw "发版拦停：verify_cloud_report_edgeone.mjs 失败！" }
+
+        # Gate 6: Go server binaries freshness & version.json SHA-256 verification
+        Write-Host "  [6/6] 检查 Go 服务端二进制新鲜度与哈希一致性..." -ForegroundColor Gray
+        $winBin = Join-Path $RootDir "server\kr-mp-server.exe"
+        $linBin = Join-Path $RootDir "server\kr-mp-server-linux-amd64"
+        $needRebuild = (-not (Test-Path -LiteralPath $winBin)) -or (-not (Test-Path -LiteralPath $linBin))
+        if (-not $needRebuild) {
+            $goSrcs = @(Get-ChildItem -LiteralPath (Join-Path $RootDir "server") -Filter "*.go" -File | Where-Object { $_.Name -notlike "*_test.go" })
+            $goMod = Join-Path $RootDir "server\go.mod"
+            if (Test-Path -LiteralPath $goMod) { $goSrcs += (Get-Item -LiteralPath $goMod) }
+            $newestGo = ($goSrcs | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)
+            if ($newestGo) {
+                $winTs = (Get-Item -LiteralPath $winBin).LastWriteTimeUtc
+                $linTs = (Get-Item -LiteralPath $linBin).LastWriteTimeUtc
+                if ($newestGo.LastWriteTimeUtc -gt $winTs -or $newestGo.LastWriteTimeUtc -gt $linTs) {
+                    Write-Host "  [重编] server/$($newestGo.Name) 新于现有服务端二进制，正在自动重编..." -ForegroundColor Yellow
+                    $needRebuild = $true
+                }
+            }
+        } else {
+            Write-Host "  [重编] 缺少 Windows/Linux 服务端二进制，正在自动编译..." -ForegroundColor Yellow
+        }
+        if ($needRebuild) {
+            & powershell -ExecutionPolicy Bypass -File (Join-Path $RootDir "tools\build_server.ps1") -Linux
+            if ($LASTEXITCODE -ne 0) { throw "发版拦停：自动重编 Go 服务端失败！" }
+        }
+
+        if ($VerMeta.server_win_sha256) {
+            $actualWinSha = (Get-FileHash -LiteralPath $winBin -Algorithm SHA256).Hash.ToUpperInvariant()
+            $wantWinSha = ([string]$VerMeta.server_win_sha256).ToUpperInvariant()
+            if ($actualWinSha -ne $wantWinSha) {
+                $winSz = (Get-Item -LiteralPath $winBin).Length
+                throw "发版拦停：server/kr-mp-server.exe SHA-256 与 version.json 不一致！`n  version.json: $wantWinSha`n  实际产物    : $actualWinSha (size=$winSz)`n请先更新 version.json 并提交后再发版。"
+            }
+        }
+        if ($VerMeta.server_linux_sha256) {
+            $actualLinSha = (Get-FileHash -LiteralPath $linBin -Algorithm SHA256).Hash.ToUpperInvariant()
+            $wantLinSha = ([string]$VerMeta.server_linux_sha256).ToUpperInvariant()
+            if ($actualLinSha -ne $wantLinSha) {
+                $linSz = (Get-Item -LiteralPath $linBin).Length
+                throw "发版拦停：server/kr-mp-server-linux-amd64 SHA-256 与 version.json 不一致！`n  version.json: $wantLinSha`n  实际产物    : $actualLinSha (size=$linSz)`n请先更新 version.json 并提交后再发版。"
+            }
+        }
+        Write-Host "  [OK] 服务端二进制新鲜度与 SHA-256 校验通过 √" -ForegroundColor Green
+        Write-Host ">>> [预检 √] Release Pre-flight Gate 全部通过！" -ForegroundColor Green
+    }
+
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host "  KR-MP 官方 API 双平台自动发版工具 ($Tag)" -ForegroundColor Yellow
     Write-Host "============================================================" -ForegroundColor Cyan
 
+    # --- 1.5 Release Pre-flight Gate ---
+    if (-not $SkipChecks) {
+        Invoke-ReleasePreflightGate -RootDir $Root -VerMeta $verObj -AllowDirtyTree:$AllowDirty.IsPresent
+    } else {
+        Write-Host "[警告] 已显式传入 -SkipChecks，跳过 Release Pre-flight Gate（仅限维护者紧急发版）！" -ForegroundColor Yellow
+    }
+
     # --- 2. Build/verify dist zips ---
     $ClientZip = Join-Path $Root "dist\KR-MP-FL8.2.0-$Tag-client-patch.zip"
     $FullZip   = Join-Path $Root "dist\KR-MP-FL8.2.0-$Tag-full-and-server.zip"
-    if (-not $SkipPackage -or -not (Test-Path $ClientZip) -or -not (Test-Path $FullZip)) {
+    if (-not $SkipPackage -or -not (Test-Path -LiteralPath $ClientZip) -or -not (Test-Path -LiteralPath $FullZip)) {
         Write-Host "[打包] 正在生成 $Tag 双份发行压缩包..." -ForegroundColor Cyan
-        & powershell -ExecutionPolicy Bypass -File (Join-Path $Root "tools\package_release.ps1") -Version $VerNum
+        $pkgArgs = @("-ExecutionPolicy", "Bypass", "-File", (Join-Path $Root "tools\package_release.ps1"), "-Version", $VerNum)
+        if (-not $SkipChecks) {
+            $pkgArgs += "-SkipGenerateManifest"
+        }
+        & powershell @pkgArgs
         if ($LASTEXITCODE -ne 0) { throw "package_release.ps1 失败" }
     }
     $Assets = @($ClientZip, $FullZip)
@@ -190,8 +340,8 @@ $($verObj.notes)
     if (Test-Path -LiteralPath $WinSrvBin)   { $Assets += $WinSrvBin }
     if (Test-Path -LiteralPath $LinuxSrvBin) { $Assets += $LinuxSrvBin }
     foreach ($a in $Assets) {
-        if (-not (Test-Path $a)) { throw "未找到发布压缩包: $a" }
-        Write-Host ("  [资产] {0} ({1:N1} KB)" -f (Split-Path -Leaf $a), ((Get-Item $a).Length / 1KB)) -ForegroundColor Gray
+        if (-not (Test-Path -LiteralPath $a)) { throw "未找到发布压缩包: $a" }
+        Write-Host ("  [资产] {0} ({1:N1} KB)" -f (Split-Path -Leaf $a), ((Get-Item -LiteralPath $a).Length / 1KB)) -ForegroundColor Gray
     }
 
     # --- 3. Resolve targets & tokens ---
@@ -226,8 +376,9 @@ $($verObj.notes)
             Write-Host ""
             Write-Host ">>> [GitHub] $($ghInfo.Owner)/$($ghInfo.Repo) ($Tag)" -ForegroundColor Cyan
             if (-not $SkipGitPush) {
-                Write-Host "  推送分支与标签到 GitHub..." -ForegroundColor Gray
-                & git push github main --tags
+                Ensure-LocalGitTag $Tag
+                Write-Host "  推送 main 分支与显式标签 refs/tags/$Tag 到 GitHub..." -ForegroundColor Gray
+                & git push github main "refs/tags/$Tag"
                 if ($LASTEXITCODE -ne 0) { throw "git push github 失败" }
             }
 
@@ -296,8 +447,9 @@ $($verObj.notes)
             Write-Host ""
             Write-Host ">>> [Gitee] $($geInfo.Owner)/$($geInfo.Repo) ($Tag)" -ForegroundColor Cyan
             if (-not $SkipGitPush) {
-                Write-Host "  推送分支与标签到 Gitee..." -ForegroundColor Gray
-                & git push gitee main --tags
+                Ensure-LocalGitTag $Tag
+                Write-Host "  推送 main 分支与显式标签 refs/tags/$Tag 到 Gitee..." -ForegroundColor Gray
+                & git push gitee main "refs/tags/$Tag"
                 if ($LASTEXITCODE -ne 0) { throw "git push gitee 失败（请先运行 配置API发版令牌.bat 保存 Gitee 凭据）" }
             }
 

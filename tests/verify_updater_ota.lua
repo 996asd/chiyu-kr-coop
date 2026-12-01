@@ -194,5 +194,284 @@ do
     updater.start_ota_apply = orig_start_ota
 end
 
+-- 8. P0-2: Protocol compatibility check & version skew guard
+do
+    local diff_bad_proto, err_proto = updater:_compute_ota_diff({
+        version = "3.0.0",
+        protocol = proto.PROTOCOL_VER + 1,
+        files = { ["kr_mp/boot.lua"] = string.rep("A", 64) },
+    }, "3.0.0")
+    check("p02_reject_protocol_mismatch",
+        diff_bad_proto == nil and err_proto == "protocol_mismatch",
+        tostring(err_proto))
+
+    local diff_skew, err_skew = updater:_compute_ota_diff({
+        version = "2.5.12",
+        protocol = proto.PROTOCOL_VER,
+        files = { ["kr_mp/boot.lua"] = string.rep("A", 64) },
+    }, "2.5.13")
+    check("p02_reject_manifest_version_skew",
+        diff_skew == nil and err_skew == "manifest_version_mismatch",
+        tostring(err_skew))
+
+    -- updater:update() with mismatched remote protocol refuses OTA and routes click to download page
+    local dl_opened = 0
+    local orig_open_dl = updater.open_download_page
+    updater.open_download_page = function() dl_opened = dl_opened + 1; return true end
+    local res_q = { {
+        ok = true,
+        url = "mock://version.json",
+        backend = "mock",
+        body = proto.encode({ version = "3.0.0", protocol = proto.PROTOCOL_VER + 1 }),
+        manifest_body = proto.encode({
+            version = "3.0.0",
+            protocol = proto.PROTOCOL_VER + 1,
+            files = { ["kr_mp/boot.lua"] = string.rep("B", 64) },
+        }),
+        manifest_base = "mock://client/",
+    } }
+    updater.checking = true
+    updater._channel = { pop = function() return table.remove(res_q, 1) end }
+    updater:update(0.016)
+    check("p02_update_blocks_proto_jump",
+        updater.has_update == true and updater.ota_ready == false and updater.ota_blocked_reason == "protocol_mismatch",
+        tostring(updater.ota_blocked_reason))
+    updater:request_update_action()
+    check("p02_proto_jump_click_opens_download", dl_opened == 1, "dl_opened=" .. tostring(dl_opened))
+    updater.open_download_page = orig_open_dl
+end
+
+-- 9. P0-2: PC Same-Volume Atomic Staging/Commit + UH.lua Auto-Rollback (boot fail & attempts>2) + Bad-Ver Skip + 30-Frame Confirm
+if win_util.is_windows() then
+    local updater_ota = require("kr_mp.updater_ota")
+    local tmp_root = (win_util.get_env_utf8("TEMP") or "C:\\Windows\\Temp") .. "\\KRMP_P02_原子热更_" .. tostring(os.time())
+    local saved_love = _G.love
+    local saved_boot = package.loaded["kr_mp.boot"]
+    local saved_rb_flag = _G.KR_MP_OTA_ROLLED_BACK
+    _G.love = {
+        system = { getOS = function() return "Windows" end },
+        filesystem = {
+            getSourceBaseDirectory = function() return tmp_root end,
+        },
+    }
+
+    local v1_code = "-- stable v1\nreturn 'v1'\n"
+    local v2_code = "-- broken v2\nreturn 'v2'\n"
+    local added_code = "-- brand new file\nreturn 'new'\n"
+    win_util.ensure_dir(tmp_root .. "\\kr_mp")
+    win_util.write_file_utf8(tmp_root .. "\\kr_mp\\sample_mod.lua", v1_code)
+
+    -- 9a. Mid-staging SHA mismatch aborts without modifying live file
+    local ok_bad, bad_err = updater_ota.commit_files({
+        files_map = { ["kr_mp/sample_mod.lua"] = v2_code },
+        expected_hashes = { ["kr_mp/sample_mod.lua"] = string.rep("0", 64) },
+        target_version = "2.5.99",
+        prev_version = proto.MOD_VERSION,
+        use_savedir = false,
+        sha256_fn = updater.sha256_hex,
+    })
+    check("p02_stage_sha_mismatch_aborts",
+        ok_bad == false and tostring(bad_err):find("stage_verify_failed", 1, true) ~= nil
+        and win_util.read_file_utf8(tmp_root .. "\\kr_mp\\sample_mod.lua") == v1_code,
+        tostring(bad_err))
+
+    -- 9b. Valid atomic commit updates live file, creates .ota_backup & kr_mp_ota_pending.json, cleans .ota_stage
+    local ok_c, cerr, cnt = updater_ota.commit_files({
+        files_map = {
+            ["kr_mp/sample_mod.lua"] = v2_code,
+            ["kr_mp/added_mod.lua"] = added_code,
+        },
+        expected_hashes = {
+            ["kr_mp/sample_mod.lua"] = updater.sha256_hex(v2_code),
+            ["kr_mp/added_mod.lua"] = updater.sha256_hex(added_code),
+        },
+        target_version = "2.5.99",
+        prev_version = proto.MOD_VERSION,
+        use_savedir = false,
+        sha256_fn = updater.sha256_hex,
+    })
+    check("p02_pc_atomic_commit_ok", ok_c == true and cnt == 2, tostring(cerr))
+    check("p02_pc_live_updated", win_util.read_file_utf8(tmp_root .. "\\kr_mp\\sample_mod.lua") == v2_code)
+    check("p02_pc_added_written", win_util.read_file_utf8(tmp_root .. "\\kr_mp\\added_mod.lua") == added_code)
+    check("p02_pc_backup_has_v1", win_util.read_file_utf8(tmp_root .. "\\kr_mp\\.ota_backup\\sample_mod.lua") == v1_code)
+    check("p02_pc_stage_cleaned", not win_util.dir_exists(tmp_root .. "\\kr_mp\\.ota_stage"))
+    local pend0, loc0 = updater_ota.read_pending()
+    check("p02_pc_pending_written",
+        pend0 and loc0 == "pc_gamedir" and pend0.version == "2.5.99" and pend0.attempts == 0,
+        pend0 and tostring(pend0.version) or "nil")
+
+    -- 9c. UH.lua immediate rollback when boot:is_healthy() reports core module failure
+    local UH = dofile("client/UH.lua")
+    local boot_calls = {}
+    local orig_preload_boot = package.preload["kr_mp.boot"]
+    package.loaded["kr_mp.boot"] = nil
+    package.preload["kr_mp.boot"] = function()
+        local b = {}
+        function b:init(tag)
+            boot_calls[#boot_calls + 1] = tag
+            self._ok = (tag == "UH_ROLLBACK")
+            return self
+        end
+        function b:is_healthy()
+            if self._ok then return true, {} end
+            return false, { "kr_mp.hooks: simulated syntax break" }
+        end
+        return b
+    end
+    UH:init()
+    check("p02_uh_boot_fail_triggers_pc_rollback",
+        boot_calls[1] == "UH" and boot_calls[2] == "UH_ROLLBACK"
+        and win_util.read_file_utf8(tmp_root .. "\\kr_mp\\sample_mod.lua") == v1_code
+        and not win_util.file_exists(tmp_root .. "\\kr_mp\\added_mod.lua")
+        and not win_util.file_exists(tmp_root .. "\\kr_mp\\kr_mp_ota_pending.json"),
+        table.concat(boot_calls, ","))
+    local bad_rec = updater_ota.read_bad_version()
+    check("p02_bad_ver_blacklisted", bad_rec and bad_rec.version == "2.5.99", bad_rec and tostring(bad_rec.version) or "nil")
+    check("p02_rolled_back_global_notice",
+        type(_G.KR_MP_OTA_ROLLED_BACK) == "table" and _G.KR_MP_OTA_ROLLED_BACK.version == "2.5.99")
+
+    -- 9d. updater:update() MUST skip blacklisted bad version v2.5.99 to prevent infinite update-crash loop
+    local bad_q = { {
+        ok = true,
+        url = "mock://version.json",
+        backend = "mock",
+        body = proto.encode({ version = "2.5.99", protocol = proto.PROTOCOL_VER }),
+        manifest_body = proto.encode({
+            version = "2.5.99",
+            protocol = proto.PROTOCOL_VER,
+            files = { ["kr_mp/sample_mod.lua"] = updater.sha256_hex(v2_code) },
+        }),
+        manifest_base = "mock://client/",
+    } }
+    updater.checking = true
+    updater._channel = { pop = function() return table.remove(bad_q, 1) end }
+    updater:update(0.016)
+    check("p02_updater_skips_blacklisted_ver",
+        updater.ota_ready == false and updater.has_update == false and updater.status_text == "跳过异常版",
+        tostring(updater.status_text))
+
+    -- 9e. UH.lua attempts > 2 auto-rollback (simulating two early frame crashes before 30-frame confirm)
+    updater_ota.clear_bad_version()
+    local ok_c2 = updater_ota.commit_files({
+        files_map = { ["kr_mp/sample_mod.lua"] = v2_code },
+        target_version = "2.5.98",
+        prev_version = proto.MOD_VERSION,
+        use_savedir = false,
+        sha256_fn = updater.sha256_hex,
+    })
+    check("p02_recommit_for_attempts_test", ok_c2 == true)
+    boot_calls = {}
+    package.loaded["kr_mp.boot"] = nil
+    package.preload["kr_mp.boot"] = function()
+        local b = {}
+        function b:init(tag) boot_calls[#boot_calls + 1] = tag; return self end
+        function b:is_healthy() return true, {} end
+        return b
+    end
+    -- Boot 1 (attempts -> 1, crashes before 30 frames)
+    UH:init()
+    local p1 = updater_ota.read_pending()
+    -- Boot 2 (attempts -> 2, crashes before 30 frames)
+    package.loaded["kr_mp.boot"] = nil
+    UH:init()
+    local p2 = updater_ota.read_pending()
+    -- Boot 3 (attempts -> 3 > 2 -> immediate pre-boot auto-rollback!)
+    package.loaded["kr_mp.boot"] = nil
+    UH:init()
+    local bad2 = updater_ota.read_bad_version()
+    check("p02_attempts_exceeded_auto_rollback",
+        p1 and p1.attempts == 1 and p2 and p2.attempts == 2
+        and boot_calls[3] == "UH_ROLLBACK"
+        and win_util.read_file_utf8(tmp_root .. "\\kr_mp\\sample_mod.lua") == v1_code
+        and bad2 and bad2.version == "2.5.98",
+        table.concat(boot_calls, ","))
+
+    -- 9f. 30-frame survival confirms boot & cleans pending + backup + stale bad_ver
+    local ok_c3 = updater_ota.commit_files({
+        files_map = { ["kr_mp/sample_mod.lua"] = v2_code },
+        target_version = "2.6.0",
+        prev_version = proto.MOD_VERSION,
+        use_savedir = false,
+        sha256_fn = updater.sha256_hex,
+    })
+    check("p02_commit_for_confirm_test", ok_c3 == true)
+    local confirmed = updater_ota.confirm_boot_success(nil)
+    check("p02_confirm_clears_pending_backup_and_old_bad",
+        confirmed == true
+        and not win_util.file_exists(tmp_root .. "\\kr_mp\\kr_mp_ota_pending.json")
+        and not win_util.file_exists(tmp_root .. "\\kr_mp\\.ota_backup\\sample_mod.lua")
+        and updater_ota.read_bad_version() == nil)
+
+    -- 9g. Android SaveDir atomic commit + rollback to built-in
+    local mem_fs = {}
+    local saved_android = _G.IS_ANDROID
+    _G.IS_ANDROID = true
+    _G.love = {
+        system = { getOS = function() return "Android" end },
+        filesystem = {
+            getSaveDirectory = function() return "/data/save" end,
+            getRealDirectory = function(p) return mem_fs[p] and "/data/save" or "/apk/game.love" end,
+            getInfo = function(p)
+                if mem_fs[p] ~= nil then return { type = "file" } end
+                local pref = p .. "/"
+                for k in pairs(mem_fs) do
+                    if k:sub(1, #pref) == pref then return { type = "directory" } end
+                end
+                return nil
+            end,
+            getDirectoryItems = function(dir)
+                local seen, out = {}, {}
+                local pref = (dir == "") and "" or (dir .. "/")
+                for k in pairs(mem_fs) do
+                    if k:sub(1, #pref) == pref then
+                        local seg = k:sub(#pref + 1):match("^([^/]+)")
+                        if seg and not seen[seg] then seen[seg] = true; out[#out + 1] = seg end
+                    end
+                end
+                return out
+            end,
+            createDirectory = function() return true end,
+            write = function(p, d) mem_fs[p] = d; return true end,
+            read = function(p) return mem_fs[p] end,
+            remove = function(p) mem_fs[p] = nil; return true end,
+        },
+    }
+    local ok_sd, sd_err = updater_ota.commit_files({
+        files_map = { ["kr_mp/boot.lua"] = v2_code },
+        target_version = "2.5.97",
+        prev_version = proto.MOD_VERSION,
+        use_savedir = true,
+        sha256_fn = updater.sha256_hex,
+    })
+    check("p02_android_savedir_commit_ok",
+        ok_sd == true and mem_fs["kr_mp/boot.lua"] == v2_code and mem_fs["kr_mp_ota_pending.json"] ~= nil,
+        tostring(sd_err))
+    package.loaded["kr_mp.boot"] = nil
+    package.preload["kr_mp.boot"] = function()
+        local b = {}
+        function b:init(tag) self._ok = (tag == "UH_ROLLBACK"); return self end
+        function b:is_healthy() return self._ok, self._ok and {} or { "android_crash" } end
+        return b
+    end
+    UH:init()
+    check("p02_android_savedir_rollback_clears_overlay",
+        mem_fs["kr_mp/boot.lua"] == nil and mem_fs["kr_mp_ota_active.txt"] == nil
+        and mem_fs["kr_mp_ota_pending.json"] == nil and mem_fs["kr_mp_ota_bad_ver.json"] ~= nil)
+
+    -- Restore globals & clean temp test dir
+    _G.IS_ANDROID = saved_android
+    package.preload["kr_mp.boot"] = orig_preload_boot
+    package.loaded["kr_mp.boot"] = saved_boot
+    _G.KR_MP_OTA_ROLLED_BACK = saved_rb_flag
+    for _, rel in ipairs({
+        "\\kr_mp\\sample_mod.lua", "\\kr_mp\\added_mod.lua",
+        "\\kr_mp\\kr_mp_ota_pending.json", "\\kr_mp\\kr_mp_ota_bad_ver.json",
+    }) do win_util.delete_file_utf8(tmp_root .. rel) end
+    for _, sub in ipairs({ "\\kr_mp\\.ota_backup", "\\kr_mp\\.ota_stage", "\\kr_mp", "" }) do
+        win_util.remove_dir_utf8(tmp_root .. sub)
+    end
+    _G.love = saved_love
+end
+
 print(string.format("verify_updater_ota: PASS=%d FAIL=%d", pass, fail))
 assert(fail == 0, "verify_updater_ota failed!")

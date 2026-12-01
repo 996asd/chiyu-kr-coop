@@ -15,6 +15,10 @@ import (
 const (
 	roomCodeAlphabet           = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	defaultLobbyReconnectGrace = 30 * time.Second
+	maxRoomJSONBytes           = 64 * 1024       // 64 KB hard cap on lobby RoomJSON
+	maxTurnCmdsBytes           = 64 * 1024       // 64 KB hard cap on single TURN.cmds payload
+	maxTurnAheadWindow         = 256             // Reject turnID > HighestCompleteTurn + 256
+	maxRoomHistoryBytes        = 8 * 1024 * 1024 // 8 MB hard cap on per-room sparse history
 )
 
 type Seat struct {
@@ -57,12 +61,15 @@ type Room struct {
 	// Seats: index 1 = P1 (Host), index 2 = P2 (Guest)
 	Seats [3]*Seat
 
-	// Active match lockstep cache for fast-forward reconnect
+	// Active match lockstep cache for fast-forward reconnect (Bounded Sparse History)
 	MatchID             string
 	MatchCfgRaw         json.RawMessage
 	TurnTicks           int
 	InputDelayTurns     int
-	Turns               map[int]*TurnBucket
+	Turns               map[int]*TurnBucket // Only holds in-flight turns (> HighestCompleteTurn)
+	History             []SparseTurn        // Archived non-empty finalized turns (<= HighestCompleteTurn)
+	HistoryBytes        int                 // Cumulative byte size of History (capped at maxRoomHistoryBytes)
+	HistoryCapped       bool                // True once History hit maxRoomHistoryBytes
 	HighestCompleteTurn int
 	Paused              bool
 	GameSpeed           int

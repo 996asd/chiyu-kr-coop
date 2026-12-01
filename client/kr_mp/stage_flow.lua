@@ -25,6 +25,9 @@ local stage_flow = {
     auto_enabled = true,
     auto_canceled = false,
     auto_paused_stats = false,
+    local_stats_open = false,
+    peer_stats_open = false,
+    peer_stats_pid = nil,
     countdown = 0,
     launching = false,
     launching_reason = nil,
@@ -54,6 +57,9 @@ function stage_flow:reset()
     self.auto_enabled = true
     self.auto_canceled = false
     self.auto_paused_stats = false
+    self.local_stats_open = false
+    self.peer_stats_open = false
+    self.peer_stats_pid = nil
     self.countdown = 0
     self.launching = false
     self.launching_reason = nil
@@ -103,6 +109,9 @@ function stage_flow:on_outcome(kind, store)
     self._guest_nudge_sent = false
     self.auto_canceled = false
     self.auto_paused_stats = false
+    self.local_stats_open = false
+    self.peer_stats_open = false
+    self.peer_stats_pid = nil
     if kind == "victory" then
         self.stars = (store and store.game_outcome and tonumber(store.game_outcome.stars)) or 3
         self.next_level_idx = catalog.get_next_stage_idx(self.cur_level_idx)
@@ -141,15 +150,64 @@ function stage_flow:on_defeat_view_shown()
     self.active = true
 end
 
-function stage_flow:send_flow_msg(action, target_level)
+local function is_legacy_stats_peer(ver_str)
+    if type(ver_str) ~= "string" or ver_str == "" then return false end
+    local a, b, c = ver_str:match("^(%d+)%.(%d+)%.(%d+)")
+    a, b, c = tonumber(a), tonumber(b), tonumber(c)
+    if not (a and b and c) then return false end
+    local ca, cb, cc = tostring(proto.MOD_VERSION or "2.5.12"):match("^(%d+)%.(%d+)%.(%d+)")
+    ca, cb, cc = tonumber(ca) or 2, tonumber(cb) or 5, tonumber(cc) or 12
+    local min_a, min_b, min_c = ca, cb, cc
+    if min_a > 2 or (min_a == 2 and (min_b > 5 or (min_b == 5 and min_c >= 13))) then
+        min_a, min_b, min_c = 2, 5, 13
+    end
+    if a ~= min_a then return a < min_a end
+    if b ~= min_b then return b < min_b end
+    return c < min_c
+end
+
+function stage_flow:can_sync_stats_flow()
+    local lb = self.lobby
+    if not (lb and lb.transport) then return false end
+    if lb.peer_stats_flow_ok == false then return false end
+    if is_legacy_stats_peer(lb.peer_mod_ver) then return false end
+    if lb.transport:is_online() then
+        return lb.server_stats_flow_ok == true
+    end
+    return true
+end
+
+function stage_flow:send_flow_msg(action, target_level, extra)
     local lb = self.lobby
     if not (lb and lb.transport and lb.transport:is_connected()) then return false end
-    return lb.transport:send({
+    local pkt = {
         t = "MATCH_FLOW",
         pid = lb.local_pid or 1,
         action = action,
         level_idx = target_level,
-    }) == true
+    }
+    if type(extra) == "table" then
+        for k, v in pairs(extra) do
+            if pkt[k] == nil then pkt[k] = v end
+        end
+    end
+    return lb.transport:send(pkt) == true
+end
+
+function stage_flow:sync_local_stats_state(is_open)
+    local lb = self.lobby
+    if not (lb and lb.transport and lb.transport:is_connected()) then return false end
+    if self:can_sync_stats_flow() then
+        return self:send_flow_msg(is_open and "stats_open" or "stats_close", self.cur_level_idx)
+    end
+    if is_open and self.auto_enabled and not self.auto_canceled then
+        self.auto_canceled = true
+        self.countdown = 0
+        if not lb.transport:is_online() or lb.server_direct_next_ok == true then
+            return self:send_flow_msg("cancel_auto", self.cur_level_idx)
+        end
+    end
+    return false
 end
 
 function stage_flow:request_next()
@@ -175,7 +233,7 @@ function stage_flow:request_next()
         end
         self.launching = true
         self.launching_reason = "next"
-        self:send_flow_msg("next", self.next_level_idx)
+        self:send_flow_msg("next", self.next_level_idx, { auto = false })
         if self.overlay then
             self.overlay:show_toast("已向房主发起连战请求：下一关 " .. catalog.get_stage_label(self.next_level_idx), 2.5)
         end
@@ -236,9 +294,41 @@ function stage_flow:on_message(msg)
     local act = msg.action
     local by_pid = tonumber(msg.pid) or (lb.local_pid == 1 and 2 or 1)
 
-    if act == "cancel_auto" then
+    if act == "stats_open" then
+        self.peer_stats_open = true
+        self.peer_stats_pid = by_pid
+        self.auto_paused_stats = true
+        if self.launching and self.launching_reason == "auto_next" then
+            self.launching = false
+            self.launching_reason = nil
+            self._guest_nudge_sent = false
+        end
+        if self.overlay then
+            self.overlay:show_toast(string.format("%dP 正在查看输出统计，已同步暂停自动下一关。", by_pid), 2.8)
+        end
+        return true
+    elseif act == "stats_close" then
+        self.peer_stats_open = false
+        self.peer_stats_pid = nil
+        self.auto_paused_stats = (self.local_stats_open == true)
+        if not self.auto_paused_stats and self:is_victory_auto_ready() and not self.launching then
+            if (self.countdown or 0) < 1.5 then
+                self.countdown = 1.5
+            end
+            if self.overlay then
+                self.overlay:show_toast(string.format("%dP 已关闭统计，继续下一关倒计时。", by_pid), 2.4)
+            end
+        end
+        return true
+    elseif act == "cancel_auto" then
         self.auto_canceled = true
         self.countdown = 0
+        local legacy_online = (lb.transport and lb.transport:is_online() and lb.server_stats_flow_ok ~= true)
+        if self.launching and (self.launching_reason == "auto_next" or legacy_online) then
+            self.launching = false
+            self.launching_reason = nil
+            self._guest_nudge_sent = false
+        end
         if self.overlay then
             self.overlay:show_toast(string.format("%dP 已暂停自动下一关，可查看统计或手动继续。", by_pid), 2.8)
         end
@@ -247,6 +337,20 @@ function stage_flow:on_message(msg)
 
     if lb.role ~= "host" then return true end
     if act == "next" and not self.launching then
+        -- On legacy online servers (server_stats_flow_ok ~= true), `msg.auto` is stripped to nil,
+        -- so only intercept explicit `msg.auto == true` there (Host already broadcasts `cancel_auto`
+        -- upon opening stats, and manual Guest clicks must never deadlock Guest UI).
+        local legacy_online = (lb.transport and lb.transport:is_online() and lb.server_stats_flow_ok ~= true)
+        local should_intercept = legacy_online and (msg.auto == true) or (not legacy_online and msg.auto ~= false)
+        if (self.local_stats_open or is_combat_stats_open()) and should_intercept then
+            self.local_stats_open = true
+            self.auto_paused_stats = true
+            self:sync_local_stats_state(true)
+            if self.overlay then
+                self.overlay:show_toast(string.format("已拦截 %dP 自动切关，关闭统计后将继续。", by_pid), 2.6)
+            end
+            return true
+        end
         local target = tonumber(msg.level_idx) or self.next_level_idx
         if target and target >= 1 and target <= 999 then
             self.launching = true
@@ -281,14 +385,21 @@ function stage_flow:update(dt)
         end
     end
     if not self.active or self.outcome ~= "victory" then return end
-    if self.launching or not self.auto_enabled or self.auto_canceled or not self.next_level_idx then
+    if self.launching then return end
+
+    local stats_open = is_combat_stats_open()
+    if stats_open ~= self.local_stats_open then
+        self.local_stats_open = stats_open
+        self:sync_local_stats_state(stats_open)
+    end
+    self.auto_paused_stats = (self.local_stats_open or self.peer_stats_open)
+
+    if not self.auto_enabled or self.auto_canceled or not self.next_level_idx then
         return
     end
-    if is_combat_stats_open() then
-        self.auto_paused_stats = true
+    if self.auto_paused_stats then
         return
     end
-    self.auto_paused_stats = false
     if not is_link_ready(self) then return end
 
     self.countdown = math.max(0, (self.countdown or 0) - math.min(dt or 0, 0.25))
@@ -301,9 +412,9 @@ function stage_flow:update(dt)
         elseif lb and lb.role == "client" and not self._guest_nudge_sent then
             self._guest_nudge_sent = true
             self.launching = true
-            self.launching_reason = "next"
+            self.launching_reason = "auto_next"
             if not lb.transport:is_online() or lb.server_direct_next_ok == true then
-                self:send_flow_msg("next", self.next_level_idx)
+                self:send_flow_msg("next", self.next_level_idx, { auto = true })
             end
         end
     end
@@ -434,6 +545,11 @@ local function resolve_stage_flow_status(self, T, has_next, counting)
     elseif has_next then
         local nxt_lbl = catalog.get_stage_label(self.next_level_idx)
         if counting and self.auto_paused_stats then
+            if self.local_stats_open and self.peer_stats_open then
+                return "已暂停倒计时（双方查看统计中）· 下一关：" .. nxt_lbl, T.gold_bright
+            elseif self.peer_stats_open and not self.local_stats_open then
+                return string.format("已暂停倒计时（%dP 查看统计中）· 下一关：%s", self.peer_stats_pid or 2, nxt_lbl), T.gold_bright
+            end
             return "已暂停倒计时（查看统计中）· 下一关：" .. nxt_lbl, T.gold_bright
         elseif counting and not is_link_ready(self) then
             return "连接波动，等待恢复后自动进入：" .. nxt_lbl, T.gold_bright

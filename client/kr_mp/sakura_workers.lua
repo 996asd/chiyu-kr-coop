@@ -19,69 +19,99 @@ local targets = {
     { id = "dx",      host = "dx." .. base },
     { id = "yd",      host = "yd." .. base },
 }
-local results = {}
-local pending = {}
 
-for _, t in ipairs(targets) do
-    local ip = socket.dns.toip(t.host)
-    if not ip then
-        results[t.id] = { ok = false, err = "dns" }
+local function probe_one_blocking(host, p)
+    local ip = socket.dns.toip(host)
+    if not ip then return { ok = false, err = "dns" } end
+    local s = socket.tcp()
+    if not s then return { ok = false, err = "sock" } end
+    s:settimeout(2.2)
+    local t0 = socket.gettime()
+    local ok, cerr = s:connect(ip, p)
+    local ms = math.max(1, math.floor((socket.gettime() - t0) * 1000 + 0.5))
+    pcall(s.close, s)
+    if ok == 1 then
+        return { ok = true, ms = ms, host = host }
+    elseif cerr == "timeout" then
+        return { ok = false, err = "timeout" }
     else
-        local s = socket.tcp()
-        if not s then
-            results[t.id] = { ok = false, err = "sock" }
+        return { ok = false, err = "refused" }
+    end
+end
+
+local SUB_PROBE_CODE = [[
+local sub_ch_name, tid, host, p = ...
+local sch = love.thread.getChannel(sub_ch_name)
+local ok_s, sock_mod = pcall(require, "socket")
+if not ok_s or not sock_mod then
+    sch:push({ id = tid, res = { ok = false, err = "sock" } })
+    return
+end
+local ip = sock_mod.dns.toip(host)
+if not ip then
+    sch:push({ id = tid, res = { ok = false, err = "dns" } })
+    return
+end
+local s = sock_mod.tcp()
+if not s then
+    sch:push({ id = tid, res = { ok = false, err = "sock" } })
+    return
+end
+s:settimeout(2.2)
+local t0 = sock_mod.gettime()
+local ok, cerr = s:connect(ip, p)
+local ms = math.max(1, math.floor((sock_mod.gettime() - t0) * 1000 + 0.5))
+pcall(s.close, s)
+if ok == 1 then
+    sch:push({ id = tid, res = { ok = true, ms = ms, host = host } })
+elseif cerr == "timeout" then
+    sch:push({ id = tid, res = { ok = false, err = "timeout" } })
+else
+    sch:push({ id = tid, res = { ok = false, err = "refused" } })
+end
+]]
+
+local results = {}
+local can_sub = (love and love.thread and love.thread.newThread and love.thread.getChannel) ~= nil
+if can_sub then
+    local sub_ch_name = tostring(ch_name) .. "_sub_" .. tostring(seq)
+    local sub_ch = love.thread.getChannel(sub_ch_name)
+    pcall(sub_ch.clear, sub_ch)
+    local launched = 0
+    for _, t in ipairs(targets) do
+        local ok_th, th = pcall(love.thread.newThread, SUB_PROBE_CODE)
+        if ok_th and th then
+            local ok_st = pcall(th.start, th, sub_ch_name, t.id, t.host, port)
+            if ok_st then
+                launched = launched + 1
+            else
+                results[t.id] = probe_one_blocking(t.host, port)
+            end
         else
-            s:settimeout(0)
-            local t0 = socket.gettime()
-            local ok, cerr = s:connect(ip, port)
-            if ok == 1 then
-                local ms = math.max(1, math.floor((socket.gettime() - t0) * 1000 + 0.5))
-                pcall(s.close, s)
-                results[t.id] = { ok = true, ms = ms, host = t.host }
-            elseif cerr == "timeout" or cerr == "Operation already in progress" or cerr == "already in progress" then
-                pending[#pending + 1] = { id = t.id, host = t.host, sock = s, t0 = t0, saw_peer = (s:getpeername() ~= nil) }
-            else
-                pcall(s.close, s)
-                results[t.id] = { ok = false, err = "refused" }
-            end
+            results[t.id] = probe_one_blocking(t.host, port)
         end
     end
-end
-
-local deadline = socket.gettime() + 2.6
-while #pending > 0 and socket.gettime() < deadline do
-    local socks = {}
-    for i = 1, #pending do socks[i] = pending[i].sock end
-    local _, writable = socket.select(nil, socks, 0.05)
-    local wmap = {}
-    if writable then
-        for i = 1, #writable do wmap[writable[i]] = true end
-    end
-    local now = socket.gettime()
-    for i = #pending, 1, -1 do
-        local p = pending[i]
-        local peer = p.sock:getpeername()
-        if peer then p.saw_peer = true end
-        if wmap[p.sock] then
-            if peer then
-                local ms = math.max(1, math.floor((now - p.t0) * 1000 + 0.5))
-                results[p.id] = { ok = true, ms = ms, host = p.host }
-            else
-                results[p.id] = { ok = false, err = "refused" }
-            end
-            pcall(p.sock.close, p.sock)
-            table.remove(pending, i)
-        elseif not peer and (p.saw_peer or (now - p.t0) >= 0.12) then
-            results[p.id] = { ok = false, err = "refused" }
-            pcall(p.sock.close, p.sock)
-            table.remove(pending, i)
+    local got = 0
+    local deadline = socket.gettime() + 2.8
+    while got < launched and socket.gettime() < deadline do
+        local ev = sub_ch:pop()
+        if type(ev) == "table" and ev.id and type(ev.res) == "table" then
+            results[ev.id] = ev.res
+            got = got + 1
+        else
+            socket.sleep(0.015)
         end
     end
-end
-
-for _, p in ipairs(pending) do
-    results[p.id] = { ok = false, err = "timeout" }
-    pcall(p.sock.close, p.sock)
+    pcall(sub_ch.clear, sub_ch)
+    for _, t in ipairs(targets) do
+        if not results[t.id] then
+            results[t.id] = { ok = false, err = "timeout" }
+        end
+    end
+else
+    for _, t in ipairs(targets) do
+        results[t.id] = probe_one_blocking(t.host, port)
+    end
 end
 
 local best_id, best_ms, best_host = nil, 999999, nil
@@ -117,31 +147,15 @@ if not ok_p or not proto then
 end
 
 local API_HOSTS = { "api.natfrp.com", "natfrp-api.globalslb.net" }
+local _prefer_direct = false
 
-local function wininet_request(host, method, path, auth_token, body_str)
-    local ok_ffi, ffi = pcall(require, "ffi")
-    local ok_bit, bit = pcall(require, "bit")
-    if not ok_ffi or not ffi or ffi.os ~= "Windows" or not ok_bit then
-        return nil, 0, "no_wininet"
-    end
-    pcall(ffi.cdef, [=[
-        void* InternetOpenA(const char* lpszAgent, uint32_t dwAccessType, const char* lpszProxy, const char* lpszProxyBypass, uint32_t dwFlags);
-        void* InternetConnectA(void* hInternet, const char* lpszServerName, uint16_t nServerPort, const char* lpszUserName, const char* lpszPassword, uint32_t dwService, uint32_t dwFlags, uintptr_t dwContext);
-        void* HttpOpenRequestA(void* hConnect, const char* lpszVerb, const char* lpszObjectName, const char* lpszVersion, const char* lpszReferrer, void* lplpszAcceptTypes, uint32_t dwFlags, uintptr_t dwContext);
-        int32_t HttpSendRequestA(void* hRequest, const char* lpszHeaders, uint32_t dwHeadersLength, const void* lpOptional, uint32_t dwOptionalLength);
-        int32_t HttpQueryInfoA(void* hRequest, uint32_t dwInfoLevel, void* lpBuffer, uint32_t* lpdwBufferLength, uint32_t* lpdwIndex);
-        int32_t InternetReadFile(void* hFile, void* lpBuffer, uint32_t dwNumberOfBytesToRead, uint32_t* lpdwNumberOfBytesRead);
-        int32_t InternetCloseHandle(void* hInternet);
-        int32_t InternetSetOptionA(void* hInternet, uint32_t dwOption, void* lpBuffer, uint32_t dwBufferLength);
-    ]=])
-    local ok_lib, wi = pcall(ffi.load, "wininet")
-    if not ok_lib or not wi then return nil, 0, "wininet_load_fail" end
-
-    local hNet = wi.InternetOpenA("KR-MP-SakuraClient/2.3", 0, nil, nil, 0)
+local function wininet_request_once(ffi, bit, wi, access_type, host, method, path, auth_token, body_str)
+    local hNet = wi.InternetOpenA("KR-MP-SakuraClient/2.5", tonumber(access_type) or 0, nil, nil, 0)
     if hNet == nil then return nil, 0, "wininet_open_fail" end
     local timeout = ffi.new("uint32_t[1]", 8000)
-    pcall(wi.InternetSetOptionA, hNet, 2, timeout, 4)
-    pcall(wi.InternetSetOptionA, hNet, 6, timeout, 4)
+    pcall(wi.InternetSetOptionA, hNet, 2, timeout, 4) -- CONNECT_TIMEOUT
+    pcall(wi.InternetSetOptionA, hNet, 5, timeout, 4) -- SEND_TIMEOUT
+    pcall(wi.InternetSetOptionA, hNet, 6, timeout, 4) -- RECEIVE_TIMEOUT
 
     local hConn = wi.InternetConnectA(hNet, host, 443, nil, nil, 3, 0, 0)
     if hConn == nil then
@@ -189,6 +203,38 @@ local function wininet_request(host, method, path, auth_token, body_str)
     wi.InternetCloseHandle(hConn)
     wi.InternetCloseHandle(hNet)
     return table.concat(chunks), tonumber(status_code[0]) or 0, nil
+end
+
+local function wininet_request(host, method, path, auth_token, body_str)
+    local ok_ffi, ffi = pcall(require, "ffi")
+    local ok_bit, bit = pcall(require, "bit")
+    if not ok_ffi or not ffi or ffi.os ~= "Windows" or not ok_bit then
+        return nil, 0, "no_wininet"
+    end
+    pcall(ffi.cdef, [=[
+        void* InternetOpenA(const char* lpszAgent, uint32_t dwAccessType, const char* lpszProxy, const char* lpszProxyBypass, uint32_t dwFlags);
+        void* InternetConnectA(void* hInternet, const char* lpszServerName, uint16_t nServerPort, const char* lpszUserName, const char* lpszPassword, uint32_t dwService, uint32_t dwFlags, uintptr_t dwContext);
+        void* HttpOpenRequestA(void* hConnect, const char* lpszVerb, const char* lpszObjectName, const char* lpszVersion, const char* lpszReferrer, void* lplpszAcceptTypes, uint32_t dwFlags, uintptr_t dwContext);
+        int32_t HttpSendRequestA(void* hRequest, const char* lpszHeaders, uint32_t dwHeadersLength, const void* lpOptional, uint32_t dwOptionalLength);
+        int32_t HttpQueryInfoA(void* hRequest, uint32_t dwInfoLevel, void* lpBuffer, uint32_t* lpdwBufferLength, uint32_t* lpdwIndex);
+        int32_t InternetReadFile(void* hFile, void* lpBuffer, uint32_t dwNumberOfBytesToRead, uint32_t* lpdwNumberOfBytesRead);
+        int32_t InternetCloseHandle(void* hInternet);
+        int32_t InternetSetOptionA(void* hInternet, uint32_t dwOption, void* lpBuffer, uint32_t dwBufferLength);
+    ]=])
+    local ok_lib, wi = pcall(ffi.load, "wininet")
+    if not ok_lib or not wi then return nil, 0, "wininet_load_fail" end
+
+    local first_mode = _prefer_direct and 1 or 0
+    local body, code, err = wininet_request_once(ffi, bit, wi, first_mode, host, method, path, auth_token, body_str)
+    if err and (not _prefer_direct) and (err == "wininet_open_fail" or err == "connect_fail" or err == "send_fail") then
+        local b2, c2, e2 = wininet_request_once(ffi, bit, wi, 1, host, method, path, auth_token, body_str)
+        if not e2 and c2 > 0 then
+            _prefer_direct = true
+            return b2, c2, nil
+        end
+        if c2 and c2 > 0 then return b2, c2, e2 end
+    end
+    return body, code, err
 end
 
 local function api_call(method, path, body_str)
@@ -451,9 +497,14 @@ if #expect_md5 == 32 then
     end
 end
 
-local hUrl = wi.InternetOpenUrlA(hNet, dl_url, nil, 0, FLAGS, 0)
+local hUrl, hNetDirect = win_util.wininet_open_url(wi, hNet, FLAGS, dl_url, nil, "KR-MP-SakuraInstaller/2.5", 15000)
+local function close_dl_handles()
+    if hUrl ~= nil then pcall(wi.InternetCloseHandle, hUrl); hUrl = nil end
+    if hNetDirect ~= nil then pcall(wi.InternetCloseHandle, hNetDirect); hNetDirect = nil end
+    if hNet ~= nil then pcall(wi.InternetCloseHandle, hNet); hNet = nil end
+end
 if hUrl == nil then
-    wi.InternetCloseHandle(hNet)
+    close_dl_handles()
     ch:push({ seq = seq, kind = dl_kind, stage = "error", ok = false, err = "连接官方 CDN 失败，请稍后重试或改用官方樱花启动器" })
     return
 end
@@ -462,8 +513,7 @@ local status_code = ffi.new("uint32_t[1]", 0)
 local slen = ffi.new("uint32_t[1]", 4)
 wi.HttpQueryInfoA(hUrl, 0x20000013, status_code, slen, nil)
 if tonumber(status_code[0]) < 200 or tonumber(status_code[0]) >= 300 then
-    wi.InternetCloseHandle(hUrl)
-    wi.InternetCloseHandle(hNet)
+    close_dl_handles()
     ch:push({ seq = seq, kind = dl_kind, stage = "error", ok = false, err = "官方 CDN 返回 HTTP " .. tostring(status_code[0]) })
     return
 end
@@ -477,8 +527,7 @@ end
 
 local f, ferr = io.open(part_path, "wb")
 if not f then
-    wi.InternetCloseHandle(hUrl)
-    wi.InternetCloseHandle(hNet)
+    close_dl_handles()
     ch:push({ seq = seq, kind = dl_kind, stage = "error", ok = false, err = "无法写入临时文件：" .. tostring(ferr) })
     return
 end
@@ -498,8 +547,7 @@ while true do
     if r == 0 then
         f:close()
         os.remove(part_path)
-        wi.InternetCloseHandle(hUrl)
-        wi.InternetCloseHandle(hNet)
+        close_dl_handles()
         ch:push({ seq = seq, kind = dl_kind, stage = "error", ok = false, err = "下载连接中断，请重试" })
         return
     end
@@ -515,8 +563,7 @@ while true do
     end
 end
 f:close()
-wi.InternetCloseHandle(hUrl)
-wi.InternetCloseHandle(hNet)
+close_dl_handles()
 
 ch:push({ seq = seq, kind = dl_kind, stage = "verifying", done = written, total = total_sz, ver = ver })
 local got_md5 = hasher:final()

@@ -239,3 +239,98 @@ func TestHubBugReportProtocolAndHTTPAuth(t *testing.T) {
 		t.Fatalf("expected 200 listing containing %s for loopback, got code=%d", code, rec3.Code)
 	}
 }
+
+func TestReportStoreDiagnosticsV2SummaryAlignment(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewReportStore(ReportStoreConfig{
+		Dir:        dir,
+		MaxFiles:   10,
+		MaxBytes:   256 * 1024,
+		MaxPerHour: 10,
+	})
+	if err != nil {
+		t.Fatalf("NewReportStore failed: %v", err)
+	}
+
+	makeV2 := func(osName string, isAndroid bool, arch string, noteInDoc string) json.RawMessage {
+		env := map[string]any{
+			"mod_version": "2.5.12",
+			"fl_version":  "8.2.0",
+			"os":          osName,
+			"is_android":  isAndroid,
+		}
+		if arch != "" {
+			env["arch"] = arch
+		}
+		doc := map[string]any{
+			"format":     "kr-mp-report-v1",
+			"created_at": "2026-12-01 12:00:00",
+			"reason":     "desync",
+			"env":        env,
+			"match": map[string]any{
+				"pid":        2,
+				"level_idx":  142,
+				"level_name": "4代 第1关",
+				"seed":       88991,
+				"desync":     map[string]any{"tick": 1200},
+			},
+			"_summary": map[string]any{
+				"fingerprint":      "DESYNC:142:enemy",
+				"fp_hash":          "A1B2C3D4",
+				"desync_first_sub": "enemy",
+				"severity":         "error",
+			},
+		}
+		if noteInDoc != "" {
+			doc["note"] = noteInDoc
+		}
+		b, _ := json.Marshal(doc)
+		return json.RawMessage(b)
+	}
+
+	// Windows report with explicit envelope note
+	s1, err := store.Save("127.0.0.1", "第4代敌军分叉", makeV2("Windows", false, "", ""))
+	if err != nil {
+		t.Fatalf("Save win failed: %v", err)
+	}
+	if s1.Fingerprint != "DESYNC:142:enemy" || s1.FpHash != "A1B2C3D4" || s1.DesyncFirstSub != "enemy" || s1.Severity != "error" {
+		t.Fatalf("missing Diagnostics 2.0 summary fields: %+v", s1)
+	}
+	if s1.Ver != "2.5.12" || s1.ModVer != "2.5.12" || s1.Arch != "x86_64" || s1.OS != "Windows" {
+		t.Fatalf("ver/arch mismatch for Windows: %+v", s1)
+	}
+	if s1.Note != "第4代敌军分叉" || s1.Seed != 88991 || s1.Pid != 2 {
+		t.Fatalf("note/seed/pid mismatch: %+v", s1)
+	}
+
+	// Android report with doc.note fallback & inferred arm64 arch
+	s2, err := store.Save("127.0.0.1", "", makeV2("Android", true, "", "手机端备注"))
+	if err != nil {
+		t.Fatalf("Save android failed: %v", err)
+	}
+	if s2.Arch != "arm64" || s2.Note != "手机端备注" || s2.Ver != "2.5.12" {
+		t.Fatalf("android summary mismatch: %+v", s2)
+	}
+
+	// Reload from disk preserves ticket.note and Diagnostics 2.0 fields
+	reloaded, err := NewReportStore(ReportStoreConfig{Dir: dir, MaxFiles: 10})
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	list := reloaded.List(10)
+	if len(list) != 2 {
+		t.Fatalf("expected 2 reloaded reports, got %d", len(list))
+	}
+	foundWin := false
+	for _, it := range list {
+		if it.Code == s1.Code {
+			foundWin = true
+			if it.Fingerprint != "DESYNC:142:enemy" || it.DesyncFirstSub != "enemy" || it.Note != "第4代敌军分叉" || it.Ver != "2.5.12" || it.Arch != "x86_64" {
+				t.Fatalf("reloaded summary lost fields: %+v", it)
+			}
+		}
+	}
+	if !foundWin {
+		t.Fatalf("reloaded list missing %s", s1.Code)
+	}
+}

@@ -5,6 +5,7 @@ local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
 local autotest = require("kr_mp.autotest")
 local ui = require("kr_mp.ui_sprites")
+local win_util = require("kr_mp.win_util")
 
 local M = {}
 
@@ -109,10 +110,8 @@ function M.load_prefs(lobby)
     if autotest:is_active() or os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA") then
         return
     end
-    local f = io.open(get_prefs_path(), "r")
-    if not f then return end
-    local raw = f:read("*a")
-    f:close()
+    local raw = win_util.read_file_utf8(get_prefs_path())
+    if not raw or #raw == 0 then return end
     local obj = proto.decode(raw)
     if type(obj) ~= "table" then return end
 
@@ -281,12 +280,7 @@ function M.save_prefs(lobby)
         sakura_token = (lobby.sakura and type(lobby.sakura.token) == "string") and lobby.sakura.token or "",
         sakura_public_mode = (lobby.sakura and lobby.sakura.public_mode == true) or false,
     }
-    local f = io.open(get_prefs_path(), "w")
-    if f then
-        f:write(proto.encode(prefs))
-        f:flush()
-        f:close()
-    end
+    win_util.write_file_atomic_utf8(get_prefs_path(), proto.encode(prefs))
 end
 
 function M.copy_to_clipboard(lobby, text, toast_msg)
@@ -470,13 +464,11 @@ function M.paste_into_field(lobby, field_name)
 end
 
 function M.load_saved_session(lobby)
-    local f = io.open(get_session_path(), "r")
-    if not f then
+    local raw = win_util.read_file_utf8(get_session_path())
+    if not raw or #raw == 0 then
         lobby.saved_session = nil
         return nil
     end
-    local raw = f:read("*a")
-    f:close()
     local obj = proto.decode(raw)
     if type(obj) == "table" then
         if obj.mode == "direct" and obj.host and obj.port and obj.match_id then
@@ -503,12 +495,7 @@ function M.save_online_session(lobby, code, pid, token)
         level_idx = lobby.room and lobby.room.level_idx or 101,
     }
     lobby.saved_session = sess
-    local f = io.open(get_session_path(), "w")
-    if f then
-        f:write(proto.encode(sess))
-        f:flush()
-        f:close()
-    end
+    win_util.write_file_atomic_utf8(get_session_path(), proto.encode(sess))
 end
 
 function M.save_direct_session(lobby, host, port, match_id, level_idx)
@@ -522,17 +509,12 @@ function M.save_direct_session(lobby, host, port, match_id, level_idx)
         level_idx = tonumber(level_idx) or (lobby.room and lobby.room.level_idx) or 101,
     }
     lobby.saved_session = sess
-    local f = io.open(get_session_path(), "w")
-    if f then
-        f:write(proto.encode(sess))
-        f:flush()
-        f:close()
-    end
+    win_util.write_file_atomic_utf8(get_session_path(), proto.encode(sess))
 end
 
 function M.clear_saved_session(lobby)
     lobby.saved_session = nil
-    pcall(os.remove, get_session_path())
+    win_util.delete_file_utf8(get_session_path())
 end
 
 return M

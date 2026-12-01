@@ -258,11 +258,11 @@ func TestDirectChainNextStageAndMatchFlow(t *testing.T) {
 	host := mkClient()
 	guest := mkClient()
 
-	// SERVER_HELLO advertises direct_next_ok
+	// SERVER_HELLO advertises direct_next_ok and stats_flow_ok
 	hub.HandleMessage(host, &IncomingMsg{Type: "HELLO", Proto: ProtocolVer})
 	msgs := drainAll(host)
-	if len(msgs) == 0 || msgs[0]["t"] != "SERVER_HELLO" || msgs[0]["direct_next_ok"] != true {
-		t.Fatalf("expected SERVER_HELLO with direct_next_ok=true, got %#v", msgs)
+	if len(msgs) == 0 || msgs[0]["t"] != "SERVER_HELLO" || msgs[0]["direct_next_ok"] != true || msgs[0]["stats_flow_ok"] != true {
+		t.Fatalf("expected SERVER_HELLO with direct_next_ok=true & stats_flow_ok=true, got %#v", msgs)
 	}
 
 	hub.HandleMessage(host, &IncomingMsg{
@@ -289,12 +289,23 @@ func TestDirectChainNextStageAndMatchFlow(t *testing.T) {
 	drainAll(host)
 	drainAll(guest)
 
-	// Guest sends MATCH_FLOW next -> relayed to Host
+	// Host sends MATCH_FLOW stats_open / stats_close -> relayed to Guest
+	curLvl := 45
+	hub.HandleMessage(host, &IncomingMsg{Type: "MATCH_FLOW", Pid: 1, Action: "stats_open", LevelIdx: &curLvl})
+	hub.HandleMessage(host, &IncomingMsg{Type: "MATCH_FLOW", Pid: 1, Action: "stats_close", LevelIdx: &curLvl})
+	gFlowMsgs := drainAll(guest)
+	if len(gFlowMsgs) != 2 || gFlowMsgs[0]["action"] != "stats_open" || gFlowMsgs[1]["action"] != "stats_close" {
+		t.Fatalf("expected stats_open & stats_close relayed to guest, got %#v", gFlowMsgs)
+	}
+
+	// Guest sends MATCH_FLOW next with auto=false -> relayed to Host with auto=false preserved
 	nxt := 46
-	hub.HandleMessage(guest, &IncomingMsg{Type: "MATCH_FLOW", Pid: 2, Action: "next", LevelIdx: &nxt})
+	autoFalse := false
+	hub.HandleMessage(guest, &IncomingMsg{Type: "MATCH_FLOW", Pid: 2, Action: "next", LevelIdx: &nxt, Auto: &autoFalse})
 	hMsgs := drainAll(host)
-	if len(hMsgs) != 1 || hMsgs[0]["t"] != "MATCH_FLOW" || hMsgs[0]["action"] != "next" || int(hMsgs[0]["level_idx"].(float64)) != 46 {
-		t.Fatalf("expected relayed MATCH_FLOW to host, got %#v", hMsgs)
+	if len(hMsgs) != 1 || hMsgs[0]["t"] != "MATCH_FLOW" || hMsgs[0]["action"] != "next" ||
+		int(hMsgs[0]["level_idx"].(float64)) != 46 || hMsgs[0]["auto"] != false {
+		t.Fatalf("expected relayed MATCH_FLOW(next, auto=false) to host, got %#v", hMsgs)
 	}
 
 	// Host directly chains START_MATCH (level 46, m2) while r.Status == "running" (NO RETURN_LOBBY!)
@@ -511,5 +522,291 @@ func TestGuestRoomPatchWhitelistAndCataclysmGuard(t *testing.T) {
 	p2 := hs["p2"].(map[string]any)
 	if p1["mode"] != "custom" || p2["mode"] != "custom" {
 		t.Fatalf("expected p1 preserved and p2 updated, got hs=%#v", hs)
+	}
+}
+
+func TestGuestWeakNetDelayTierWhitelist500And600ms(t *testing.T) {
+	if ServerVersion != "2.5.13" || ProtocolVer != 3 {
+		t.Fatalf("expected ServerVersion=2.5.13 ProtocolVer=3, got %s/%d", ServerVersion, ProtocolVer)
+	}
+
+	roomMap := map[string]any{"input_delay_turns": 2}
+	for _, valid := range []int{2, 3, 4, 6, 9, 12} {
+		patch, _ := json.Marshal(map[string]any{"input_delay_turns": valid})
+		if !applyGuestRoomPatch(roomMap, patch, nil) {
+			t.Fatalf("expected delay tier %d to be accepted", valid)
+		}
+		if roomMap["input_delay_turns"] != valid {
+			t.Fatalf("expected input_delay_turns=%d, got %#v", valid, roomMap["input_delay_turns"])
+		}
+	}
+	// Invalid delay tiers must be silently rejected
+	roomMap["input_delay_turns"] = 9
+	for _, bad := range []int{-1, 0, 1, 5, 7, 8, 10, 15, 99} {
+		patch, _ := json.Marshal(map[string]any{"input_delay_turns": bad})
+		if applyGuestRoomPatch(roomMap, patch, nil) {
+			t.Fatalf("expected invalid delay tier %d to be rejected", bad)
+		}
+		if roomMap["input_delay_turns"] != 9 {
+			t.Fatalf("delay tier mutated by invalid value %d: got %#v", bad, roomMap["input_delay_turns"])
+		}
+	}
+}
+
+func TestBoundedSparseHistoryConvergenceAndReconnect(t *testing.T) {
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	mkClient := func() *Client {
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 256), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case b := <-c.sendCh:
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "CREATE_ROOM",
+		Name: "SparseRoom",
+		Room: json.RawMessage(`{"name":"SparseRoom","level_idx":101}`),
+	})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	r := hub.rooms[code]
+	guestToken := r.Seats[2].Token
+
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "START_MATCH",
+		Cfg:  json.RawMessage(`{"match_id":"sp1","level_idx":101,"seed":777,"turn_ticks":3,"input_delay_turns":2}`),
+	})
+	hub.HandleMessage(host, &IncomingMsg{Type: "LOAD_DONE", Pid: 1, MatchID: "sp1"})
+	hub.HandleMessage(guest, &IncomingMsg{Type: "LOAD_DONE", Pid: 2, MatchID: "sp1"})
+	if len(r.Turns) != 0 || r.HighestCompleteTurn != 1 {
+		t.Fatalf("expected empty initial r.Turns and HighestCompleteTurn=1, got len=%d hct=%d", len(r.Turns), r.HighestCompleteTurn)
+	}
+	drain(host)
+	drain(guest)
+
+	// Simulate 1000 turns: 95% empty, 5% non-empty (mix of P1-only, P2-only, and both)
+	expectedNonEmpty := 0
+	for turn := 2; turn <= 1001; turn++ {
+		c1 := json.RawMessage(`[]`)
+		c2 := json.RawMessage(`[]`)
+		if turn%40 == 0 {
+			c1 = json.RawMessage(`[{"op":"build","id":1}]`)
+			expectedNonEmpty++
+		} else if turn%40 == 13 {
+			c2 = json.RawMessage(`[{"op":"hero_move","wx":120,"wy":240}]`)
+			expectedNonEmpty++
+		} else if turn%40 == 27 {
+			c1 = json.RawMessage(`[{"op":"wave"}]`)
+			c2 = json.RawMessage(`[{"op":"ping","wx":300,"wy":400}]`)
+			expectedNonEmpty++
+		}
+		tID := turn
+		hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &tID, Cmds: c1})
+		hub.HandleMessage(guest, &IncomingMsg{Type: "TURN", Pid: 2, Turn: &tID, Cmds: c2})
+		// Drain sendCh periodically so channel doesn't fill during test
+		if turn%50 == 0 {
+			drain(host)
+			drain(guest)
+		}
+	}
+	drain(host)
+	drain(guest)
+
+	if r.HighestCompleteTurn != 1001 {
+		t.Fatalf("expected HighestCompleteTurn=1001, got %d", r.HighestCompleteTurn)
+	}
+	if len(r.Turns) != 0 {
+		t.Fatalf("expected r.Turns converged to 0 entries after completion, got %d", len(r.Turns))
+	}
+	if len(r.History) != expectedNonEmpty {
+		t.Fatalf("expected %d sparse history entries, got %d", expectedNonEmpty, len(r.History))
+	}
+	if r.HistoryBytes <= 0 || r.HistoryBytes > 16*1024 {
+		t.Fatalf("unexpected HistoryBytes for 1000 sparse turns: %d", r.HistoryBytes)
+	}
+
+	// Duplicate/already-completed turn MUST NOT leak back into r.Turns
+	dupTurn := 500
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &dupTurn, Cmds: json.RawMessage(`[{"op":"dup"}]`)})
+	if len(r.Turns) != 0 {
+		t.Fatalf("duplicate finalized turn leaked into r.Turns: len=%d", len(r.Turns))
+	}
+
+	// Add one in-flight turn (1002) from P1 only, then drop P2 and reconnect
+	inFlight := 1002
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &inFlight, Cmds: json.RawMessage(`[{"op":"spell","wx":50,"wy":60}]`)})
+	if len(r.Turns) != 1 {
+		t.Fatalf("expected 1 in-flight turn in r.Turns, got %d", len(r.Turns))
+	}
+	drain(host)
+	drain(guest)
+
+	hub.UnregisterClient(guest)
+	guest2 := mkClient()
+	hub.HandleMessage(guest2, &IncomingMsg{Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken})
+	recMsgs := drain(guest2)
+	if len(recMsgs) == 0 || recMsgs[0]["t"] != "RECONNECT_STATE" {
+		t.Fatalf("expected RECONNECT_STATE, got %#v", recMsgs)
+	}
+	rs := recMsgs[0]
+	if int(rs["target_turn"].(float64)) != 1001 {
+		t.Fatalf("expected target_turn=1001, got %#v", rs["target_turn"])
+	}
+	turnsSlice, ok := rs["turns"].([]any)
+	if !ok || len(turnsSlice) != expectedNonEmpty {
+		t.Fatalf("expected %d sparse reconnect turns, got %d", expectedNonEmpty, len(turnsSlice))
+	}
+	firstT := turnsSlice[0].(map[string]any)
+	if int(firstT["turn"].(float64)) != 13 || firstT["c2"] == nil || firstT["c1"] != nil {
+		t.Fatalf("unexpected first sparse turn: %#v", firstT)
+	}
+	extraSlice, ok := rs["extra_turns"].([]any)
+	if !ok || len(extraSlice) != 1 {
+		t.Fatalf("expected 1 extra_turn (turn 1002), got %#v", rs["extra_turns"])
+	}
+	ex0 := extraSlice[0].(map[string]any)
+	if int(ex0["turn"].(float64)) != 1002 || int(ex0["pid"].(float64)) != 1 {
+		t.Fatalf("unexpected extra_turn[0]: %#v", ex0)
+	}
+}
+
+func TestTurnBoundsPayloadLimitsAndHistoryCap(t *testing.T) {
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	mkClient := func() *Client {
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 256), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case b := <-c.sendCh:
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+
+	// 1. Oversized RoomJSON (> 64 KB) rejected on CREATE_ROOM
+	hugeRoom := json.RawMessage(`{"name":"Big","pad":"` + strings.Repeat("A", maxRoomJSONBytes+100) + `"}`)
+	hub.HandleMessage(host, &IncomingMsg{Type: "CREATE_ROOM", Name: "Big", Room: hugeRoom})
+	if host.roomCode != "" {
+		t.Fatalf("oversized RoomJSON should be rejected on CREATE_ROOM")
+	}
+	errs := drain(host)
+	if len(errs) == 0 || errs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR for oversized CREATE_ROOM, got %#v", errs)
+	}
+
+	// Create normal room & join
+	host.lastCreateRoom = time.Time{}
+	hub.HandleMessage(host, &IncomingMsg{Type: "CREATE_ROOM", Name: "CapRoom", Room: json.RawMessage(`{"name":"CapRoom","level_idx":101}`)})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	drain(host)
+	drain(guest)
+
+	// 2. Oversized RoomJSON (> 64 KB) rejected on UPDATE_ROOM
+	r := hub.rooms[code]
+	origRoomLen := len(r.RoomJSON)
+	hub.HandleMessage(host, &IncomingMsg{Type: "UPDATE_ROOM", Room: hugeRoom})
+	if len(r.RoomJSON) != origRoomLen {
+		t.Fatalf("oversized RoomJSON mutated room on UPDATE_ROOM")
+	}
+	if msgs := drain(host); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR for oversized UPDATE_ROOM, got %#v", msgs)
+	}
+
+	// Start match
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "START_MATCH",
+		Cfg:  json.RawMessage(`{"match_id":"cap1","level_idx":101,"seed":1,"turn_ticks":3,"input_delay_turns":2}`),
+	})
+	hub.HandleMessage(host, &IncomingMsg{Type: "LOAD_DONE", Pid: 1, MatchID: "cap1"})
+	hub.HandleMessage(guest, &IncomingMsg{Type: "LOAD_DONE", Pid: 2, MatchID: "cap1"})
+	drain(host)
+	drain(guest)
+
+	// 3. Reject negative turnID and jump-ahead turnID > HighestCompleteTurn + 256
+	neg := -1
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &neg, Cmds: json.RawMessage(`[]`)})
+	jump := r.HighestCompleteTurn + maxTurnAheadWindow + 1
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &jump, Cmds: json.RawMessage(`[]`)})
+	if len(r.Turns) != 0 {
+		t.Fatalf("out-of-window turns must not enter r.Turns, got len=%d", len(r.Turns))
+	}
+	if len(drain(host)) != 2 || len(drain(guest)) != 0 {
+		t.Fatalf("expected 2 ERRORs to host and 0 relays to guest for out-of-window turns")
+	}
+
+	// 4. Reject oversized TURN.cmds (> 64 KB)
+	t2 := 2
+	hugeCmds := json.RawMessage(`[{"pad":"` + strings.Repeat("Z", maxTurnCmdsBytes+64) + `"}]`)
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &t2, Cmds: hugeCmds})
+	if len(r.Turns) != 0 || len(drain(guest)) != 0 {
+		t.Fatalf("oversized TURN.cmds should be rejected without storing or relaying")
+	}
+	if msgs := drain(host); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR for oversized TURN.cmds, got %#v", msgs)
+	}
+
+	// 5. Enforce 8 MB per-room HistoryBytes cap cleanly without OOM
+	bigValidCmds := json.RawMessage(`[{"pad":"` + strings.Repeat("B", 60*1024) + `"}]`)
+	for turn := 2; turn <= 160; turn++ {
+		tid := turn
+		hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &tid, Cmds: bigValidCmds})
+		hub.HandleMessage(guest, &IncomingMsg{Type: "TURN", Pid: 2, Turn: &tid, Cmds: json.RawMessage(`[]`)})
+		drain(host)
+		drain(guest)
+	}
+	if r.HistoryBytes > maxRoomHistoryBytes {
+		t.Fatalf("HistoryBytes exceeded 8 MB cap: %d > %d", r.HistoryBytes, maxRoomHistoryBytes)
+	}
+	if !r.HistoryCapped {
+		t.Fatalf("expected HistoryCapped=true after >9MB of non-empty turns")
+	}
+	// Once HistoryCapped is true, subsequent small turns must NOT be appended (no turn gaps!)
+	cappedLen, cappedBytes := len(r.History), r.HistoryBytes
+	t161 := 161
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &t161, Cmds: json.RawMessage(`[{"op":"x"}]`)})
+	hub.HandleMessage(guest, &IncomingMsg{Type: "TURN", Pid: 2, Turn: &t161, Cmds: json.RawMessage(`[]`)})
+	drain(host)
+	drain(guest)
+	if len(r.History) != cappedLen || r.HistoryBytes != cappedBytes {
+		t.Fatalf("expected no further history appends after HistoryCapped: len %d->%d bytes %d->%d",
+			cappedLen, len(r.History), cappedBytes, r.HistoryBytes)
+	}
+	if len(r.Turns) != 0 || r.HighestCompleteTurn != 161 {
+		t.Fatalf("expected live turns still advancing cleanly after cap: len=%d hct=%d", len(r.Turns), r.HighestCompleteTurn)
+	}
+
+	// Cold reconnect after HistoryCapped must return honest ERROR rather than incomplete history
+	guestToken := r.Seats[2].Token
+	hub.UnregisterClient(guest)
+	guest2 := mkClient()
+	hub.HandleMessage(guest2, &IncomingMsg{Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken})
+	if msgs := drain(guest2); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR on cold reconnect when HistoryCapped=true, got %#v", msgs)
 	}
 }

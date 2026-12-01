@@ -10,7 +10,10 @@
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = "SilentlyContinue"
+$tlsProto = [Net.SecurityProtocolType]::Tls12
+try { $tlsProto = $tlsProto -bor [Net.SecurityProtocolType]::Tls13 } catch {}
+[Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
 $TargetFlVersion = "8.2.0"
 $PreferredExe = "Kingdom Rush FL_Alliance-FL8.1.0.exe"
@@ -18,6 +21,23 @@ $Mirrors = @(
     "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/client",
     "https://raw.githubusercontent.com/996asd/chiyu-kr-coop/main/client"
 )
+
+function Ensure-Dir([string]$dir) {
+    if ($dir -and -not [System.IO.Directory]::Exists($dir)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+    }
+}
+
+function Test-DirWritable([string]$dir) {
+    try {
+        $probe = [System.IO.Path]::Combine($dir, ".krmp_write_probe_" + [Guid]::NewGuid().ToString("N").Substring(0, 6))
+        [System.IO.File]::WriteAllText($probe, "ok")
+        [System.IO.File]::Delete($probe)
+        return $true
+    } catch {
+        return $false
+    }
+}
 
 function Get-FlExe([string]$dir) {
     if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $null }
@@ -208,6 +228,78 @@ function Get-PatchFileBytes([string]$RelPath, [string]$PreferredMirror) {
     throw "下载文件失败 ($RelPath): $lastErr"
 }
 
+function Try-DownloadReleaseZip([string]$Version, $ManifestObj, [string]$StageDir) {
+    if (-not $Version -or -not $ManifestObj) { return $false }
+    $cleanVer = $Version -replace '[^0-9A-Za-z\.\-]', ''
+    if (-not $cleanVer) { return $false }
+    $zipName = "KR-MP-FL8.2.0-v$cleanVer-client-patch.zip"
+    $zipUrls = @(
+        "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases/download/v$cleanVer/$zipName",
+        "https://github.com/996asd/chiyu-kr-coop/releases/download/v$cleanVer/$zipName"
+    )
+    $tmpRoot = Join-Path $env:TEMP ("krmp_zip_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    $zipFile = Join-Path $tmpRoot $zipName
+    $extractDir = Join-Path $tmpRoot "unpacked"
+    try {
+        Ensure-Dir $tmpRoot
+        $downloaded = $false
+        foreach ($u in $zipUrls) {
+            try {
+                Write-Host "[下载] 尝试极速整包下载 ($zipName)..." -ForegroundColor Cyan
+                Invoke-WebRequest -UseBasicParsing -Uri $u -Headers @{ "User-Agent" = "KR-MP-OneKeyInstaller/2.5" } -OutFile $zipFile -TimeoutSec 30
+                if ((Test-Path -LiteralPath $zipFile) -and (Get-Item -LiteralPath $zipFile).Length -gt 8192) {
+                    $downloaded = $true
+                    break
+                }
+            } catch {
+                if (Test-Path -LiteralPath $zipFile) { Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        if (-not $downloaded) { return $false }
+
+        Ensure-Dir $extractDir
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipFile, $extractDir)
+        } catch {
+            Expand-Archive -LiteralPath $zipFile -DestinationPath $extractDir -Force
+        }
+
+        $patchRoot = Join-Path $extractDir "patch"
+        if (-not (Test-Path -LiteralPath (Join-Path $patchRoot "UH.lua"))) { return $false }
+
+        $checked = 0
+        foreach ($section in @($ManifestObj.files, $ManifestObj.assets)) {
+            if (-not $section) { continue }
+            foreach ($prop in $section.PSObject.Properties) {
+                $rel = $prop.Name
+                if ($rel -match '\.\.' -or $rel.StartsWith("/") -or $rel.StartsWith("\")) { return $false }
+                $src = Join-Path $patchRoot ($rel -replace '/', '\')
+                if (-not (Test-Path -LiteralPath $src)) { return $false }
+                $got = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($got -ne ([string]$prop.Value).ToLowerInvariant()) { return $false }
+                $checked++
+            }
+        }
+        if ($checked -le 0) { return $false }
+
+        Copy-Item -LiteralPath (Join-Path $patchRoot "UH.lua") -Destination (Join-Path $StageDir "UH.lua") -Force
+        $stageKrMp = Join-Path $StageDir "kr_mp"
+        Ensure-Dir $stageKrMp
+        Get-ChildItem -LiteralPath (Join-Path $patchRoot "kr_mp") -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageKrMp $_.Name) -Recurse -Force
+        }
+        Write-Host "[下载] Release 整包下载并校验全部 $checked 个文件通过 √（极速模式）" -ForegroundColor Green
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $tmpRoot) {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Download-OnlinePatch([string]$StageDir) {
     $mfBytes = $null
     $activeMirror = $null
@@ -239,8 +331,15 @@ function Download-OnlinePatch([string]$StageDir) {
     $mfText = [System.Text.Encoding]::UTF8.GetString($mfBytes)
     $mf = $mfText | ConvertFrom-Json
     $mfDest = Join-Path $StageDir "kr_mp\manifest.json"
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mfDest) | Out-Null
+    Ensure-Dir (Split-Path -Parent $mfDest)
     [System.IO.File]::WriteAllBytes($mfDest, $mfBytes)
+
+    # Fast path: single Release client-patch.zip download + full SHA-256 verification against manifest.json
+    if (Try-DownloadReleaseZip -Version ([string]$mf.version) -ManifestObj $mf -StageDir $StageDir) {
+        [System.IO.File]::WriteAllBytes($mfDest, $mfBytes)
+        return [string]$mf.version
+    }
+    Write-Host "  整包暂不可用或版本有热更差异，平滑降级为按文件拉取..." -ForegroundColor Yellow
 
     $props = New-Object System.Collections.Generic.List[object]
     if ($mf.files) {
@@ -261,7 +360,7 @@ function Download-OnlinePatch([string]$StageDir) {
         }
         $expectSha = ([string]$prop.Value).ToLowerInvariant()
         $dest = Join-Path $StageDir ($rel -replace '/', '\')
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+        Ensure-Dir (Split-Path -Parent $dest)
         $bytes = Get-PatchFileBytes -RelPath $rel -PreferredMirror $activeMirror
         [System.IO.File]::WriteAllBytes($dest, $bytes)
         $gotSha = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -391,9 +490,19 @@ if ($detVer -and $detVer -ne $TargetFlVersion) {
     }
 }
 
+if (-not (Test-DirWritable $TargetDir)) {
+    Write-Host "[错误] 目标目录没有写入权限（可能是 Program Files 或只读目录）：$TargetDir" -ForegroundColor Red
+    Write-Host "  解决方法：请右键使用「以管理员身份运行」，或将 FL 8.2.0 移动到 D:\FL8.2.0 后重新安装。" -ForegroundColor Yellow
+    exit 1
+}
+
 $StageDir = $null
+$RollbackBak = $null
+$InstallStarted = $false
+$HadPrevUH = $false
+$HadPrevKrMp = $false
 $PatchSource = $null
-$ModVer = "2.5.7"
+$ModVer = "unknown"
 try {
     if ($SourceDir -and (Test-Path -LiteralPath (Join-Path $SourceDir "UH.lua"))) {
         $PatchSource = (Resolve-Path -LiteralPath $SourceDir).Path
@@ -403,12 +512,12 @@ try {
         }
     } else {
         $StageDir = Join-Path $env:TEMP ("krmp_stage_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-        New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+        Ensure-Dir $StageDir
         $ModVer = Download-OnlinePatch -StageDir $StageDir
         $PatchSource = $StageDir
     }
 
-    # Backup non-KR-MP UH.lua if present
+    # Backup non-KR-MP third-party UH.lua if present
     $TargetUH = Join-Path $TargetDir "UH.lua"
     $BackupUH = Join-Path $TargetDir "UH.lua.kr_mp_backup"
     if (Test-Path -LiteralPath $TargetUH) {
@@ -419,11 +528,30 @@ try {
         }
     }
 
-    # Install UH.lua + kr_mp/ (preserving cached/running kr_mp/bin)
-    Copy-Item -LiteralPath (Join-Path $PatchSource "UH.lua") -Destination $TargetUH -Force
+    # Snapshot existing UH.lua and kr_mp/ (excluding kr_mp/bin) for automatic rollback on mid-install error
     $TargetKrMp = Join-Path $TargetDir "kr_mp"
-    New-Item -ItemType Directory -Force -Path $TargetKrMp | Out-Null
-    Get-ChildItem -LiteralPath $TargetKrMp -Force | Where-Object { $_.Name -ne "bin" } | Remove-Item -Recurse -Force
+    $RollbackBak = Join-Path $env:TEMP ("krmp_bak_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    Ensure-Dir $RollbackBak
+    if (Test-Path -LiteralPath $TargetUH) {
+        $HadPrevUH = $true
+        Copy-Item -LiteralPath $TargetUH -Destination (Join-Path $RollbackBak "UH.lua") -Force
+    }
+    if (Test-Path -LiteralPath $TargetKrMp -PathType Container) {
+        $HadPrevKrMp = $true
+        $bakKrMp = Join-Path $RollbackBak "kr_mp"
+        Ensure-Dir $bakKrMp
+        Get-ChildItem -LiteralPath $TargetKrMp -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "bin" } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bakKrMp $_.Name) -Recurse -Force
+        }
+    }
+
+    # Install UH.lua + kr_mp/ (preserving cached/running kr_mp/bin)
+    $InstallStarted = $true
+    Copy-Item -LiteralPath (Join-Path $PatchSource "UH.lua") -Destination $TargetUH -Force
+    Ensure-Dir $TargetKrMp
+    Get-ChildItem -LiteralPath $TargetKrMp -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "bin" } | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force
+    }
     Get-ChildItem -LiteralPath (Join-Path $PatchSource "kr_mp") -Force | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TargetKrMp $_.Name) -Recurse -Force
     }
@@ -446,6 +574,10 @@ try {
         }
         Write-Host "[校验] 全部 $checked 个补丁与资源文件 SHA-256 校验通过 √" -ForegroundColor Green
     }
+
+    # Remove obsolete FL 4.1.0 launcher if present
+    $OldLauncher = Join-Path $TargetDir "启动联机版_FL4.1.0.bat"
+    if (Test-Path -LiteralPath $OldLauncher) { Remove-Item -LiteralPath $OldLauncher -Force -ErrorAction SilentlyContinue }
 
     # Write folder-local 60 FPS launcher bat
     $LauncherPath = Join-Path $TargetDir "启动联机版_FL8.2.0.bat"
@@ -508,8 +640,43 @@ start "" "$($ExeItem.Name)" -fps 60
         }
     }
     exit 0
+} catch {
+    $errMsg = $_.Exception.Message
+    Write-Host "[错误] 安装失败: $errMsg" -ForegroundColor Red
+    if ($InstallStarted -and $RollbackBak -and (Test-Path -LiteralPath $RollbackBak)) {
+        try {
+            $tUH = Join-Path $TargetDir "UH.lua"
+            $tKrMp = Join-Path $TargetDir "kr_mp"
+            if ($HadPrevUH -and (Test-Path -LiteralPath (Join-Path $RollbackBak "UH.lua"))) {
+                Copy-Item -LiteralPath (Join-Path $RollbackBak "UH.lua") -Destination $tUH -Force
+            } elseif (-not $HadPrevUH -and (Test-Path -LiteralPath $tUH)) {
+                Remove-Item -LiteralPath $tUH -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $tKrMp -PathType Container) {
+                Get-ChildItem -LiteralPath $tKrMp -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "bin" } | ForEach-Object {
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if ($HadPrevKrMp -and (Test-Path -LiteralPath (Join-Path $RollbackBak "kr_mp"))) {
+                Ensure-Dir $tKrMp
+                Get-ChildItem -LiteralPath (Join-Path $RollbackBak "kr_mp") -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tKrMp $_.Name) -Recurse -Force
+                }
+            } elseif (-not $HadPrevKrMp -and (Test-Path -LiteralPath $tKrMp -PathType Container)) {
+                $left = @(Get-ChildItem -LiteralPath $tKrMp -Force -ErrorAction SilentlyContinue)
+                if ($left.Count -eq 0) { Remove-Item -LiteralPath $tKrMp -Force -ErrorAction SilentlyContinue }
+            }
+            Write-Host "[回滚] 已自动恢复目标目录原有文件，未留下半残补丁。" -ForegroundColor Yellow
+        } catch {
+            Write-Host "[警告] 自动回滚时出现异常: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    exit 1
 } finally {
     if ($StageDir -and (Test-Path -LiteralPath $StageDir)) {
         Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($RollbackBak -and (Test-Path -LiteralPath $RollbackBak)) {
+        Remove-Item -LiteralPath $RollbackBak -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

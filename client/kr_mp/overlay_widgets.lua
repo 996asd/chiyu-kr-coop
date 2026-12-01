@@ -310,6 +310,13 @@ local function classify_toast_colors(msg)
     return { 234, 174, 58, 255 }, { 164, 114, 42, 255 }
 end
 
+local function sanitize_text(s)
+    if ui and type(ui.utf8_sanitize) == "function" then
+        return ui.utf8_sanitize(s)
+    end
+    return tostring(s or "")
+end
+
 local function draw_lobby_toast(self, G, lobby, msg, accent, border_col, alpha_mul, ca)
     local sw, sh = G.getWidth(), G.getHeight()
     local scale = lobby._ui_scale or ui.compute_lobby_scale(sw, sh)
@@ -319,14 +326,15 @@ local function draw_lobby_toast(self, G, lobby, msg, accent, border_col, alpha_m
     local tf = font_map.small_bold or font_map.small
 
     ui.begin_transform(scale, ox, oy)
+    local safe_msg = sanitize_text(msg)
     local max_w, pad_x, dot_space = 640, 18, 16
-    local text_w = ui.font_w(tf, msg)
+    local text_w = ui.font_w(tf, safe_msg)
     local tw = math.max(240, math.min(max_w, math.ceil(text_w + pad_x * 2 + dot_space + 10)))
     local inner_tw = tw - pad_x * 2 - dot_space
 
     local nlines = 1
     if tf and tf.getWrap then
-        local _, wrapped = tf:getWrap(msg, math.max(80, math.floor(inner_tw * scale)))
+        local _, wrapped = tf:getWrap(safe_msg, math.max(80, math.floor(inner_tw * scale)))
         if type(wrapped) == "table" and #wrapped > 1 then nlines = #wrapped end
     end
     local fh = ui.font_h(tf)
@@ -368,9 +376,10 @@ local function draw_hud_toast(self, G, T, msg, border_col, ca)
     local tf = font_map.small
 
     ui.begin_transform(scale, 0, 0)
+    local safe_msg = sanitize_text(msg)
     local nlines = 1
     if tf and tf.getWrap then
-        local _, wrapped = tf:getWrap(msg, math.max(60, math.floor((w - 20) * scale)))
+        local _, wrapped = tf:getWrap(safe_msg, math.max(60, math.floor((w - 20) * scale)))
         if type(wrapped) == "table" and #wrapped > 1 then nlines = #wrapped end
     end
     local fh = ui.font_h(tf)
@@ -408,7 +417,7 @@ function M.draw_toast(self, lobby)
         return { col[1], col[2], col[3], math.floor((override_a or col[4] or 255) * alpha_mul) }
     end
 
-    local msg = self.toast
+    local msg = sanitize_text(self.toast)
     local accent, border_col = classify_toast_colors(msg)
     G.push("all")
     G.origin()

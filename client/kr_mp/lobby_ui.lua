@@ -78,6 +78,7 @@ local lobby = {
     server_guest_patch_ok = false,
     server_lobby_reconnect_ok = false,
     server_direct_next_ok = false,
+    server_stats_flow_ok = false,
     server_report_ok = false,
     _pending_chain_stage = nil,
     online_reconnecting_room = false,
@@ -372,12 +373,13 @@ function MSG_HANDLERS.SERVER_HELLO(self, msg)
     self.server_guest_patch_ok = (msg.guest_patch_ok == true)
     self.server_lobby_reconnect_ok = (msg.lobby_reconnect_ok == true)
     self.server_direct_next_ok = (msg.direct_next_ok == true)
+    self.server_stats_flow_ok = (msg.stats_flow_ok == true)
     self.server_report_ok = (msg.report_ok == true)
     self.online_rooms = msg.rooms or {}
     updater:note_server_version(msg.server_ver)
-    self.boot:log("[LOBBY] Server hello OK (ver=%s, voice_ok=%s, chat_ok=%s, guest_stage=%s, direct_next=%s, report_ok=%s, rooms=%d)",
+    self.boot:log("[LOBBY] Server hello OK (ver=%s, voice_ok=%s, chat_ok=%s, guest_stage=%s, direct_next=%s, stats_flow=%s, report_ok=%s, rooms=%d)",
         tostring(msg.server_ver), tostring(self.server_voice_ok), tostring(self.server_chat_ok), tostring(self.server_guest_stage_ok),
-        tostring(self.server_direct_next_ok), tostring(self.server_report_ok), #self.online_rooms)
+        tostring(self.server_direct_next_ok), tostring(self.server_stats_flow_ok), tostring(self.server_report_ok), #self.online_rooms)
     self:flush_pending_online_action()
 end
 

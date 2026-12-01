@@ -110,6 +110,9 @@ func (h *Hub) onReturnLobbyLocked(c *Client, msg *IncomingMsg) {
 	r.MatchID = ""
 	r.MatchCfgRaw = nil
 	r.Turns = nil
+	r.History = nil
+	r.HistoryBytes = 0
+	r.HistoryCapped = false
 	r.HighestCompleteTurn = 0
 	r.Paused = false
 	r.GameSpeed = 1
@@ -177,6 +180,7 @@ func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg) {
 		"guest_patch_ok":     true,
 		"lobby_reconnect_ok": true,
 		"direct_next_ok":     true,
+		"stats_flow_ok":      true,
 		"report_ok":          h.ReportsEnabled(),
 		"client_id":          c.id,
 		"rooms":              h.buildRoomListLocked(),
@@ -265,6 +269,11 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg) {
 	public := true
 	if msg.Public != nil {
 		public = *msg.Public
+	}
+
+	if len(msg.Room) > maxRoomJSONBytes {
+		c.Send(map[string]any{"t": "ERROR", "msg": "Room config exceeds 64 KB limit."})
+		return
 	}
 
 	meta := parseRoomMeta(msg.Room)
@@ -489,6 +498,10 @@ func (h *Hub) onUpdateRoomLocked(c *Client, msg *IncomingMsg) {
 	if !ok || c.pid != 1 || r.Status != "lobby" {
 		return
 	}
+	if len(msg.Room) > maxRoomJSONBytes {
+		c.Send(map[string]any{"t": "ERROR", "msg": "Room config exceeds 64 KB limit."})
+		return
+	}
 	if len(msg.Room) > 0 {
 		r.RoomJSON = append(json.RawMessage(nil), msg.Room...)
 		r.Meta = parseRoomMeta(r.RoomJSON)
@@ -543,7 +556,7 @@ func applyGuestRoomPatch(roomMap map[string]any, patchRaw json.RawMessage, heroS
 		}
 		if v, ok := patch["input_delay_turns"].(float64); ok {
 			d := int(v)
-			if d == 2 || d == 3 || d == 4 || d == 6 {
+			if d == 2 || d == 3 || d == 4 || d == 6 || d == 9 || d == 12 {
 				roomMap["input_delay_turns"] = d
 				changed = true
 			}
@@ -601,7 +614,7 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 	if msg.HeroIdx != nil || msg.Reinf != "" || msg.LevelIdx != nil || len(msg.RoomPatch) > 0 || len(msg.HeroSkillsP2) > 0 {
 		// Patch P2 seat fields and whitelisted non-cataclysm room fields safely
 		var roomMap map[string]any
-		if err := json.Unmarshal(r.RoomJSON, &roomMap); err == nil {
+		if err := json.Unmarshal(r.RoomJSON, &roomMap); err == nil && roomMap != nil {
 			if msg.HeroIdx != nil {
 				prevH2 := -1
 				if heroes, ok := roomMap["heroes"].([]any); ok && len(heroes) >= 2 {
@@ -643,7 +656,7 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 				roomMap["level_idx"] = *msg.LevelIdx
 			}
 			applyGuestRoomPatch(roomMap, msg.RoomPatch, msg.HeroSkillsP2)
-			if b, err := json.Marshal(roomMap); err == nil {
+			if b, err := json.Marshal(roomMap); err == nil && len(b) <= maxRoomJSONBytes {
 				r.RoomJSON = b
 				r.Meta = parseRoomMeta(r.RoomJSON)
 			}

@@ -256,5 +256,168 @@ do
     host:close()
 end
 
+-- === 5. P0-1: Non-blocking TCP handshake must NOT false-refuse >80ms RTT on Android/POSIX or Windows ===
+do
+    local mock_writable = {}
+    local orig_select = package.loaded["socket"].select
+    package.loaded["socket"].select = function(_, wlist)
+        return {}, mock_writable
+    end
+
+    local saved_android = _G.IS_ANDROID
+    local saved_love = _G.love
+
+    -- 5a. Android/POSIX: 150ms RTT handshake with nil getpeername() while EINPROGRESS MUST stay pending, then connect
+    _G.IS_ANDROID = true
+    _G.love = { system = { getOS = function() return "Android" end } }
+    local peer_ready = false
+    local a_sock = {
+        setoption = function() return 1 end,
+        settimeout = function() return 1 end,
+        getpeername = function()
+            if peer_ready then return "1.2.3.4", 17777 end
+            return nil, "not connected"
+        end,
+        close = function() end,
+    }
+    local a_conn = {
+        connecting_sock = a_sock,
+        connect_started_ts = fake_now,
+        connect_deadline = fake_now + 5.0,
+        connect_saw_peer = false,
+        state = "connecting",
+    }
+    mock_writable = {}
+    local st1, err1 = tcp_stream.poll_connect(a_conn, fake_now + 0.15)
+    check("p01_android_150ms_not_refused", st1 == "pending" and err1 == nil,
+        tostring(st1) .. "/" .. tostring(err1))
+
+    -- Even if connect_saw_peer were somehow set on Android, wait for select writable
+    a_conn.connect_saw_peer = true
+    local st1b = tcp_stream.poll_connect(a_conn, fake_now + 0.30)
+    check("p01_android_ignores_winsock_heuristic", st1b == "pending", tostring(st1b))
+
+    -- When SYN-ACK completes on POSIX: writable + peer non-nil -> connected
+    peer_ready = true
+    mock_writable = { a_sock }
+    local st2, sock2 = tcp_stream.poll_connect(a_conn, fake_now + 0.16)
+    check("p01_android_connects_when_writable", st2 == "connected" and sock2 == a_sock,
+        tostring(st2))
+
+    -- Android real refused: writable + peer nil -> refused
+    peer_ready = false
+    local a_conn2 = {
+        connecting_sock = a_sock,
+        connect_started_ts = fake_now,
+        connect_deadline = fake_now + 5.0,
+        connect_saw_peer = false,
+        state = "connecting",
+    }
+    mock_writable = { a_sock }
+    local st3 = tcp_stream.poll_connect(a_conn2, fake_now + 0.04)
+    check("p01_android_writable_nil_peer_refused", st3 == "refused", tostring(st3))
+
+    -- 5b. Windows: slow 150ms handshake where peer was never seen MUST NOT false-refuse at 80ms
+    _G.IS_ANDROID = false
+    _G.love = { system = { getOS = function() return "Windows" end } }
+    local w_peer = nil
+    local w_sock = {
+        setoption = function() return 1 end,
+        settimeout = function() return 1 end,
+        getpeername = function() return w_peer end,
+        close = function() end,
+    }
+    local w_conn = {
+        connecting_sock = w_sock,
+        connect_started_ts = fake_now,
+        connect_deadline = fake_now + 5.0,
+        connect_saw_peer = false,
+        state = "connecting",
+    }
+    mock_writable = {}
+    local wst1 = tcp_stream.poll_connect(w_conn, fake_now + 0.15)
+    check("p01_win_150ms_no_saw_peer_stays_pending", wst1 == "pending", tostring(wst1))
+
+    -- Windows true Winsock refused: peer was initially non-nil (connect_saw_peer=true), then drops to nil
+    w_peer = "127.0.0.1"
+    local wst2 = tcp_stream.poll_connect(w_conn, fake_now + 0.16)
+    check("p01_win_records_saw_peer", wst2 == "pending" and w_conn.connect_saw_peer == true, tostring(wst2))
+    w_peer = nil
+    local wst3 = tcp_stream.poll_connect(w_conn, fake_now + 0.18)
+    check("p01_win_saw_peer_cleared_fast_refused", wst3 == "refused", tostring(wst3))
+
+    package.loaded["socket"].select = orig_select
+    _G.IS_ANDROID = saved_android
+    _G.love = saved_love
+end
+
+-- === 6. P0-1: sakura_workers PROBE_WORKER_CODE & API_WORKER_CODE compile and handle 150ms latency ===
+do
+    local sakura_workers = require("kr_mp.sakura_workers")
+    local fn_probe, perr = loadstring(sakura_workers.PROBE_WORKER_CODE)
+    check("p01_probe_worker_compiles", type(fn_probe) == "function", tostring(perr))
+    local fn_api, aerr = loadstring(sakura_workers.API_WORKER_CODE)
+    check("p01_api_worker_compiles", type(fn_api) == "function", tostring(aerr))
+
+    -- Execute PROBE_WORKER_CODE in sequential blocking fallback mode (no love.thread.newThread)
+    local pushed = nil
+    local saved_love = _G.love
+    local saved_sock = package.loaded["socket"]
+    local sim_t = 2000.0
+    _G.love = {
+        thread = {
+            getChannel = function()
+                return { push = function(_, v) pushed = v end }
+            end,
+        },
+    }
+    package.loaded["socket"] = {
+        gettime = function() return sim_t end,
+        sleep = function(dt) sim_t = sim_t + (dt or 0) end,
+        dns = {
+            toip = function(h)
+                if h == "frp-test.com" then return "10.0.0.1" end
+                if h == "dx.frp-test.com" then return "10.0.0.2" end
+                if h == "yd.frp-test.com" then return "10.0.0.3" end
+                return nil
+            end,
+        },
+        tcp = function()
+            local to_val = 0
+            return {
+                settimeout = function(_, t) to_val = t end,
+                connect = function(_, ip)
+                    check("p01_probe_uses_blocking_timeout", to_val and to_val >= 2.0, tostring(to_val))
+                    if ip == "10.0.0.1" then
+                        sim_t = sim_t + 0.18 -- 180ms high-latency valid node (previously killed at 120ms!)
+                        return 1
+                    elseif ip == "10.0.0.2" then
+                        sim_t = sim_t + 0.02
+                        return nil, "connection refused"
+                    else
+                        sim_t = sim_t + 2.2
+                        return nil, "timeout"
+                    end
+                end,
+                close = function() end,
+            }
+        end,
+    }
+    fn_probe("test_probe_ch", 42, "frp-test.com", 54321)
+    _G.love = saved_love
+    package.loaded["socket"] = saved_sock
+
+    check("p01_probe_180ms_node_ok",
+        pushed and pushed.ok and pushed.results.default.ok and pushed.results.default.ms >= 175
+        and pushed.best == "default" and pushed.best_addr == "frp-test.com:54321",
+        pushed and tostring(pushed.results.default.err or pushed.results.default.ms) or "nil")
+    check("p01_probe_refused_fast_detected",
+        pushed and pushed.results.dx.ok == false and pushed.results.dx.err == "refused",
+        pushed and tostring(pushed.results.dx.err) or "nil")
+    check("p01_probe_timeout_detected",
+        pushed and pushed.results.yd.ok == false and pushed.results.yd.err == "timeout",
+        pushed and tostring(pushed.results.yd.err) or "nil")
+end
+
 print(string.format("VERIFY_TCP_STREAM_HARDENING: PASS=%d FAIL=%d", PASS, FAIL))
 assert(FAIL == 0, "tcp_stream hardening tests failed: " .. tostring(FAIL))

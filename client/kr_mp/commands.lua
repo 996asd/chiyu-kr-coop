@@ -102,7 +102,7 @@ function commands.can_swap_tower_entity(store, e)
     if e.tower.blocked or (e.tower_holder and e.tower_holder.blocked) then
         return false
     end
-    if e.cannot_be_swapped or e.tower.can_be_sold == false then
+    if e.cannot_be_swapped or e.tower.can_be_sold == false or e.tower.slot_detached then
         return false
     end
     if not e.ui or e.ui.can_click == false then
@@ -142,8 +142,8 @@ function commands.acquire_tower_controller_lock(store, ctrl)
         and not t1.pending_removal and not t2.pending_removal
         and t1._kr_mp_swap_locked == nil and t2._kr_mp_swap_locked == nil
         and t1.tower.type ~= "build_animation" and t2.tower.type ~= "build_animation"
-        and not (t1.tower.upgrade_to or t1.tower.sell or t1.tower.destroy)
-        and not (t2.tower.upgrade_to or t2.tower.sell or t2.tower.destroy)
+        and not (t1.tower.upgrade_to or t1.tower.sell or t1.tower.destroy or t1.tower.slot_detached)
+        and not (t2.tower.upgrade_to or t2.tower.sell or t2.tower.destroy or t2.tower.slot_detached)
     local p1 = valid and commands.get_tower_pad_key(t1) or nil
     local p2 = valid and commands.get_tower_pad_key(t2) or nil
     local locked_h = store._kr_mp_locked_holders
@@ -333,7 +333,7 @@ function HANDLERS.TW_SELL(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.tower) then return end
     if commands.is_tower_action_blocked(e, ctx.store) then return end
-    if e.tower.type == "build_animation" or e.tower.can_be_sold == false then return end
+    if e.tower.type == "build_animation" or e.tower.can_be_sold == false or e.tower.slot_detached then return end
     if e.tower.sell or e.tower.destroy or e.tower.upgrade_to then return end
     if ctx.mp_on then
         if not ctx.coop:can_control_tower(ctx.pid, e, "sell") then return end
@@ -445,8 +445,24 @@ function HANDLERS.TW_USER_SEL(ctx, cmd)
         elseif (phase == "buy_attack_instant" or phase == "buy_attack_start")
             and e.attacks and e.attacks.list and cmd.arg and e.attacks.list[cmd.arg] then
             cost = tonumber(e.attacks.list[cmd.arg].price) or 0
+        elseif phase == "point_confirm" and e.attacks and e.attacks.list then
+            local atk_key = us.arg
+            local atk = (atk_key ~= nil and e.attacks.list[atk_key]) or nil
+            if not atk and atk_key == nil and #e.attacks.list == 1 and e.attacks.list[1] and e.attacks.list[1].price then
+                atk = e.attacks.list[1]
+            end
+            if atk then
+                cost = tonumber(atk.price) or 0
+            end
         end
-        if cost > 0 and not ctx.coop:reserve_tick_gold(ctx.pid, cost) then return end
+        if cost > 0 and not ctx.coop:reserve_tick_gold(ctx.pid, cost) then
+            if phase == "point_confirm" then
+                us.in_progress = false
+                us.new_pos = nil
+                us.arg = nil
+            end
+            return
+        end
     end
     e._mp_actor = ctx.pid
     if phase == "free" then
@@ -640,16 +656,34 @@ end
 function HANDLERS.CLICK_ENTITY(ctx, cmd)
     local e = ctx.store.entities[cmd.id]
     if not (e and e.ui) then return end
+    local mp_on = ctx.mp_on
+    if mp_on and e.ui.can_click then
+        local cost = (e.direct_activate ~= false) and (tonumber(e.cost or e.price) or 0) or 0
+        if cost > 0 and not ctx.coop:reserve_tick_gold(ctx.pid, cost) then
+            return
+        end
+    end
     if type(e.ui.click_proxies) == "table" then
         for i = 1, #e.ui.click_proxies do
             local cp = e.ui.click_proxies[i]
             if cp and cp.ui and cp.ui.can_click then
+                if mp_on then
+                    cp._mp_actor = ctx.pid
+                    cp._mp_click_ephemeral = true
+                end
                 cp.ui.clicked = true
             end
         end
     end
     if e.ui.can_click then
+        if mp_on then
+            e._mp_actor = ctx.pid
+            e._mp_click_ephemeral = true
+        end
         e.ui.clicked = true
+    elseif e._mp_click_ephemeral then
+        e._mp_actor = nil
+        e._mp_click_ephemeral = nil
     end
 end
 

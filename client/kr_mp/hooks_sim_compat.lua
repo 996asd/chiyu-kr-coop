@@ -135,7 +135,36 @@ local function wrap_render_system(hooks, S_sys, E)
     end)
 end
 
+local function install_wave_editor_guard(hooks)
+    if not hooks or not hooks.wrap_once then return end
+    local ok_we, wes = pcall(require, "wave_editor_store")
+    if not ok_we or type(wes) ~= "table" then return end
+    for _, fn_name in ipairs({ "load_active_tsv", "load_active_lua_wave", "load_active_wave" }) do
+        if type(wes[fn_name]) == "function" then
+            hooks.wrap_once(wes, fn_name, "mp_wave_editor", function(orig_fn)
+                return function(...)
+                    if hooks:is_sync_active() then
+                        return nil
+                    end
+                    return orig_fn(...)
+                end
+            end)
+        end
+    end
+    if type(wes.active_atlases) == "function" then
+        hooks.wrap_once(wes, "active_atlases", "mp_wave_editor", function(orig_fn)
+            return function(...)
+                if hooks:is_sync_active() then
+                    return {}, {}
+                end
+                return orig_fn(...)
+            end
+        end)
+    end
+end
+
 local function wrap_visual_systems(hooks, S_sys)
+    install_wave_editor_guard(hooks)
     local cb_names = {
         "on_insert", "on_remove", "on_insert_unconditional", "on_remove_unconditional",
         "on_queue", "on_dequeue", "on_render_update", "prepare_frame",
@@ -255,6 +284,13 @@ end
 -- 2) Releases the pad's lock as soon as the controller finishes queueing its replacement.
 -- 3) Prevents overlapping towers on the same physical pad even if a stage/boss script altered it mid-swap.
 local function guard_tower_controller_queue_insert(hooks, self_sim, st, e, commands)
+    if st and e and not e._kr_mp_local and not e._mp_owner
+        and (e.template_name == "hero_durax_clone" or (e.hero and (e.clone == true or type(e.clone) == "table"))) then
+        local dom = st._dominant_entity
+        if dom and (dom._mp_owner == 1 or dom._mp_owner == 2) then
+            e._mp_owner = dom._mp_owner
+        end
+    end
     if not (st and e and e.tower and not e._kr_mp_local) then return true end
     local dom = st._dominant_entity
     if not (dom and commands.is_tower_swap_controller(dom)) then return true end
@@ -420,6 +456,7 @@ local function wrap_reinf_drag_script_utils(hooks)
 end
 
 local function install_director_unload_guards(hooks)
+    install_wave_editor_guard(hooks)
     -- Guard FL 8.2.0's screen_credits:destroy() & screen_comics:destroy() against nil self.window.
     local function guard_screen_destroy(mod_name)
         local scr = package.loaded[mod_name]
@@ -581,6 +618,7 @@ M.guard_tower_controller_queue_insert = guard_tower_controller_queue_insert
 M.ensure_draggable_reinforcement = ensure_draggable_reinforcement
 M.wrap_reinf_drag_script_utils = wrap_reinf_drag_script_utils
 M.install_director_unload_guards = install_director_unload_guards
+M.install_wave_editor_guard = install_wave_editor_guard
 M.install_hump_timer_guards = install_hump_timer_guards
 M.install_cross_arch_determinism_guards = cross_arch.install
 

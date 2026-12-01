@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	ServerVersion = "2.5.7"
+	ServerVersion = "2.5.13"
 	ProtocolVer   = 3
 )
 
@@ -46,6 +46,7 @@ type IncomingMsg struct {
 	DirectChain bool            `json:"direct_chain,omitempty"`
 	MatchID     string          `json:"match_id,omitempty"`
 	Action      string          `json:"action,omitempty"`
+	Auto        *bool           `json:"auto,omitempty"`
 	Pid         int             `json:"pid,omitempty"`
 	Turn  *int            `json:"turn,omitempty"`
 	Cmds  json.RawMessage `json:"cmds,omitempty"`
@@ -108,12 +109,15 @@ type RoomSummary struct {
 	ScriptHash      string `json:"script_hash"`
 }
 
-// HistoryTurn stores one finalized turn where both P1 and P2 commands exist.
-type HistoryTurn struct {
+// SparseTurn stores one finalized non-empty turn where at least one peer had commands.
+type SparseTurn struct {
 	Turn int             `json:"turn"`
 	C1   json.RawMessage `json:"c1,omitempty"`
 	C2   json.RawMessage `json:"c2,omitempty"`
 }
+
+// HistoryTurn is kept as an alias to SparseTurn for wire and code compatibility.
+type HistoryTurn = SparseTurn
 
 // ExtraTurn stores a single-peer turn beyond target_turn that was already transmitted before disconnect.
 type ExtraTurn struct {

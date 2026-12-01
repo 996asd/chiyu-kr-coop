@@ -1,17 +1,54 @@
 // KR-MP Cloud Report API (EdgeOne Pages Edge Function): POST /report
 // Uses EdgeOne Pages Blob Storage (strong consistency, auto-provisioned) with KV fallback.
-// Enforces 512 KB cap, format check, hashed-IP rate limiting (8/hour), and 200-report rolling retention.
+// Features:
+//   - Native Gzip upload (Content-Encoding: gzip) via streaming DecompressionStream with 1.5 MB anti-Zip-Bomb cap
+//   - 100% backward compatible with plain application/json uploads (512 KB cap)
+//   - Lock-free reverse-timestamp prefix index (idx/<revTs>_<code>.json) eliminating index/list.json write races
+//   - Salted IP-hash hourly bucket rate limiting (rl/<hourBucket>/<ipHash>, 8/hour) with low-frequency GC
+//   - Rolling 200-report retention & full HTTP security headers
 import { getStore } from "@edgeone/pages-blob";
 
-const MAX_BYTES = 512 * 1024;
+const MAX_WIRE_BYTES = 512 * 1024;
+const MAX_PLAIN_BYTES = 512 * 1024;
+const MAX_GUNZIP_BYTES = 1536 * 1024; // 1.5 MB decompressed hard cap (anti-Zip-Bomb)
 const MAX_REPORTS = 200;
 const MAX_PER_HOUR = 8;
 const RATE_TTL_SEC = 3600;
+const REV_TS_MAX = 9999999999999;
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"; // 32 unambiguous chars (matches Go server)
+
+let postCounter = 0;
+
+function normalizeListKeys(res, limit) {
+  let keys = [];
+  if (Array.isArray(res && res.blobs)) {
+    keys = res.blobs.map((b) => (b && b.key) || "").filter(Boolean);
+  } else if (Array.isArray(res && res.keys)) {
+    keys = res.keys.map((x) => (typeof x === "string" ? x : (x && (x.key || x.name)) || "")).filter(Boolean);
+  }
+  keys.sort();
+  if (typeof limit === "number" && limit > 0 && keys.length > limit) {
+    keys = keys.slice(0, limit);
+  }
+  return keys;
+}
 
 function openStorage(env) {
   if (typeof globalThis !== "undefined" && globalThis.__KR_TEST_BLOB_STORE) {
-    return { kind: "blob", store: globalThis.__KR_TEST_BLOB_STORE };
+    const mock = globalThis.__KR_TEST_BLOB_STORE;
+    return {
+      kind: "blob",
+      store: {
+        get: (k) => mock.get(k),
+        put: (k, v, ttlSec) => (ttlSec ? mock.put(k, v, { expirationTtl: ttlSec }) : mock.put(k, v)),
+        delete: (k) => (typeof mock.delete === "function" ? mock.delete(k) : Promise.resolve()),
+        list: async ({ prefix = "", limit } = {}) => {
+          if (typeof mock.list !== "function") return [];
+          const res = await mock.list({ prefix, limit, paginate: true });
+          return normalizeListKeys(res, limit);
+        },
+      },
+    };
   }
   try {
     const bs = getStore({ name: "kr-mp-reports", consistency: "strong" });
@@ -21,6 +58,12 @@ function openStorage(env) {
         get: (k) => bs.get(k, { type: "text", consistency: "strong" }),
         put: (k, v) => bs.set(k, v),
         delete: (k) => bs.delete(k),
+        list: async ({ prefix = "", limit, paginate = true } = {}) => {
+          const opts = { prefix, paginate, consistency: "strong" };
+          if (typeof limit === "number" && limit > 0) opts.limit = limit;
+          const res = await bs.list(opts);
+          return normalizeListKeys(res, limit);
+        },
       },
     };
   } catch (_blobErr) {
@@ -41,6 +84,11 @@ function openStorage(env) {
             await kv.put(k, v);
           },
           delete: (k) => (typeof kv.delete === "function" ? kv.delete(k) : Promise.resolve()),
+          list: async ({ prefix = "", limit } = {}) => {
+            if (typeof kv.list !== "function") return [];
+            const res = await kv.list({ prefix });
+            return normalizeListKeys(res, limit);
+          },
         },
       };
     }
@@ -48,16 +96,26 @@ function openStorage(env) {
   }
 }
 
+function securityHeaders(extra = {}) {
+  return {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    ...extra,
+  };
+}
+
 function jsonResp(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: {
+    headers: securityHeaders({
       "Content-Type": "application/json; charset=UTF-8",
-      "Cache-Control": "no-store",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    },
+      "Access-Control-Allow-Headers": "Content-Type, Content-Encoding",
+    }),
   });
 }
 
@@ -83,11 +141,22 @@ function formatBeijingTime(d) {
 function getClientIp(request) {
   const raw =
     request.headers.get("eo-connecting-ip") ||
-    request.headers.get("x-forwarded-for") ||
     request.headers.get("cf-connecting-ip") ||
-    request.headers.get("x-real-ip") ||
     "unknown";
   return String(raw).split(",")[0].trim() || "unknown";
+}
+
+function getRateSalt(env) {
+  if (env && typeof env.RATE_LIMIT_SALT === "string" && env.RATE_LIMIT_SALT.trim().length > 0) {
+    return env.RATE_LIMIT_SALT.trim();
+  }
+  if (env && typeof env.RATE_SALT === "string" && env.RATE_SALT.trim().length > 0) {
+    return env.RATE_SALT.trim();
+  }
+  if (env && typeof env.ADMIN_TOKEN === "string" && env.ADMIN_TOKEN.trim().length > 0) {
+    return "krmp-rl:" + env.ADMIN_TOKEN.trim();
+  }
+  return "krmp-rl:default-v2";
 }
 
 async function sha256HexShort(text) {
@@ -130,15 +199,133 @@ function cleanNote(raw) {
   return raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, 200);
 }
 
+function inferArch(envObj, osName) {
+  if (envObj && typeof envObj.arch === "string" && envObj.arch.trim()) {
+    return envObj.arch.trim().slice(0, 24);
+  }
+  const low = String(osName || "").toLowerCase();
+  if ((envObj && envObj.is_android) || low === "android") return "arm64";
+  if (low === "windows") return "x86_64";
+  return String(osName || "").slice(0, 24);
+}
+
+async function readBodyBytesLimited(request, maxBytes) {
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            try { await reader.cancel(); } catch (_e) {}
+            const err = new Error("payload_too_large");
+            err.status = 413;
+            throw err;
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_e) {}
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    return out;
+  }
+  const ab = await request.arrayBuffer();
+  if (ab.byteLength > maxBytes) {
+    const err = new Error("payload_too_large");
+    err.status = 413;
+    throw err;
+  }
+  return new Uint8Array(ab);
+}
+
+async function gunzipLimited(compressedBytes, maxOutBytes) {
+  if (typeof DecompressionStream === "undefined") {
+    const err = new Error("gzip_not_supported");
+    err.status = 415;
+    throw err;
+  }
+  const stream = new Blob([compressedBytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        total += value.byteLength;
+        if (total > maxOutBytes) {
+          try { await reader.cancel(); } catch (_e) {}
+          const err = new Error("gunzip_exceeds_limit");
+          err.status = 413;
+          throw err;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (_e) {}
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+async function runMaintenanceCleanup(store, curHourBucket) {
+  if (!store || typeof store.list !== "function") return;
+  try {
+    // 1. Evict tail reports beyond MAX_REPORTS (idx/ keys are lexicographically newest-first)
+    const idxKeys = await store.list({ prefix: "idx/", paginate: true });
+    if (idxKeys.length > MAX_REPORTS) {
+      const stale = idxKeys.slice(MAX_REPORTS);
+      for (const k of stale) {
+        const m = k.match(/^idx\/\d+_(R-[A-Z0-9]{4,6})\.json$/);
+        await safeDelete(store, k);
+        if (m && m[1]) {
+          await safeDelete(store, "reports/" + m[1] + ".json");
+        }
+      }
+    }
+    // 2. Purge expired hourly rate-limit buckets strictly older than curHourBucket - 1
+    const rlKeys = await store.list({ prefix: "rl/", paginate: true });
+    for (const k of rlKeys) {
+      const m = k.match(/^rl\/(\d+)\//);
+      if (m) {
+        const b = Number(m[1]);
+        if (Number.isFinite(b) && b < curHourBucket - 1) {
+          await safeDelete(store, k);
+        }
+      }
+    }
+  } catch (_e) {
+    // Best-effort maintenance; never fail a player's upload
+  }
+}
+
 export async function onRequest({ request, env }) {
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
-      headers: {
+      headers: securityHeaders({
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      },
+        "Access-Control-Allow-Headers": "Content-Type, Content-Encoding",
+      }),
     });
   }
   if (request.method !== "POST") {
@@ -151,23 +338,54 @@ export async function onRequest({ request, env }) {
   }
   const store = st.store;
 
-  const contentLen = Number(request.headers.get("content-length") || 0);
-  if (contentLen > MAX_BYTES + 4096) {
-    return jsonResp({ ok: false, error: "报错包超过 512 KB 上限" }, 413);
+  const ce = (request.headers.get("content-encoding") || "").toLowerCase().trim();
+  const isGzip = ce === "gzip" || ce === "x-gzip";
+  if (ce && !isGzip && ce !== "identity") {
+    return jsonResp({ ok: false, error: "不支持的 Content-Encoding: " + ce }, 415);
   }
 
-  let rawText = "";
+  const contentLen = Number(request.headers.get("content-length") || 0);
+  if (contentLen > MAX_WIRE_BYTES + 4096) {
+    return jsonResp({ ok: false, error: "报错包超过 512 KB 传输上限" }, 413);
+  }
+
+  let wireBytes;
   try {
-    rawText = await request.text();
-  } catch (_e) {
+    wireBytes = await readBodyBytesLimited(request, MAX_WIRE_BYTES + 4096);
+  } catch (err) {
+    if (err && err.status === 413) {
+      return jsonResp({ ok: false, error: "报错包超过 512 KB 传输上限" }, 413);
+    }
     return jsonResp({ ok: false, error: "读取上传数据失败" }, 400);
   }
 
-  const encoder = new TextEncoder();
-  if (!rawText || encoder.encode(rawText).byteLength > MAX_BYTES + 4096) {
-    return jsonResp({ ok: false, error: "报错包为空或超过 512 KB 上限" }, 413);
+  if (!wireBytes || wireBytes.byteLength === 0) {
+    return jsonResp({ ok: false, error: "报错包为空" }, 400);
   }
 
+  let rawText = "";
+  if (isGzip) {
+    let plainBytes;
+    try {
+      plainBytes = await gunzipLimited(wireBytes, MAX_GUNZIP_BYTES);
+    } catch (err) {
+      if (err && err.status === 413) {
+        return jsonResp({ ok: false, error: "解压后体积超过 1.5 MB 上限（已按安全策略拒绝）" }, 413);
+      }
+      if (err && err.status === 415) {
+        return jsonResp({ ok: false, error: "当前运行环境不支持 Gzip 解压" }, 415);
+      }
+      return jsonResp({ ok: false, error: "Gzip 数据损坏或无法解压" }, 400);
+    }
+    rawText = new TextDecoder("utf-8").decode(plainBytes);
+  } else {
+    if (wireBytes.byteLength > MAX_PLAIN_BYTES + 4096) {
+      return jsonResp({ ok: false, error: "报错包超过 512 KB 上限" }, 413);
+    }
+    rawText = new TextDecoder("utf-8").decode(wireBytes);
+  }
+
+  const encoder = new TextEncoder();
   let payload;
   try {
     payload = JSON.parse(rawText);
@@ -180,17 +398,18 @@ export async function onRequest({ request, env }) {
 
   const isEnvelope = payload.report && typeof payload.report === "object";
   const report = isEnvelope ? payload.report : payload;
-  const note = cleanNote(isEnvelope ? payload.note : (report.note || ""));
+  const note = cleanNote(isEnvelope ? payload.note : (report.note || report.user_note || ""));
 
   if (report.format !== "kr-mp-report-v1") {
     return jsonResp({ ok: false, error: "仅接收 kr-mp-report-v1 格式的报错黑匣子" }, 400);
   }
 
   try {
-    // Per-IP hourly rate limit (only stores SHA-256 prefix, never raw player IP)
-    const ipHash = await sha256HexShort(getClientIp(request));
-    const rateKey = "rate/" + ipHash + ".json";
+    // Salted IP-hash hourly-bucket rate limit (never stores raw IP or unsalted hash)
     const nowMs = Date.now();
+    const hourBucket = Math.floor(nowMs / (RATE_TTL_SEC * 1000));
+    const ipHash = await sha256HexShort(getRateSalt(env) + ":" + getClientIp(request));
+    const rateKey = "rl/" + hourBucket + "/" + ipHash;
     const hourAgo = nowMs - RATE_TTL_SEC * 1000;
     let hits = [];
     try {
@@ -231,56 +450,66 @@ export async function onRequest({ request, env }) {
 
     const storedText = JSON.stringify(report);
     const storedBytes = encoder.encode(storedText).byteLength;
-    if (storedBytes > MAX_BYTES) {
-      return jsonResp({ ok: false, error: "报错包超过 512 KB 上限" }, 413);
+    const maxStored = isGzip ? MAX_GUNZIP_BYTES : MAX_PLAIN_BYTES;
+    if (storedBytes > maxStored) {
+      return jsonResp({ ok: false, error: isGzip ? "报错包超过 1.5 MB 解压上限" : "报错包超过 512 KB 上限" }, 413);
     }
 
-    await store.put("reports/" + code + ".json", storedText, 60 * 60 * 24 * 60);
-
-    hits.push(nowMs);
-    await store.put(rateKey, JSON.stringify(hits), RATE_TTL_SEC);
-
+    const revTs = String(Math.max(0, REV_TS_MAX - nowMs)).padStart(13, "0");
+    const idxKey = "idx/" + revTs + "_" + code + ".json";
+    const envObj = (report.env && typeof report.env === "object") ? report.env : {};
+    const osName = String(envObj.os || "");
+    const modVer = String(envObj.mod_version || "");
     const summary = {
       code,
       filename: code + ".json",
       received_at: receivedAt,
       bytes: storedBytes,
-      mod_ver: String((report.env && report.env.mod_version) || ""),
+      mod_ver: modVer,
+      ver: modVer,
       reason: String(report.reason || ""),
       level_idx: Number((report.match && report.match.level_idx) || 0) || 0,
       level_name: String((report.match && report.match.level_name) || ""),
+      seed: Number((report.match && report.match.seed) || 0) || 0,
+      pid: Number((report.match && report.match.pid) || 0) || 0,
       desync_tick: Number((report.match && report.match.desync && report.match.desync.tick) || 0) || 0,
       has_crash: Boolean(report.crash && typeof report.crash.traceback === "string" && report.crash.traceback.length > 0),
       note,
-      os: String((report.env && report.env.os) || ""),
+      os: osName,
+      arch: inferArch(envObj, osName),
       fingerprint: String((report._summary && report._summary.fingerprint) || ""),
+      fp_hash: String((report._summary && report._summary.fp_hash) || ""),
       desync_first_sub: String((report._summary && report._summary.desync_first_sub) || ""),
+      severity: String((report._summary && report._summary.severity) || ""),
+      has_blackbox: Boolean(report.blackbox && report.blackbox.cfg),
+      compressed: isGzip,
     };
 
-    let idx = [];
-    try {
-      const rawIdx = await store.get("index/list.json");
-      if (rawIdx) {
-        const parsed = JSON.parse(rawIdx);
-        if (Array.isArray(parsed)) idx = parsed;
-      }
-    } catch (_e) {
-      idx = [];
-    }
+    // Write immutable report object + independent lock-free prefix index object (zero write-race!)
+    await Promise.all([
+      store.put("reports/" + code + ".json", storedText, 60 * 60 * 24 * 60),
+      store.put(idxKey, JSON.stringify(summary), 60 * 60 * 24 * 60),
+    ]);
 
-    idx.unshift(summary);
-    while (idx.length > MAX_REPORTS) {
-      const evicted = idx.pop();
-      if (evicted && evicted.code) {
-        await safeDelete(store, "reports/" + evicted.code + ".json");
-      }
+    hits.push(nowMs);
+    await store.put(rateKey, JSON.stringify(hits), RATE_TTL_SEC);
+
+    // Low-frequency maintenance sweep to bound storage to MAX_REPORTS and purge stale rl/ hour buckets
+    postCounter += 1;
+    const cleanupEvery = Number((env && env.CLEANUP_EVERY) || 10);
+    if (
+      (env && env.FORCE_CLEANUP === "1") ||
+      (Number.isFinite(cleanupEvery) && cleanupEvery > 0 && postCounter % cleanupEvery === 0)
+    ) {
+      await runMaintenanceCleanup(store, hourBucket);
     }
-    await store.put("index/list.json", JSON.stringify(idx));
 
     return jsonResp({
       ok: true,
       code,
       bytes: storedBytes,
+      wire_bytes: wireBytes.byteLength,
+      compressed: isGzip,
       received_at: receivedAt,
       storage: st.kind,
     });

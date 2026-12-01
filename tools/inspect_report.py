@@ -40,6 +40,21 @@ def as_dict(val):
     return {}
 
 
+def extract_user_note(doc):
+    """Read player note consistently across EdgeOne (ticket.note), local export (note),
+    client upload wrapper (upload.note), and Go relay (user_note)."""
+    if not isinstance(doc, dict):
+        return ""
+    ticket = as_dict(doc.get("ticket"))
+    upload = as_dict(doc.get("upload"))
+    for raw in (ticket.get("note"), doc.get("note"), upload.get("note"), doc.get("user_note")):
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
 def load_report(path):
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return json.load(f)
@@ -105,8 +120,9 @@ def inspect_single(doc, path, show_all_crumbs=False, tail_logs=10):
     else:
         print("  (旧版报告格式，未含 _summary，以下基于原始字段解析)")
     print(f"  触发原因  : {doc.get('reason', '?')}  | 创建时间: {doc.get('created_at', '?')}")
-    if doc.get("user_note"):
-        print(f"  玩家备注  : {doc.get('user_note')}")
+    user_note = extract_user_note(doc)
+    if user_note:
+        print(f"  玩家备注  : ★ {user_note}")
 
     # 2. Environment & Integrity
     print_section("2. 运行环境与文件完整性")
@@ -164,8 +180,13 @@ def inspect_single(doc, path, show_all_crumbs=False, tail_logs=10):
             h1 = hnames[0] if len(hnames) >= 1 else "?"
             h2 = hnames[1] if len(hnames) >= 2 else "?"
             bb_turns = as_list(bb.get("turns"))
+            bb_note = ""
+            if bb.get("omitted_reason"):
+                bb_note = f" [注意: 黑匣子回合已省略({bb.get('omitted_reason')})]"
+            elif bb.get("truncated_tail"):
+                bb_note = f" [注意: 尾部截断，已完整保留开头前缀 {len(bb_turns)}/{bb.get('original_turn_count', '?')} 回合]"
             print(f"  对局概览  : {match.get('pid', '?')}P | 关卡 {match.get('level_name', '?')} (idx={match.get('level_idx', 0)}) | 难度 {match.get('difficulty', '?')} | 经济={match.get('econ_mode', '?')} 塔权={match.get('tower_mode', '?')}")
-            print(f"  同步进度  : 帧 {match.get('last_tick', 0)} | 校验通过 √{match.get('sync_ok_count', 0)} | seed={match.get('seed', 0)} | 黑匣子有效回合={len(bb_turns)} (目标回合={bb.get('target_turn', 0)})")
+            print(f"  同步进度  : 帧 {match.get('last_tick', 0)} | 校验通过 √{match.get('sync_ok_count', 0)} | seed={match.get('seed', 0)} | 黑匣子有效回合={len(bb_turns)} (目标回合={bb.get('target_turn', 0)}){bb_note}")
             print(f"  英雄阵容  : 1P {h1}  &  2P {h2}")
         if rs:
             print(f"  运行时态  : phase={rs.get('phase', '?')} | tick={rs.get('tick', 0)} | speed={rs.get('game_speed', 1)}x | weak_net={rs.get('weak_net', False)} | Lua内存={rs.get('lua_mem_mb', '?')} MB | 语音={rs.get('voice_mode', '?')}(丢弃={rs.get('voice_dropped', 0)}) | 聊天={rs.get('chat_enabled', True)}")
@@ -284,6 +305,17 @@ def diff_reports(doc1, path1, doc2, path2):
     e1, e2 = as_dict(doc1.get("env")), as_dict(doc2.get("env"))
     n1, n2 = as_dict(doc1.get("network")), as_dict(doc2.get("network"))
     m1, m2 = as_dict(doc1.get("match")), as_dict(doc2.get("match"))
+    t1, t2 = as_dict(doc1.get("ticket")), as_dict(doc2.get("ticket"))
+    note1, note2 = extract_user_note(doc1), extract_user_note(doc2)
+
+    if note1 or note2 or t1.get("code") or t2.get("code"):
+        print_section("0. 工单号与玩家备注")
+        if t1.get("code") or t2.get("code"):
+            print(f"  反馈码    : A=#{t1.get('code', '-')}  |  B=#{t2.get('code', '-')}")
+        if note1:
+            print(f"  ★ A 备注  : {note1}")
+        if note2:
+            print(f"  ★ B 备注  : {note2}")
 
     print_section("1. 双端环境对比")
     for label, v1, v2 in [

@@ -250,6 +250,212 @@ do
     local ok = cloud.start(d, nil, d.upload.server_addr, "", "lobby_modal")
     check(ok == true and d.upload.via == "https", "Custom HTTPS URL uses Path B")
     check(created_threads[1].started_args[3] == "https://custom.example.com/report", "Custom HTTPS origin normalized to /report")
+    check(created_threads[1].started_args[5] == false, "Plain JSON upload sets is_gzip=false when no compress API available")
+end
+
+-- 9. Dual-tier native Gzip compression (Tier 1: love.data.compress, Tier 2: love.math.compress -> :getString())
+do
+    local sample_json = string.rep('{"op":"move","wx":123,"wy":456},', 20)
+
+    -- Tier 1: LÖVE 11+ / Android love.data.compress("string", "gzip", payload)
+    _G.love.data = {
+        compress = function(out_fmt, alg, data)
+            check(out_fmt == "string" and alg == "gzip", "love.data.compress called with ('string', 'gzip', payload)")
+            return "\x1f\x8bGZIP_DATA_TINY"
+        end,
+    }
+    _G.love.math = nil
+    local out1, gz1, be1 = cloud.try_gzip_compress(sample_json)
+    check(gz1 == true and be1 == "love.data" and out1 == "\x1f\x8bGZIP_DATA_TINY",
+        "Tier 1 love.data.compress enables gzip when compressed output is smaller")
+
+    -- Verify cloud.start passes compressed bytes + is_gzip=true to background thread
+    created_threads = {}
+    local d = make_diag()
+    local ok = cloud.start(d, nil, nil, "gzip测试", "lobby_modal")
+    check(ok == true and #created_threads == 1, "HTTPS upload starts with gzip enabled")
+    check(created_threads[1].started_args[4] == "\x1f\x8bGZIP_DATA_TINY", "Thread receives gzipped payload")
+    check(created_threads[1].started_args[5] == true, "Thread receives is_gzip=true flag")
+
+    -- Tier 2: PC LÖVE 0.10.2 love.math.compress(payload, "gzip") returning CompressedData with :getString()
+    _G.love.data = nil
+    _G.love.math = {
+        compress = function(data, alg)
+            check(alg == "gzip", "love.math.compress called with (payload, 'gzip')")
+            return { getString = function() return "\x1f\x8bGZIP_MATH_TINY" end }
+        end,
+    }
+    local out2, gz2, be2 = cloud.try_gzip_compress(sample_json)
+    check(gz2 == true and be2 == "love.math" and out2 == "\x1f\x8bGZIP_MATH_TINY",
+        "Tier 2 love.math.compress(:getString()) enables gzip on PC LÖVE 0.10.2")
+
+    -- Non-shrinking output MUST fall back to plain JSON
+    _G.love.math = {
+        compress = function(data, alg)
+            return data .. "BIGGER_THAN_INPUT"
+        end,
+    }
+    local out3, gz3 = cloud.try_gzip_compress(sample_json)
+    check(gz3 == false and out3 == sample_json, "Non-shrinking gzip falls back to plain JSON")
+
+    _G.love.data = nil
+    _G.love.math = nil
+end
+
+-- 10. Verify CLOUD_POST_THREAD_SRC strictly obeys Agent A <-> Agent C contract kr_wininet_post(url, body, timeout_ms, extra_headers)
+do
+    -- Extract thread tail after WININET_THREAD_POST_SRC and run against mock kr_wininet_post
+    local tail_start = cloud._CLOUD_POST_THREAD_SRC:find("local chan_name, seq, url", 1, true)
+    check(tail_start ~= nil, "CLOUD_POST_THREAD_SRC contains thread entrypoint")
+    local thread_tail = cloud._CLOUD_POST_THREAD_SRC:sub(tail_start)
+    local captured = {}
+    local harness = [[
+        local function kr_wininet_post(url, body, timeout_ms, extra_headers)
+            _G.__CAPTURED_POST = { url = url, body = body, timeout_ms = timeout_ms, extra_headers = extra_headers }
+            return '{"ok":true,"code":"R-GZP1"}', "wininet", 200
+        end
+    ]] .. "\n" .. thread_tail
+    local fn, err = loadstring(harness)
+    check(fn ~= nil, "Thread harness compiles cleanly: " .. tostring(err))
+    channels["ch_gz_test"] = nil
+    fn("ch_gz_test", 7, "https://example.com/report", "\x1f\x8bBIN", true)
+    local c = _G.__CAPTURED_POST
+    check(c and c.url == "https://example.com/report" and c.body == "\x1f\x8bBIN"
+        and c.timeout_ms == 13000 and c.extra_headers == "Content-Encoding: gzip\r\n",
+        "kr_wininet_post called with exact A<->C 4-arg contract including Content-Encoding: gzip")
+
+    _G.__CAPTURED_POST = nil
+    channels["ch_plain_test"] = nil
+    fn("ch_plain_test", 8, "https://example.com/report", '{"a":1}', false)
+    local c2 = _G.__CAPTURED_POST
+    check(c2 and c2.timeout_ms == 13000 and c2.extra_headers == nil,
+        "Plain upload passes extra_headers=nil to kr_wininet_post")
+    _G.__CAPTURED_POST = nil
+end
+
+-- 11. Prefix-safe blackbox trimming: NEVER chop opening turns!
+do
+    -- Case A: Massive logs + 300 turns -> trims logs first and keeps ALL 300 turns intact!
+    local turns300 = {}
+    for i = 0, 299 do
+        turns300[#turns300 + 1] = { t = i, p1 = { { op = "build", id = i } } }
+    end
+    local huge_logs = {}
+    for i = 1, 500 do
+        huge_logs[i] = string.format("[LOG %03d] %s", i, string.rep("X", 1200))
+    end
+    local d1 = make_diag()
+    d1._resolve_or_build_report = function()
+        return {
+            format = "kr-mp-report-v1",
+            reason = "desync",
+            env = { mod_version = proto.MOD_VERSION, os = "Windows" },
+            match = { level_idx = 101, level_name = "L1", last_tick = 900, desync = { tick = 900 } },
+            breadcrumbs = { { t = 1, cat = "net", msg = "ok" } },
+            logs = huge_logs,
+            blackbox = { version = 1, cfg = { level_idx = 101, seed = 1 }, target_turn = 299, turn_count = 300, turns = turns300 },
+        }, false
+    end
+    local rep1 = cloud.prepare_upload_report(d1, "desync", "")
+    check(#proto.encode(rep1) <= 480 * 1024, "Huge-logs report trimmed under 480 KB")
+    check(#rep1.blackbox.turns == 300 and rep1.blackbox.turns[1].t == 0 and rep1.blackbox.turns[300].t == 299,
+        "All 300 blackbox turns preserved when trimming logs suffices")
+    check(rep1.blackbox.truncated_tail == nil, "truncated_tail not set when turns untouched")
+
+    -- Case B: Extreme 600 KB blackbox.turns alone -> keeps prefix from Turn 0, trims ONLY tail!
+    local huge_turns = {}
+    for i = 0, 599 do
+        huge_turns[#huge_turns + 1] = { t = i, p1 = { { op = "pad", arg = string.rep("M", 1000) } } }
+    end
+    local d2 = make_diag()
+    d2._resolve_or_build_report = function()
+        return {
+            format = "kr-mp-report-v1",
+            reason = "desync",
+            env = { mod_version = proto.MOD_VERSION, os = "Windows" },
+            match = { level_idx = 101, level_name = "L1", last_tick = 1800, desync = { tick = 1800 } },
+            logs = { "[BOOT]" },
+            blackbox = { version = 1, cfg = { level_idx = 101, seed = 2 }, target_turn = 599, turn_count = 600, turns = huge_turns },
+        }, false
+    end
+    local rep2 = cloud.prepare_upload_report(d2, "desync", "")
+    check(#proto.encode(rep2) <= 480 * 1024, "Extreme huge-turns report fits under 480 KB")
+    check(rep2.blackbox.truncated_tail == true, "Extreme huge-turns marks truncated_tail=true")
+    check(rep2.blackbox.original_turn_count == 600, "Records original_turn_count=600")
+    check(#rep2.blackbox.turns > 100 and #rep2.blackbox.turns < 600, "Keeps substantial prefix of turns")
+    check(rep2.blackbox.turns[1].t == 0 and rep2.blackbox.turns[2].t == 1,
+        "Opening Turn 0 & Turn 1 are NEVER chopped!")
+    check(rep2.blackbox.turns[#rep2.blackbox.turns].t == (#rep2.blackbox.turns - 1),
+        "Retained turns form a contiguous prefix starting at Turn 0")
+end
+
+-- 12. P0-5 server_host independent server_version check (no false outdated warning on client-only updates)
+do
+    local server_host = require("kr_mp.server_host")
+    local updater = require("kr_mp.updater")
+    check(server_host.resolve_remote_server_version({ version = "2.5.15", server_version = "2.5.12" }) == "2.5.12",
+        "resolve_remote_server_version prefers server_version over client version")
+    check(server_host.resolve_remote_server_version({ version = "2.5.12" }) == "2.5.12",
+        "resolve_remote_server_version falls back to version when server_version absent")
+
+    -- Simulate client bump to 2.5.14 with unchanged server binary SHA -> MUST NOT flag local 2.5.13 server outdated
+    local old_sha, old_sz, old_rv, old_sv = updater.server_win_sha256, updater.server_win_size, updater.server_remote_ver, updater.server_version
+    local base_sv = server_host.BUILTIN_SERVER_VERSION
+    updater.server_win_sha256 = server_host.BUILTIN_WIN_SHA256
+    updater.server_win_size = server_host.BUILTIN_WIN_SIZE
+    updater.server_remote_ver = "2.5.14"
+    updater.server_version = base_sv
+    server_host.running = true
+    server_host.binary_path = nil
+    local outdated = server_host:is_binary_outdated({
+        server_connected = true,
+        server_ver = base_sv,
+        server_input = "127.0.0.1:17780",
+    })
+    check(outdated == false, "Local current server is NOT falsely flagged outdated when client bumps to 2.5.14")
+
+    -- Even if legacy updater didn't populate updater.server_version (only server_remote_ver="2.5.14") with same SHA
+    updater.server_version = nil
+    local outdated2 = server_host:is_binary_outdated({
+        server_connected = true,
+        server_ver = base_sv,
+        server_input = "127.0.0.1:17780",
+    })
+    check(outdated2 == false, "Unchanged server SHA does not falsely trigger outdated warning")
+
+    -- Genuine old server v2.5.7 IS flagged outdated
+    local outdated3 = server_host:is_binary_outdated({
+        server_connected = true,
+        server_ver = "2.5.7",
+        server_input = "127.0.0.1:17780",
+    })
+    check(outdated3 == true, "Old v2.5.7 server IS flagged outdated against current server")
+
+    -- Verify updater:update() populates updater.server_version from version.json
+    local mock_body = proto.encode({
+        version = "2.5.15",
+        server_version = "2.5.13",
+        protocol = proto.PROTOCOL_VER,
+        server_win_sha256 = string.rep("A", 64),
+        server_win_size = 7100000,
+    })
+    local popped = false
+    updater.checking = true
+    updater._channel = {
+        pop = function()
+            if popped then return nil end
+            popped = true
+            return { ok = true, body = mock_body, url = "mock://version.json" }
+        end,
+    }
+    updater:update()
+    check(updater.server_version == "2.5.13" and updater.server_remote_ver == "2.5.15",
+        "updater:update() parses version.json.server_version into updater.server_version")
+
+    updater.server_win_sha256, updater.server_win_size, updater.server_remote_ver, updater.server_version = old_sha, old_sz, old_rv, old_sv
+    updater.checking = false
+    updater._channel = nil
+    server_host.running = false
 end
 
 if fail_cnt > 0 then

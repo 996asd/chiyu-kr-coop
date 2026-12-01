@@ -69,15 +69,23 @@ local p_desync = diagnostics:get_preview_summary()
 check(p_desync.kind == "desync" and p_desync.urgent == true and p_desync.has_blackbox == true, "desync preview summary urgent=true")
 check(p_desync.title:find("960", 1, true) ~= nil, "desync preview mentions tick 960")
 
--- 2. Upload budget trimmer (>480 KB report auto-trims logs & turns while preserving desync)
+-- 2. Upload budget trimmer (>480 KB report auto-trims logs first while preserving desync & Turn 0 prefix!)
 for i = 1, 400 do
     diagnostics:record_log(string.format("[12:00:00][KR-MP] %03d %s", i, string.rep("L", 1400)))
+end
+if diagnostics.active_match then
+    diagnostics.active_match.turns = {
+        { t = 0, p1 = { { op = "build", id = 1 } } },
+        { t = 5, p2 = { { op = "move", wx = 100, wy = 200 } } },
+    }
 end
 local prep_rep, prep_note, prep_meta = diag_cloud.prepare_upload_report(diagnostics, "desync", "我的密钥 sk_secret_token_987654321 和外网 8.8.8.8 报错")
 local enc_len = #proto.encode(prep_rep)
 check(enc_len <= 480 * 1024, "prepared upload report trimmed under 480KB (got " .. tostring(enc_len) .. ")")
 check(#prep_rep.logs <= 120, "oversized logs trimmed to <=120 lines")
 check(prep_rep.match and prep_rep.match.desync and prep_rep.match.desync.tick == 960, "desync snapshot preserved after trimming")
+check(prep_rep.blackbox and prep_rep.blackbox.turns and prep_rep.blackbox.turns[1] and prep_rep.blackbox.turns[1].t == 0,
+    "blackbox opening Turn 0 preserved after trimming")
 check(not prep_note:find("sk_secret_token_987654321", 1, true), "user note redacted Sakura token")
 check(not prep_note:find("8.8.8.8", 1, true), "user note redacted external IPv4")
 check(prep_meta.tick == 960, "meta captures desync tick 960")

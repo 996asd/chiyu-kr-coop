@@ -30,19 +30,21 @@ func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
 
 	cfgMeta := MatchCfgMeta{TurnTicks: 3, InputDelayTurns: 2}
 	_ = json.Unmarshal(msg.Cfg, &cfgMeta)
-	if cfgMeta.TurnTicks <= 0 {
+	if cfgMeta.TurnTicks <= 0 || cfgMeta.TurnTicks > 30 {
 		cfgMeta.TurnTicks = 3
 	}
 	if cfgMeta.InputDelayTurns <= 0 {
 		cfgMeta.InputDelayTurns = 2
+	} else if cfgMeta.InputDelayTurns > 60 {
+		cfgMeta.InputDelayTurns = 60
 	}
 
 	// Keep room metadata synced with latest chained stage
 	if cfgMeta.LevelIdx >= 1 && cfgMeta.LevelIdx <= 999 {
 		var roomMap map[string]any
-		if err := json.Unmarshal(r.RoomJSON, &roomMap); err == nil {
+		if err := json.Unmarshal(r.RoomJSON, &roomMap); err == nil && roomMap != nil {
 			roomMap["level_idx"] = cfgMeta.LevelIdx
-			if b, err := json.Marshal(roomMap); err == nil {
+			if b, err := json.Marshal(roomMap); err == nil && len(b) <= maxRoomJSONBytes {
 				r.RoomJSON = b
 				r.Meta = parseRoomMeta(r.RoomJSON)
 			}
@@ -53,13 +55,11 @@ func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
 	r.MatchCfgRaw = append(json.RawMessage(nil), msg.Cfg...)
 	r.TurnTicks = cfgMeta.TurnTicks
 	r.InputDelayTurns = cfgMeta.InputDelayTurns
-	r.Turns = make(map[int]*TurnBucket, 512)
-	emptyArr := json.RawMessage("[]")
-	for t := 0; t < r.InputDelayTurns; t++ {
-		r.Turns[t] = &TurnBucket{
-			Cmds: [3]json.RawMessage{nil, emptyArr, emptyArr},
-		}
-	}
+	// Initial delay turns [0..InputDelayTurns-1] are deterministically empty; keep r.Turns strictly in-flight (> HighestCompleteTurn).
+	r.Turns = make(map[int]*TurnBucket, 32)
+	r.History = make([]SparseTurn, 0, 64)
+	r.HistoryBytes = 0
+	r.HistoryCapped = false
 	r.HighestCompleteTurn = r.InputDelayTurns - 1
 	r.Paused = false
 	r.GameSpeed = 1
@@ -67,9 +67,11 @@ func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
 	r.UpdatedAt = time.Now()
 
 	for pid := 1; pid <= 2; pid++ {
-		r.Seats[pid].Loaded = false
-		r.Seats[pid].CatchingUp = false
-		r.Seats[pid].LastSentTurn = r.InputDelayTurns - 1
+		if r.Seats[pid] != nil {
+			r.Seats[pid].Loaded = false
+			r.Seats[pid].CatchingUp = false
+			r.Seats[pid].LastSentTurn = r.InputDelayTurns - 1
+		}
 	}
 
 	log.Printf("[ROOM %s] START_MATCH level=%d seed=%d turn_ticks=%d delay=%d",
@@ -82,7 +84,7 @@ func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
 		"reconnect_grace": int(h.reconnectGrace.Seconds()),
 	}
 	for pid := 1; pid <= 2; pid++ {
-		if r.Seats[pid].Client != nil {
+		if r.Seats[pid] != nil && r.Seats[pid].Client != nil {
 			r.Seats[pid].Client.Send(pkt)
 		}
 	}
@@ -126,8 +128,24 @@ func (h *Hub) onTurnLocked(c *Client, msg *IncomingMsg) {
 
 	turnID := *msg.Turn
 	pid := c.pid
-	rawCmds := msg.Cmds
-	if len(bytes.TrimSpace(rawCmds)) == 0 {
+	if turnID < 0 || turnID > r.HighestCompleteTurn+maxTurnAheadWindow {
+		log.Printf("[ROOM %s] Rejected out-of-window TURN from P%d: turn=%d highest=%d",
+			r.Code, pid, turnID, r.HighestCompleteTurn)
+		c.Send(map[string]any{"t": "ERROR", "msg": "TURN sequence out of valid window."})
+		return
+	}
+	if len(msg.Cmds) > maxTurnCmdsBytes {
+		log.Printf("[ROOM %s] Rejected oversized TURN cmds from P%d: %d bytes", r.Code, pid, len(msg.Cmds))
+		c.Send(map[string]any{"t": "ERROR", "msg": "TURN cmds exceeds 64 KB limit."})
+		return
+	}
+	// Already finalized and archived in r.History (or discarded if both empty): drop duplicate so r.Turns never leaks orphans.
+	if turnID <= r.HighestCompleteTurn {
+		return
+	}
+
+	rawCmds := bytes.TrimSpace(msg.Cmds)
+	if len(rawCmds) == 0 {
 		rawCmds = json.RawMessage("[]")
 	}
 
@@ -144,18 +162,43 @@ func (h *Hub) onTurnLocked(c *Client, msg *IncomingMsg) {
 			r.Paused = true
 		}
 	}
-	if turnID > r.Seats[pid].LastSentTurn {
+	if r.Seats[pid] != nil && turnID > r.Seats[pid].LastSentTurn {
 		r.Seats[pid].LastSentTurn = turnID
 	}
+	relayCmds := bucket.Cmds[pid]
 
-	// Advance HighestCompleteTurn contiguously while both P1 & P2 exist
+	// Advance HighestCompleteTurn contiguously while both P1 & P2 exist;
+	// delete completed turns from r.Turns and archive only non-empty turns into bounded r.History.
 	for {
 		next := r.HighestCompleteTurn + 1
 		b, ok := r.Turns[next]
-		if ok && b.Cmds[1] != nil && b.Cmds[2] != nil {
-			r.HighestCompleteTurn = next
-		} else {
+		if !ok || b.Cmds[1] == nil || b.Cmds[2] == nil {
 			break
+		}
+		r.HighestCompleteTurn = next
+		delete(r.Turns, next)
+
+		e1 := isEmptyJSONArray(b.Cmds[1])
+		e2 := isEmptyJSONArray(b.Cmds[2])
+		if !e1 || !e2 {
+			st := SparseTurn{Turn: next}
+			turnBytes := 32
+			if !e1 {
+				st.C1 = b.Cmds[1]
+				turnBytes += len(st.C1)
+			}
+			if !e2 {
+				st.C2 = b.Cmds[2]
+				turnBytes += len(st.C2)
+			}
+			if !r.HistoryCapped && r.HistoryBytes+turnBytes <= maxRoomHistoryBytes {
+				r.History = append(r.History, st)
+				r.HistoryBytes += turnBytes
+			} else if !r.HistoryCapped {
+				r.HistoryCapped = true
+				log.Printf("[ROOM %s] Sparse history reached %d byte cap at turn %d; further archiving suspended",
+					r.Code, maxRoomHistoryBytes, next)
+			}
 		}
 	}
 
@@ -167,7 +210,7 @@ func (h *Hub) onTurnLocked(c *Client, msg *IncomingMsg) {
 			"t":    "TURN",
 			"turn": turnID,
 			"pid":  pid,
-			"cmds": bucket.Cmds[pid],
+			"cmds": relayCmds,
 		}
 		if msg.HT != nil && msg.HH != "" {
 			relay["ht"] = *msg.HT
@@ -222,7 +265,7 @@ func (h *Hub) onMatchFlowLocked(c *Client, msg *IncomingMsg) {
 	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
 		return
 	}
-	if msg.Action != "next" && msg.Action != "restart" && msg.Action != "cancel_auto" {
+	if msg.Action != "next" && msg.Action != "restart" && msg.Action != "cancel_auto" && msg.Action != "stats_open" && msg.Action != "stats_close" {
 		return
 	}
 	r, ok := h.rooms[c.roomCode]
@@ -240,6 +283,9 @@ func (h *Hub) onMatchFlowLocked(c *Client, msg *IncomingMsg) {
 	}
 	if msg.LevelIdx != nil && *msg.LevelIdx >= 1 && *msg.LevelIdx <= 999 {
 		pkt["level_idx"] = *msg.LevelIdx
+	}
+	if msg.Auto != nil {
+		pkt["auto"] = *msg.Auto
 	}
 	other.Client.Send(pkt)
 }

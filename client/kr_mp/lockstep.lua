@@ -4,6 +4,7 @@ local commands = require("kr_mp.commands")
 local state_hash = require("kr_mp.state_hash")
 local prng = require("kr_mp.prng")
 local ls_reconnect = require("kr_mp.lockstep_reconnect")
+local win_util = require("kr_mp.win_util")
 
 local lockstep = {
     boot = nil,
@@ -208,7 +209,7 @@ function lockstep:begin_loading(local_pid, cfg)
         and proto.path_join(log_dir, string.format("mp_p%d_hashes.log", self.local_pid))
         or proto.path_join(base_dir, "kr_mp_hashes.log")
     local hpath = os.getenv("KR_MP_HASH_LOG_FILE") or default_hpath
-    self.hash_log_file = io.open(hpath, "w")
+    self.hash_log_file = win_util.open_writer_utf8(hpath, false)
     if self.hash_log_file then
         self.hash_log_file:write(string.format("# MP P%d seed=%d level=%d econ=%s tower=%s tick_length=%.12f\n",
             self.local_pid, cfg.seed or 0, cfg.level_idx or 0, tostring(cfg.econ_mode), tostring(cfg.tower_mode), TICK_LENGTH or 0))

@@ -14,8 +14,9 @@ local server_host = {
     DEFAULT_PORT = proto.DEFAULT_ONLINE_PORT or 17780,
     DEFAULT_HTTP_PORT = 17781,
     VPS_DEPLOY_CMD = "curl -fsSL https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/tools/deploy_server.sh | sudo bash",
-    BUILTIN_WIN_SHA256 = "9E96CCFD039870189AC5CC7297DABDA6553112175E8DAC1B3CDBFA5D407A736E",
-    BUILTIN_WIN_SIZE = 7041024,
+    BUILTIN_SERVER_VERSION = "2.5.13",
+    BUILTIN_WIN_SHA256 = "2763561BB82BC7C3411FA2BECBA139A7F2641B117B033B6917C79776E535984B",
+    BUILTIN_WIN_SIZE = 7047168,
 
     boot = nil,
     overlay = nil,
@@ -151,18 +152,48 @@ local function get_file_size(path)
     return tonumber(sz) or 0
 end
 
+-- Resolve expected server version from version.json metadata:
+-- Prefer independent `server_version` so client-only hotfixes never trigger false "outdated server" warnings.
+function server_host.resolve_remote_server_version(obj, fallback_ver)
+    if type(obj) == "table" then
+        local sv = obj.server_version
+        if type(sv) == "string" then
+            local clean = sv:gsub("[^%w%.%-]", "")
+            if #clean > 0 then return clean end
+        end
+        local cv = obj.version
+        if type(cv) == "string" then
+            local clean = cv:gsub("[^%w%.%-]", "")
+            if #clean > 0 then return clean end
+        end
+    end
+    return tostring(fallback_ver or server_host.BUILTIN_SERVER_VERSION or proto.MOD_VERSION)
+end
+
 function server_host:get_expected_binary_info()
     local sha = self.BUILTIN_WIN_SHA256
     local sz = self.BUILTIN_WIN_SIZE or 0
-    local ver = proto.MOD_VERSION
-    if updater and type(updater.server_win_sha256) == "string" and #updater.server_win_sha256 == 64
-        and type(updater.server_remote_ver) == "string"
-        and not updater.is_newer(proto.MOD_VERSION, updater.server_remote_ver) then
-        sha = updater.server_win_sha256
-        if tonumber(updater.server_win_size) and tonumber(updater.server_win_size) > 0 then
-            sz = math.floor(tonumber(updater.server_win_size))
+    local ver = self.BUILTIN_SERVER_VERSION or proto.MOD_VERSION
+    if updater then
+        local u_sha = (type(updater.server_win_sha256) == "string" and #updater.server_win_sha256 == 64)
+            and updater.server_win_sha256:upper() or nil
+        -- Prefer explicit updater.server_version (parsed from version.json.server_version);
+        -- when falling back to legacy updater.server_remote_ver (= version.json.version),
+        -- only bump expected server version if the server binary SHA-256 actually changed.
+        local u_ver = (type(updater.server_version) == "string" and #updater.server_version > 0)
+            and updater.server_version or nil
+        if not u_ver and type(updater.server_remote_ver) == "string" and #updater.server_remote_ver > 0 then
+            if u_sha and u_sha ~= tostring(sha or ""):upper() then
+                u_ver = updater.server_remote_ver
+            end
         end
-        ver = updater.server_remote_ver
+        if u_sha and u_ver and not updater.is_newer(ver, u_ver) then
+            sha = u_sha
+            if tonumber(updater.server_win_size) and tonumber(updater.server_win_size) > 0 then
+                sz = math.floor(tonumber(updater.server_win_size))
+            end
+            ver = u_ver
+        end
     end
     return sha, sz, ver
 end
@@ -300,26 +331,60 @@ if not ok_p or not proto or not ok_w or not win_util or not ok_ffi or not ffi or
     return
 end
 
-local wi, hNet, FLAGS, werr = win_util.open_wininet("KR-MP-ServerDownloader/2.4", 15000)
+local wi, hNet, FLAGS, werr = win_util.open_wininet("KR-MP-ServerDownloader/2.5", 15000)
 if not wi or hNet == nil then
     ch:push({ seq = seq, stage = "error", ok = false, err = werr or "网络初始化失败" })
     return
 end
 
+local use_direct = false
+local function ensure_direct_handle()
+    if use_direct then return false end
+    local hDirect = wi.InternetOpenA("KR-MP-ServerDownloader/2.5", 1, nil, nil, 0) -- INTERNET_OPEN_TYPE_DIRECT
+    if hDirect == nil then return false end
+    local timeout = ffi.new("uint32_t[1]", 15000)
+    pcall(wi.InternetSetOptionA, hDirect, 2, timeout, 4)
+    pcall(wi.InternetSetOptionA, hDirect, 5, timeout, 4)
+    pcall(wi.InternetSetOptionA, hDirect, 6, timeout, 4)
+    wi.InternetCloseHandle(hNet)
+    hNet = hDirect
+    use_direct = true
+    return true
+end
+
+local function open_url_with_fallback(url)
+    local hUrl = wi.InternetOpenUrlA(hNet, url, nil, 0, FLAGS, 0)
+    if hUrl == nil and not use_direct and ensure_direct_handle() then
+        hUrl = wi.InternetOpenUrlA(hNet, url, nil, 0, FLAGS, 0)
+    end
+    return hUrl
+end
+
+local function fetch_text_with_fallback(url, max_bytes)
+    local body, code = win_util.wininet_get_text(wi, hNet, FLAGS, url, nil, max_bytes)
+    if (not body or code == 0) and not use_direct and ensure_direct_handle() then
+        body, code = win_util.wininet_get_text(wi, hNet, FLAGS, url, nil, max_bytes)
+    end
+    return body, code
+end
+
 ch:push({ seq = seq, stage = "meta", done = 0, total = 0 })
 
 local ver = tostring(fallback_ver or proto.MOD_VERSION)
+local release_ver = ver
 local expect_sha = ""
 local expect_size = 0
 for _, vurl in ipairs({
     "https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/version.json",
     "https://raw.githubusercontent.com/996asd/chiyu-kr-coop/main/version.json",
 }) do
-    local body, code = win_util.wininet_get_text(wi, hNet, FLAGS, vurl, nil, 131072)
+    local body, code = fetch_text_with_fallback(vurl, 131072)
     if body and code >= 200 and code < 300 then
         local obj = proto.decode(body)
-        if type(obj) == "table" and obj.version then
-            ver = tostring(obj.version):gsub("[^%w%.%-]", "")
+        if type(obj) == "table" and (obj.server_version or obj.version) then
+            local raw_srv = (type(obj.server_version) == "string" and #obj.server_version > 0) and obj.server_version or obj.version
+            ver = tostring(raw_srv):gsub("[^%w%.%-]", "")
+            release_ver = tostring(obj.version or raw_srv):gsub("[^%w%.%-]", "")
             expect_sha = tostring(obj.server_win_sha256 or ""):upper()
             expect_size = tonumber(obj.server_win_size) or 0
             break
@@ -343,11 +408,15 @@ local urls = {
     "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases/download/v" .. ver .. "/kr-mp-server.exe",
     "https://github.com/996asd/chiyu-kr-coop/releases/download/v" .. ver .. "/kr-mp-server.exe",
 }
+if release_ver ~= "" and release_ver ~= ver then
+    urls[#urls + 1] = "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases/download/v" .. release_ver .. "/kr-mp-server.exe"
+    urls[#urls + 1] = "https://github.com/996asd/chiyu-kr-coop/releases/download/v" .. release_ver .. "/kr-mp-server.exe"
+end
 
 local downloaded_data = nil
 local last_err = "无法连接 Gitee/GitHub 发行版下载源"
 for _, url in ipairs(urls) do
-    local hUrl = wi.InternetOpenUrlA(hNet, url, nil, 0, FLAGS, 0)
+    local hUrl = open_url_with_fallback(url)
     if hUrl ~= nil then
         local sc = ffi.new("uint32_t[1]", 0)
         local sl = ffi.new("uint32_t[1]", 4)

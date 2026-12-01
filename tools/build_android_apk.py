@@ -7,6 +7,8 @@ lib/**/*.so (Android 15 compliant) and 4-byte alignment on resources.arsc / asse
 then signs with official Google apksigner (APK Signature Scheme v1 + v2 + v3).
 """
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import struct
@@ -26,20 +28,96 @@ def dos_time_date():
     return dos_time, dos_date
 
 
-def collect_patch_files(client_dir):
-    files = []
-    uh_path = os.path.join(client_dir, "UH.lua")
-    if not os.path.isfile(uh_path):
-        raise FileNotFoundError(f"Missing {uh_path}")
-    files.append(("UH.lua", uh_path))
+def _validate_manifest_relpath(raw_rel):
+    rel = str(raw_rel).replace("\\", "/")
+    if not rel or rel.startswith("/") or os.path.isabs(rel):
+        raise ValueError(f"Unsafe absolute path in manifest.json: {raw_rel!r}")
+    parts = rel.split("/")
+    if ".." in parts or "." in parts or "" in parts:
+        raise ValueError(f"Unsafe relative path in manifest.json: {raw_rel!r}")
+    if rel != "UH.lua" and not rel.startswith("kr_mp/"):
+        raise ValueError(f"Unexpected path outside UH.lua / kr_mp/ in manifest.json: {raw_rel!r}")
+    for seg in parts:
+        low = seg.lower()
+        if low.startswith(".ota_") or low.endswith(".tmp") or low.endswith(".bak"):
+            raise ValueError(f"Temporary/backup path forbidden in manifest.json: {raw_rel!r}")
+    return rel
 
+
+def collect_patch_files(client_dir, verify_hashes=True):
+    """Collect client patch files strictly from client/kr_mp/manifest.json whitelist.
+
+    Includes UH.lua, every entry listed in manifest.json['files'] and manifest.json['assets'],
+    plus kr_mp/manifest.json itself. Never walks unregistered temp/backup files (.ota_backup,
+    .ota_stage, *.tmp, bin/, etc.).
+    """
+    manifest_path = os.path.join(client_dir, "kr_mp", "manifest.json")
+    if not os.path.isfile(manifest_path):
+        raise FileNotFoundError(
+            f"Missing {manifest_path}; run tools/generate_manifest.ps1 before building Android APK"
+        )
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
+
+    files_map = manifest.get("files")
+    assets_map = manifest.get("assets") or {}
+    if not isinstance(files_map, dict) or not files_map:
+        raise ValueError("manifest.json has empty or invalid 'files' map")
+    if not isinstance(assets_map, dict):
+        raise ValueError("manifest.json has invalid 'assets' map")
+    if "UH.lua" not in files_map:
+        raise ValueError("manifest.json 'files' map is missing required 'UH.lua' entry")
+
+    entries = []
+    seen = set()
+
+    def add_verified(raw_rel, expected_sha):
+        rel = _validate_manifest_relpath(raw_rel)
+        if rel in seen:
+            return
+        full = os.path.join(client_dir, *rel.split("/"))
+        if not os.path.isfile(full):
+            raise FileNotFoundError(f"Manifest entry missing on disk: {rel} ({full})")
+        if verify_hashes:
+            with open(full, "rb") as f:
+                actual_sha = hashlib.sha256(f.read()).hexdigest().upper()
+            want_sha = str(expected_sha or "").upper()
+            if actual_sha != want_sha:
+                raise RuntimeError(
+                    f"Manifest SHA-256 mismatch for {rel}: manifest={want_sha or '<empty>'} actual={actual_sha}. "
+                    "Run tools/generate_manifest.ps1 first."
+                )
+        seen.add(rel)
+        entries.append((rel, full))
+
+    # UH.lua first, then manifest.json, then sorted files & assets
+    add_verified("UH.lua", files_map["UH.lua"])
+    seen.add("kr_mp/manifest.json")
+    entries.append(("kr_mp/manifest.json", manifest_path))
+
+    for raw_rel in sorted(files_map.keys()):
+        if raw_rel == "UH.lua":
+            continue
+        add_verified(raw_rel, files_map[raw_rel])
+
+    for raw_rel in sorted(assets_map.keys()):
+        add_verified(raw_rel, assets_map[raw_rel])
+
+    # Informative check: report any ignored unregistered/temp files under client/kr_mp/
     kr_mp_dir = os.path.join(client_dir, "kr_mp")
-    for root, _, filenames in os.walk(kr_mp_dir):
-        for fn in sorted(filenames):
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, client_dir).replace("\\", "/")
-            files.append((rel, full))
-    return files
+    ignored = []
+    if os.path.isdir(kr_mp_dir):
+        for root, _, filenames in os.walk(kr_mp_dir):
+            for fn in sorted(filenames):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, client_dir).replace("\\", "/")
+                if rel not in seen:
+                    ignored.append(rel)
+    if ignored:
+        preview = ", ".join(ignored[:5]) + (" ..." if len(ignored) > 5 else "")
+        print(f"[APK] Manifest whitelist excluded {len(ignored)} unregistered/temp file(s): {preview}")
+
+    return entries
 
 
 def build_zip_entry(arcname, data_bytes, compress=True):
@@ -486,6 +564,7 @@ def verify_apk_layout(apk_path):
             with zipfile.ZipFile(sf, "r") as gl:
                 must_have = [
                     "UH.lua",
+                    "kr_mp/manifest.json",
                     "kr_mp/boot.lua",
                     "kr_mp/proto.lua",
                     "kr_mp/voice.lua",

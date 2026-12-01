@@ -3,9 +3,14 @@ local overlay = require("kr_mp.overlay")
 local proto = require("kr_mp.proto")
 local fonts = require("kr_mp.fonts")
 local diagnostics = require("kr_mp.diagnostics")
+local win_util = require("kr_mp.win_util")
 
 local boot = {
     initialized = false,
+    boot_healthy = false,
+    core_errors = {},
+    _ota_confirm_frames = 0,
+    _ota_confirmed = false,
     source = nil,
     socket_ok = false,
     socket_info = "",
@@ -307,7 +312,21 @@ function boot:wrap_love_callbacks()
     wrap_lifecycle_callbacks(self)
 end
 
+function boot:is_healthy()
+    return self.boot_healthy == true, self.core_errors
+end
+
 function boot:on_update(dt)
+    if self.boot_healthy and not self._ota_confirmed then
+        self._ota_confirm_frames = (self._ota_confirm_frames or 0) + 1
+        if self._ota_confirm_frames >= 30 then
+            self._ota_confirmed = true
+            local ok_ota, ota = pcall(require, "kr_mp.updater_ota")
+            if ok_ota and ota and ota.confirm_boot_success then
+                pcall(ota.confirm_boot_success, self)
+            end
+        end
+    end
     if self.diagnostics and dt and dt > 0.08
         and self.lockstep and self.lockstep:is_running()
         and not (game and game.store and game.store.paused) then
@@ -640,6 +659,10 @@ function boot:init(source)
         return self
     end
     self.initialized = true
+    self.boot_healthy = false
+    self.core_errors = {}
+    self._ota_confirm_frames = 0
+    self._ota_confirmed = false
     self.source = source or "unknown"
     self.smoke_mode = (os.getenv("KR_MP_SMOKE_TEST") == "1")
     local prev_draw_fps, prev_param_fps = lock_boot_60hz()
@@ -649,20 +672,12 @@ function boot:init(source)
     local log_path = env_log or proto.path_join(base, "kr_mp.log")
     -- Keep previous run's log as kr_mp_prev.log so crash stacks survive a restart before collecting bug report
     if not env_log then
-        local prev_in = io.open(log_path, "rb")
-        if prev_in then
-            local prev_data = prev_in:read("*a")
-            prev_in:close()
-            if prev_data and #prev_data > 0 then
-                local prev_out = io.open(proto.path_join(base, "kr_mp_prev.log"), "wb")
-                if prev_out then
-                    prev_out:write(prev_data)
-                    prev_out:close()
-                end
-            end
+        local prev_data = win_util.read_file_utf8(log_path)
+        if type(prev_data) == "string" and #prev_data > 0 then
+            win_util.write_file_utf8(proto.path_join(base, "kr_mp_prev.log"), prev_data)
         end
     end
-    self.log_file = io.open(log_path, "w")
+    self.log_file = win_util.open_writer_utf8(log_path, false)
     self.script_hash = proto.compute_script_hash()
     diagnostics:init(self, overlay)
 
@@ -687,9 +702,14 @@ function boot:init(source)
         self:on_hud_action(action_id, arg)
     end)
     self:check_luasocket()
-    self:wrap_love_callbacks()
     -- Disable SDL2's default desktop text-input until an input box focuses (prevents IME hijacking hotkeys).
     if love and love.keyboard and love.keyboard.setTextInput then pcall(love.keyboard.setTextInput, false) end
+
+    local function record_core_error(tag, err)
+        local entry = string.format("%s: %s", tostring(tag), tostring(err))
+        self.core_errors[#self.core_errors + 1] = entry
+        self:log("FATAL CORE MODULE ERROR [%s]", entry)
+    end
 
     -- Load M0 Replay + M1/M2 Co-op Networking & Lockstep modules
     local ok_r, replay_mod = pcall(require, "kr_mp.replay")
@@ -708,12 +728,18 @@ function boot:init(source)
     local ok_sk, sakura_mod = pcall(require, "kr_mp.sakura")
     local ok_sh, server_host_mod = pcall(require, "kr_mp.server_host")
 
+    if not ok_t or not transport_mod then record_core_error("kr_mp.transport", transport_mod) end
+    if not ok_c or not coop_mod then record_core_error("kr_mp.coop", coop_mod) end
+    if not ok_l or not lockstep_mod then record_core_error("kr_mp.lockstep", lockstep_mod) end
+    if not ok_lb or not lobby_mod then record_core_error("kr_mp.lobby_ui", lobby_mod) end
+
     if ok_t and ok_c and ok_l and ok_lb then
         self.transport = transport_mod
         self.coop = coop_mod
         self.lockstep = lockstep_mod
         self.lobby = lobby_mod
-        self.transport:init(self)
+        local ok_ti, ti_err = pcall(self.transport.init, self.transport, self)
+        if not ok_ti then record_core_error("transport:init", ti_err) end
         if ok_v and voice_mod then
             self.voice = voice_mod
             pcall(voice_mod.init, voice_mod, self, self.transport)
@@ -735,9 +761,12 @@ function boot:init(source)
         else
             self:log("ERROR loading kr_mp.server_host: %s", tostring(server_host_mod))
         end
-        self.coop:init(self, self.lockstep, overlay)
-        self.lockstep:init(self, self.transport, self.coop, overlay)
-        self.lobby:init(self, self.transport, self.lockstep, self.coop, overlay)
+        local ok_ci, ci_err = pcall(self.coop.init, self.coop, self, self.lockstep, overlay)
+        if not ok_ci then record_core_error("coop:init", ci_err) end
+        local ok_li, li_err = pcall(self.lockstep.init, self.lockstep, self, self.transport, self.coop, overlay)
+        if not ok_li then record_core_error("lockstep:init", li_err) end
+        local ok_lbi, lbi_err = pcall(self.lobby.init, self.lobby, self, self.transport, self.lockstep, self.coop, overlay)
+        if not ok_lbi then record_core_error("lobby:init", lbi_err) end
         local ok_ch, chat_mod = pcall(require, "kr_mp.chat")
         if ok_ch and chat_mod then
             self.chat = chat_mod
@@ -761,21 +790,40 @@ function boot:init(source)
             self:log("ERROR loading kr_mp.stage_flow: %s", tostring(sf_mod))
         end
         self:log("M2 Co-op modules loaded (LAN+Online Transport + SakuraFrp + Lockstep Reconnect + Co-op + Lobby + Voice).")
-    else
-        self:log("ERROR loading M2 modules: t=%s c=%s l=%s lb=%s",
-            tostring(transport_mod), tostring(coop_mod), tostring(lockstep_mod), tostring(lobby_mod))
     end
 
     local ok_h, hooks_mod = pcall(require, "kr_mp.hooks")
     if ok_h and hooks_mod then
         self.hooks = hooks_mod
         local ok_hi, hi_err = pcall(hooks_mod.init, hooks_mod, self, self.replay, overlay, self.coop, self.lockstep)
-        if not ok_hi then self:log("ERROR hooks:init: %s", tostring(hi_err)) end
+        if not ok_hi then record_core_error("hooks:init", hi_err) end
     else
-        self:log("ERROR loading kr_mp.hooks: %s", tostring(hooks_mod))
+        record_core_error("kr_mp.hooks", hooks_mod)
     end
 
-    if proto.is_android() then
+    self.boot_healthy = (#self.core_errors == 0)
+    if not self.boot_healthy then
+        self:log("KR-MP v%s boot UNHEALTHY (%d fatal core errors); signaling UH.lua rollback.",
+            proto.MOD_VERSION, #self.core_errors)
+        if self.log_file then
+            self.log_file:flush()
+            self.log_file:close()
+            self.log_file = nil
+        end
+        return self
+    end
+
+    -- Wrap LÖVE callbacks only after all fatal core modules loaded cleanly (prevents dangling wrappers on rollback)
+    self:wrap_love_callbacks()
+
+    local rb = _G.KR_MP_OTA_ROLLED_BACK
+    if type(rb) == "table" then
+        _G.KR_MP_OTA_ROLLED_BACK = nil
+        self:log("[OTA] Recovered via automatic rollback from v%s -> v%s (reason=%s)",
+            tostring(rb.version), proto.MOD_VERSION, tostring(rb.reason))
+        overlay:show_toast(string.format("检测到热更版本 v%s 启动异常，已自动回滚至稳定版 v%s！",
+            tostring(rb.version), proto.MOD_VERSION), 7.0)
+    elseif proto.is_android() then
         overlay:show_toast("王国保卫战 FL 联机补丁已就绪！点左上角「联机大厅」即可双人开黑！", 4.5)
     else
         overlay:show_toast("王国保卫战 FL 联机补丁已就绪！点击「联机大厅 (F10)」即可双人联机！", 5)

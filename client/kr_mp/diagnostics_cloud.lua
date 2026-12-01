@@ -14,21 +14,22 @@ local win_util = require("kr_mp.win_util")
 local M = {}
 
 local MAX_UPLOAD_JSON_BYTES = 480 * 1024
+local MAX_GZIP_SOURCE_JSON_BYTES = 1350 * 1024 -- Safely under EdgeOne 1.5 MB gunzip limit
 local UPLOAD_TIMEOUT_SEC = 12.0
-local HTTPS_UPLOAD_TIMEOUT_SEC = 15.0
+local HTTPS_UPLOAD_TIMEOUT_SEC = 18.0
 M.DEFAULT_CLOUD_URL = "https://kr-mp-report-eixhrorj.edgeone.dev/report"
 
 local CLOUD_POST_THREAD_SRC = win_util.WININET_THREAD_POST_SRC .. [===[
-local chan_name, seq, url, body_json = ...
+local chan_name, seq, url, body_payload, is_gzip = ...
 local ch = love.thread.getChannel(chan_name)
 
-local function post_via_backends(target_url, payload)
+local function post_via_backends_once(target_url, payload, use_gzip)
     local errs = {}
+    local extra_headers = use_gzip and "Content-Encoding: gzip\r\n" or nil
 
     -- 1. Windows native WinINet (zero console popup, native TLS, stale-proxy DIRECT fallback)
-    local w_body, w_tag, w_status = kr_wininet_post(
-        target_url, payload, "application/json; charset=UTF-8", "KR-MP-Diag/2.5", 13000
-    )
+    -- Strictly obeys Agent A <-> Agent C contract: kr_wininet_post(url, body, timeout_ms, extra_headers)
+    local w_body, w_tag, w_status = kr_wininet_post(target_url, payload, 13000, extra_headers)
     if w_body or (w_status and w_status ~= 0) then
         return w_body, w_tag, w_status or 0
     end
@@ -39,13 +40,17 @@ local function post_via_backends(target_url, payload)
     -- 2. Android / LÖVE 12 built-in LuaHTTPS
     local ok_hs, https = pcall(require, "https")
     if ok_hs and https and https.request then
+        local h_hdrs = {
+            ["Content-Type"] = "application/json; charset=UTF-8",
+            ["Accept"] = "application/json",
+            ["User-Agent"] = "KR-MP-Diag/2.5",
+        }
+        if use_gzip then
+            h_hdrs["Content-Encoding"] = "gzip"
+        end
         local ok_req, code, body = pcall(https.request, target_url, {
             method = "POST",
-            headers = {
-                ["Content-Type"] = "application/json; charset=UTF-8",
-                ["Accept"] = "application/json",
-                ["User-Agent"] = "KR-MP-Diag/2.5",
-            },
+            headers = h_hdrs,
             data = payload,
         })
         local num_code = tonumber(code) or 0
@@ -62,13 +67,17 @@ local function post_via_backends(target_url, payload)
         if ok_h and ok_l then
             http.TIMEOUT = 10
             local resp = {}
+            local s_hdrs = {
+                ["Content-Type"] = "application/json; charset=UTF-8",
+                ["Content-Length"] = tostring(#payload),
+            }
+            if use_gzip then
+                s_hdrs["Content-Encoding"] = "gzip"
+            end
             local ok_r, code = http.request({
                 url = target_url,
                 method = "POST",
-                headers = {
-                    ["Content-Type"] = "application/json; charset=UTF-8",
-                    ["Content-Length"] = tostring(#payload),
-                },
+                headers = s_hdrs,
                 source = ltn12.source.string(payload),
                 sink = ltn12.sink.table(resp),
             })
@@ -83,13 +92,27 @@ local function post_via_backends(target_url, payload)
     return nil, (#errs > 0) and table.concat(errs, "|") or "no_http_backend", 0
 end
 
-local ok_call, r_body, r_tag, r_status = pcall(post_via_backends, url, body_json)
+local function post_via_backends(target_url, payload, use_gzip)
+    local body, tag, status = post_via_backends_once(target_url, payload, use_gzip)
+    -- Retry once on transient transport failure or upstream 502/503 gateway blip
+    if (not body and (tonumber(status) or 0) == 0 and tag ~= "no_http_backend")
+        or status == 502 or status == 503 then
+        if love and love.timer and love.timer.sleep then
+            pcall(love.timer.sleep, 0.8)
+        end
+        body, tag, status = post_via_backends_once(target_url, payload, use_gzip)
+    end
+    return body, tag, status
+end
+
+local ok_call, r_body, r_tag, r_status = pcall(post_via_backends, url, body_payload, is_gzip == true)
 if ok_call then
     ch:push({ seq = seq, body = r_body, tag = r_tag, status = tonumber(r_status) or 0 })
 else
     ch:push({ seq = seq, body = nil, tag = "thread_err:" .. tostring(r_body), status = 0 })
 end
 ]===]
+M._CLOUD_POST_THREAD_SRC = CLOUD_POST_THREAD_SRC
 
 function M.get_default_cloud_url()
     local env_u = os.getenv("KR_MP_CLOUD_REPORT_URL")
@@ -245,30 +268,197 @@ function M.get_preview_summary(diag)
     }
 end
 
-function M.prepare_upload_report(diag, reason, note)
-    local report, reused_prev = diag:_resolve_or_build_report(tostring(reason or "cloud_upload"), true)
+-- Dual-tier native Gzip compressor:
+--   1. love.data.compress("string", "gzip", payload) (LÖVE 11+ / Android)
+--   2. love.math.compress(payload, "gzip")           (PC LÖVE 0.10.2 native CompressedData)
+-- Falls back cleanly to uncompressed JSON whenever neither API is present or gzip isn't smaller.
+local function unwrap_compressed_bytes(res)
+    if type(res) == "string" then return res end
+    if (type(res) == "userdata" or type(res) == "table") and type(res.getString) == "function" then
+        local ok_s, s = pcall(res.getString, res)
+        if ok_s and type(s) == "string" then return s end
+    end
+    return nil
+end
 
-    -- Enforce server 512 KB upload budget gracefully without dropping crash/desync snapshots
-    local enc = proto.encode(report)
-    if #enc > MAX_UPLOAD_JSON_BYTES then
-        local trimmed = deep_copy(report)
-        if type(trimmed.logs) == "table" and #trimmed.logs > 120 then
-            local tail = {}
-            for i = #trimmed.logs - 119, #trimmed.logs do tail[#tail + 1] = trimmed.logs[i] end
-            trimmed.logs = tail
+function M.can_gzip()
+    return (love and love.data and type(love.data.compress) == "function")
+        or (love and love.math and type(love.math.compress) == "function")
+        or false
+end
+
+function M.try_gzip_compress(payload)
+    if type(payload) ~= "string" or #payload < 64 then
+        return payload, false, "too_small"
+    end
+    local compressed, backend = nil, nil
+    if love and love.data and type(love.data.compress) == "function" then
+        local ok, res = pcall(love.data.compress, "string", "gzip", payload)
+        if ok then
+            compressed = unwrap_compressed_bytes(res)
+            if compressed then backend = "love.data" end
         end
-        enc = proto.encode(trimmed)
-        if #enc > MAX_UPLOAD_JSON_BYTES and type(trimmed.blackbox) == "table" and type(trimmed.blackbox.turns) == "table" then
-            local tlist = trimmed.blackbox.turns
-            if #tlist > 250 then
-                local tail_t = {}
-                for i = #tlist - 249, #tlist do tail_t[#tail_t + 1] = tlist[i] end
-                trimmed.blackbox.turns = tail_t
-                trimmed.blackbox.truncated_for_upload = true
+    end
+    if not compressed and love and love.math and type(love.math.compress) == "function" then
+        local ok, res = pcall(love.math.compress, payload, "gzip")
+        if ok then
+            compressed = unwrap_compressed_bytes(res)
+            if compressed then backend = "love.math" end
+        end
+    end
+    if type(compressed) == "string" and #compressed > 0 and #compressed < #payload then
+        return compressed, true, backend
+    end
+    return payload, false, "plain"
+end
+
+local function slice_tail(list, max_n)
+    if type(list) ~= "table" or #list <= max_n then return list end
+    local out = {}
+    for i = #list - max_n + 1, #list do
+        out[#out + 1] = list[i]
+    end
+    return out
+end
+
+local function trim_logs_head_tail(logs, head_n, tail_n, max_line_bytes)
+    if type(logs) ~= "table" then return logs end
+    local n = #logs
+    local keep = {}
+    if n <= head_n + tail_n then
+        for i = 1, n do keep[#keep + 1] = logs[i] end
+    else
+        for i = 1, head_n do keep[#keep + 1] = logs[i] end
+        for i = n - tail_n + 1, n do keep[#keep + 1] = logs[i] end
+    end
+    if max_line_bytes and max_line_bytes > 0 then
+        for i = 1, #keep do
+            local s = keep[i]
+            if type(s) == "string" and #s > max_line_bytes then
+                keep[i] = s:sub(1, max_line_bytes) .. "..."
             end
         end
-        report = trimmed
     end
+    return keep
+end
+
+-- Enforce upload size budget WITHOUT EVER chopping the beginning of blackbox.turns!
+-- Cascade order: logs -> breadcrumbs -> secondary telemetry -> tail-only prefix cap on turns (extreme fallback).
+local function trim_report_to_budget(report, max_bytes)
+    local budget = tonumber(max_bytes) or MAX_UPLOAD_JSON_BYTES
+    local enc = proto.encode(report)
+    if #enc <= budget then
+        return report, enc
+    end
+
+    local trimmed = deep_copy(report)
+
+    -- Stage 1: Trim long log buffer (keep 20 head + 100 tail = <=120 lines)
+    if type(trimmed.logs) == "table" and #trimmed.logs > 120 then
+        trimmed.logs = trim_logs_head_tail(trimmed.logs, 20, 100, nil)
+        enc = proto.encode(trimmed)
+        if #enc <= budget then return trimmed, enc end
+    end
+
+    -- Stage 2: Cap individual oversized log lines & tighten logs to 40 lines
+    if type(trimmed.logs) == "table" and #trimmed.logs > 0 then
+        trimmed.logs = trim_logs_head_tail(trimmed.logs, 10, 30, 320)
+        enc = proto.encode(trimmed)
+        if #enc <= budget then return trimmed, enc end
+    end
+
+    -- Stage 3: Trim breadcrumbs (40 -> 15 -> cleared)
+    if type(trimmed.breadcrumbs) == "table" and #trimmed.breadcrumbs > 0 then
+        if #trimmed.breadcrumbs > 40 then
+            trimmed.breadcrumbs = slice_tail(trimmed.breadcrumbs, 40)
+            trimmed.breadcrumbs_trimmed = true
+            enc = proto.encode(trimmed)
+            if #enc <= budget then return trimmed, enc end
+        end
+        if #trimmed.breadcrumbs > 15 then
+            trimmed.breadcrumbs = slice_tail(trimmed.breadcrumbs, 15)
+            trimmed.breadcrumbs_trimmed = true
+            enc = proto.encode(trimmed)
+            if #enc <= budget then return trimmed, enc end
+        end
+        trimmed.breadcrumbs = {}
+        trimmed.breadcrumbs_trimmed = true
+        enc = proto.encode(trimmed)
+        if #enc <= budget then return trimmed, enc end
+    end
+
+    -- Stage 4: Trim secondary match/network telemetry (preserve crash & match.desync!)
+    if type(trimmed.match) == "table" then
+        if type(trimmed.match.recent_hashes) == "table" and #trimmed.match.recent_hashes > 10 then
+            trimmed.match.recent_hashes = slice_tail(trimmed.match.recent_hashes, 10)
+        end
+        if type(trimmed.match.recent_cmds) == "table" and #trimmed.match.recent_cmds > 15 then
+            trimmed.match.recent_cmds = slice_tail(trimmed.match.recent_cmds, 15)
+        end
+        enc = proto.encode(trimmed)
+        if #enc <= budget then return trimmed, enc end
+        trimmed.match.recent_hashes = {}
+        trimmed.match.recent_cmds = {}
+        enc = proto.encode(trimmed)
+        if #enc <= budget then return trimmed, enc end
+    end
+    if type(trimmed.network) == "table" and type(trimmed.network.disconnects) == "table" and #trimmed.network.disconnects > 5 then
+        trimmed.network.disconnects = slice_tail(trimmed.network.disconnects, 5)
+    end
+    if type(trimmed.runtime_snapshot) == "table" then
+        trimmed.runtime_snapshot = {
+            phase = trimmed.runtime_snapshot.phase,
+            tick = trimmed.runtime_snapshot.tick,
+            trimmed_for_upload = true,
+        }
+    end
+    if type(trimmed.logs) == "table" and #trimmed.logs > 15 then
+        trimmed.logs = trim_logs_head_tail(trimmed.logs, 0, 15, 180)
+    end
+    enc = proto.encode(trimmed)
+    if #enc <= budget then return trimmed, enc end
+
+    -- Stage 5 (Extreme fallback ONLY): Keep longest contiguous PREFIX [1..k] of blackbox.turns from Turn 0!
+    -- NEVER drop the beginning of turns (missing opening turns invalidates deterministic 60Hz replay).
+    if type(trimmed.blackbox) == "table" and type(trimmed.blackbox.turns) == "table" and #trimmed.blackbox.turns > 0 then
+        local orig_turns = trimmed.blackbox.turns
+        local orig_n = #orig_turns
+        local lo, hi, best_k = 0, orig_n, 0
+        while lo <= hi do
+            local mid = math.floor((lo + hi) / 2)
+            local pref = {}
+            for i = 1, mid do pref[i] = orig_turns[i] end
+            trimmed.blackbox.turns = pref
+            trimmed.blackbox.turn_count = mid
+            trimmed.blackbox.truncated_tail = true
+            trimmed.blackbox.original_turn_count = orig_n
+            local cand = proto.encode(trimmed)
+            if #cand <= budget then
+                best_k = mid
+                enc = cand
+                lo = mid + 1
+            else
+                hi = mid - 1
+            end
+        end
+        local final_pref = {}
+        for i = 1, best_k do final_pref[i] = orig_turns[i] end
+        trimmed.blackbox.turns = final_pref
+        trimmed.blackbox.turn_count = best_k
+        trimmed.blackbox.truncated_tail = true
+        trimmed.blackbox.original_turn_count = orig_n
+        if best_k == 0 then
+            trimmed.blackbox.omitted_reason = "size_cap"
+        end
+        enc = proto.encode(trimmed)
+    end
+
+    return trimmed, enc
+end
+
+function M.prepare_upload_report(diag, reason, note, max_bytes)
+    local report, reused_prev = diag:_resolve_or_build_report(tostring(reason or "cloud_upload"), true)
+    report = trim_report_to_budget(report, max_bytes or MAX_UPLOAD_JSON_BYTES)
 
     local secrets = diag:_collect_secrets()
     local clean_note = diag.sanitize_text(tostring(note or ""), secrets)
@@ -491,11 +681,24 @@ function M.start(diag, lobby, server_addr_override, note_override, reason)
         or ((not active_online) and want_spec == "127.0.0.1:17780")
     if use_https then
         local target_url = (want_kind == "https") and want_spec or M.get_default_cloud_url()
-        local body_json = proto.encode({ note = clean_note, report = report })
+        -- When native Gzip is available, rebuild with 1.35 MB source budget so long-match blackboxes
+        -- upload 100% intact (6-8x smaller on the wire, safely under 512 KB wire / 1.5 MB gunzip caps).
+        local https_report = report
+        if M.can_gzip() then
+            local big_rep = M.prepare_upload_report(diag, reason or "cloud_upload", use_note, MAX_GZIP_SOURCE_JSON_BYTES)
+            https_report = big_rep
+        end
+        local body_json = proto.encode({ note = clean_note, report = https_report })
+        local wire_body, is_gzip, gz_backend = M.try_gzip_compress(body_json)
+        if #wire_body > MAX_UPLOAD_JSON_BYTES then
+            -- Compressed payload still over 480 KB wire budget: fall back to strict 480 KB trimmed report
+            body_json = proto.encode({ note = clean_note, report = report })
+            wire_body, is_gzip, gz_backend = M.try_gzip_compress(body_json)
+        end
         M.close_temp(diag)
         u._http_seq = (tonumber(u._http_seq) or 0) + 1
         local seq = u._http_seq
-        u._http_bytes = #body_json
+        u._http_bytes = #wire_body
         u.via = "https"
         u.state = "sending"
         if not u.custom_target then
@@ -515,9 +718,10 @@ function M.start(diag, lobby, server_addr_override, note_override, reason)
         end
         u._http_channel = ch
         u._http_thread = th
-        th:start(chan_name, seq, target_url, body_json)
+        th:start(chan_name, seq, target_url, wire_body, is_gzip)
         if diag.boot then
-            diag.boot:log("[DIAG] Uploading bug report via HTTPS POST (%s, %d bytes)", target_url, #body_json)
+            diag.boot:log("[DIAG] Uploading bug report via HTTPS POST (%s, wire=%d raw=%d gzip=%s/%s)",
+                target_url, #wire_body, #body_json, tostring(is_gzip), tostring(gz_backend))
         end
         return true, "sending"
     end
