@@ -544,4 +544,64 @@ await test("Falls back cleanly to KV when Blob deployCredential is absent", asyn
   assert.equal(body.index_mode, "prefix");
 });
 
+// 13. EdgeOne runtime quirk: request.body.getReader() yields raw ArrayBuffer chunks (plain + gzip + proxy pre-decompressed)
+await test("Handles EdgeOne raw ArrayBuffer stream chunks (plain, gzip, and proxy-decompressed)", async () => {
+  const abKv = createMockKV();
+  globalThis.__KR_TEST_BLOB_STORE = abKv;
+  const makeAbRequest = (u8, headers) => ({
+    method: "POST",
+    headers: new Headers(headers),
+    body: {
+      getReader() {
+        let sent = false;
+        return {
+          async read() {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            // Raw ArrayBuffer (not Uint8Array) — reproduces EdgeOne runtime behavior!
+            return { done: false, value: u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) };
+          },
+          async cancel() {},
+          releaseLock() {},
+        };
+      },
+    },
+  });
+
+  const plainBytes = new TextEncoder().encode(JSON.stringify({
+    note: "edgeone arraybuffer plain",
+    report: { format: "kr-mp-report-v1", reason: "ab_plain" },
+  }));
+  const rPlain = await reportMod.onRequest({
+    request: makeAbRequest(plainBytes, { "content-type": "application/json", "eo-connecting-ip": "198.51.100.91" }),
+    env: envOk,
+  });
+  assert.equal(rPlain.status, 200);
+
+  const gzBytes = new Uint8Array(gzipSync(Buffer.from(JSON.stringify({
+    note: "edgeone arraybuffer gzip",
+    report: { format: "kr-mp-report-v1", reason: "ab_gzip" },
+  }))));
+  const rGz = await reportMod.onRequest({
+    request: makeAbRequest(gzBytes, {
+      "content-type": "application/json",
+      "content-encoding": "gzip",
+      "eo-connecting-ip": "198.51.100.92",
+    }),
+    env: envOk,
+  });
+  assert.equal(rGz.status, 200);
+
+  // Proxy transparently pre-decompressed Content-Encoding: gzip into plain JSON bytes
+  const rPre = await reportMod.onRequest({
+    request: makeAbRequest(plainBytes, {
+      "content-type": "application/json",
+      "content-encoding": "gzip",
+      "eo-connecting-ip": "198.51.100.93",
+    }),
+    env: envOk,
+  });
+  assert.equal(rPre.status, 200);
+});
+
 console.log(`ALL ${passed}/${passed} EDGEONE CLOUD REPORT TESTS PASSED!`);

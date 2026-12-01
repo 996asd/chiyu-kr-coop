@@ -209,6 +209,32 @@ function inferArch(envObj, osName) {
   return String(osName || "").slice(0, 24);
 }
 
+function toUint8Array(value) {
+  if (!value) return null;
+  if (value instanceof Uint8Array) {
+    return value.slice();
+  }
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value).slice();
+  }
+  if (typeof value === "string") {
+    return new TextEncoder().encode(value);
+  }
+  return null;
+}
+
+function looksLikeJsonObjectBytes(bytes) {
+  for (let i = 0; i < bytes.byteLength && i < 64; i++) {
+    const b = bytes[i];
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) continue;
+    return b === 0x7b; // '{'
+  }
+  return false;
+}
+
 async function readBodyBytesLimited(request, maxBytes) {
   if (request.body && typeof request.body.getReader === "function") {
     const reader = request.body.getReader();
@@ -218,15 +244,16 @@ async function readBodyBytesLimited(request, maxBytes) {
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (value && value.byteLength) {
-          total += value.byteLength;
+        const bytes = toUint8Array(value);
+        if (bytes && bytes.byteLength) {
+          total += bytes.byteLength;
           if (total > maxBytes) {
             try { await reader.cancel(); } catch (_e) {}
             const err = new Error("payload_too_large");
             err.status = 413;
             throw err;
           }
-          chunks.push(value);
+          chunks.push(bytes);
         }
       }
     } finally {
@@ -255,27 +282,46 @@ async function gunzipLimited(compressedBytes, maxOutBytes) {
     err.status = 415;
     throw err;
   }
-  const stream = new Blob([compressedBytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-  const reader = stream.getReader();
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+  let writeErr = null;
+  let abortedForLimit = false;
+  const writePromise = (async () => {
+    try {
+      await writer.write(compressedBytes);
+      await writer.close();
+    } catch (e) {
+      writeErr = e;
+    }
+  })();
   const chunks = [];
   let total = 0;
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (value && value.byteLength) {
-        total += value.byteLength;
+      const bytes = toUint8Array(value);
+      if (bytes && bytes.byteLength) {
+        total += bytes.byteLength;
         if (total > maxOutBytes) {
+          abortedForLimit = true;
           try { await reader.cancel(); } catch (_e) {}
+          try { await writer.abort(); } catch (_e) {}
           const err = new Error("gunzip_exceeds_limit");
           err.status = 413;
           throw err;
         }
-        chunks.push(value);
+        chunks.push(bytes);
       }
+    }
+    await writePromise;
+    if (writeErr && !abortedForLimit) {
+      throw writeErr;
     }
   } finally {
     try { reader.releaseLock(); } catch (_e) {}
+    try { writer.releaseLock(); } catch (_e) {}
   }
   const out = new Uint8Array(total);
   let off = 0;
@@ -364,7 +410,8 @@ export async function onRequest({ request, env }) {
   }
 
   let rawText = "";
-  if (isGzip) {
+  const hasGzipMagic = wireBytes.byteLength >= 2 && wireBytes[0] === 0x1f && wireBytes[1] === 0x8b;
+  if (isGzip && hasGzipMagic) {
     let plainBytes;
     try {
       plainBytes = await gunzipLimited(wireBytes, MAX_GUNZIP_BYTES);
@@ -378,6 +425,14 @@ export async function onRequest({ request, env }) {
       return jsonResp({ ok: false, error: "Gzip 数据损坏或无法解压" }, 400);
     }
     rawText = new TextDecoder("utf-8").decode(plainBytes);
+  } else if (isGzip && looksLikeJsonObjectBytes(wireBytes)) {
+    // Edge proxy already transparently decompressed Content-Encoding: gzip before handing body to worker
+    if (wireBytes.byteLength > MAX_GUNZIP_BYTES) {
+      return jsonResp({ ok: false, error: "解压后体积超过 1.5 MB 上限（已按安全策略拒绝）" }, 413);
+    }
+    rawText = new TextDecoder("utf-8").decode(wireBytes);
+  } else if (isGzip) {
+    return jsonResp({ ok: false, error: "Gzip 数据损坏或无法解压" }, 400);
   } else {
     if (wireBytes.byteLength > MAX_PLAIN_BYTES + 4096) {
       return jsonResp({ ok: false, error: "报错包超过 512 KB 上限" }, 413);
