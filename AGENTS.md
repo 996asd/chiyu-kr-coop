@@ -81,6 +81,7 @@ kr-mp-mod/
 │       ├── lobby_draw_server.lua # 傻瓜式一键开服助手弹窗（本机零成本开17780服/樱花17780联动/云服1行命令）
 │       ├── lobby_draw_report.lua # 报错诊断与反馈弹窗（云端一键生成 #R-XXXX 反馈码 + 本地离线 .json 导出）
 │       ├── diagnostics.lua     # 滚存黑匣子记录、脱敏、manifest 完整性校验、崩溃自救与一键本地导出
+│       ├── diagnostics_telemetry.lua # 报错诊断 2.0 遥测（RTT 7桶直方图/抖动、网络vs本机卡顿、断线分类、100条面包屑、实时实体快照与 _summary 自动归因）
 │       ├── diagnostics_cloud.lua # 第 3 层自愿云端报错上传引擎（复用公网连接或独立非阻塞短连，绝不打断樱花/局域网房）
 │       ├── win_util.lua        # 共享 Windows FFI / 路径 / WinINet 网络工具（sakura / server_host / updater 单点复用）
 │       ├── sakura.lua          # 樱花映射深度适配（只读状态与日志感知、官方安装器一键下载、三线测速、OpenAPI v4、无窗 frpc 托管）
@@ -115,7 +116,7 @@ kr-mp-mod/
 │   └── main.go                 # 非阻塞 TCP 连接循环 + 可选 HTTP /health 探针
 ├── tools/                      # 构建、测试、安装、社区报错与修复脚本
 │   ├── run_unit_tests.py       # 统一 LuaJIT 语法检查 + tests/ 全量单元测试入口
-├── tests/                      # 27 套客户端 LuaJIT 自动化单元测试（含热更新/中文路径/Gitee API兜底、重连状态机、传输门面与兼容隧道、TCP 扫描器防崩、UTF-8 防崩溃、PC/安卓跨端浮点与排序确定性、英雄技能加点取消、2P全配置自由、hump.timer安全快照、信号轮盘、键位无冲突、前3代塔开关、队聊、确定性与换塔竞态）
+├── tests/                      # 31 套客户端 LuaJIT 自动化单元测试（含报错诊断 2.0 遥测与子系统哈希、校园网/弱网 500ms & 600ms 深度优化、热更新/中文路径/Gitee API兜底、重连状态机、传输门面与兼容隧道、TCP 扫描器防崩、UTF-8 防崩溃、PC/安卓跨端浮点与排序确定性、英雄技能加点取消、2P全配置自由、hump.timer安全快照、信号轮盘、键位无冲突、前3代塔开关、队聊、确定性与换塔竞态）
 │   ├── sync_client.ps1         # 同步 client/ -> D:\FL8.2.0\（本机 FL 8.2.0 测试目录）
 │   ├── generate_manifest.ps1   # 生成 client/kr_mp/manifest.json
 │   ├── build_server.ps1        # 编译 Windows + Linux 静态单文件服务端
@@ -130,6 +131,7 @@ kr-mp-mod/
 │   ├── run_m2_test.ps1         # 公网三进程（含 960 帧强退追帧重连 + 混搭卡组 + 2x 倍速）回归测试
 │   ├── run_m4_sakura_test.ps1  # 樱花映射热续传/冷重连自动化回归测试
 │   ├── collect_bug_report.ps1  # 群友双击：一键打包报错日志、哈希与 AI 提问词
+│   ├── inspect_report.py       # 维护者/AI：1 秒解析任意 .json 报错黑匣子（含 --diff 双端直比）
 │   ├── replay_blackbox.ps1     # 维护者：读取玩家 .json 黑匣子以 30 倍速本地确定性复现（可选 DESYNC 帧深度追踪）
 │   ├── fetch_report.ps1        # 维护者：按反馈码 (#R-XXXX) 列表/拉取公网服报错速览，支持 -Replay 一键联动复现
 │   ├── install_patch.ps1       # 离线补丁安装器（自动找目录 / SHA-256 校验 / 自动建桌面快捷方式 / 可选下载官方樱花）

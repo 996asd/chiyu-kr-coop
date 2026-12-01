@@ -5,6 +5,78 @@ local deep_copy = proto.deep_copy
 
 local M = {}
 
+local DELAY_TIERS_3 = { 2, 3, 4, 6, 9, 12 } -- 100/150/200/300/450/600ms @ 20Hz (turn_ticks=3)
+local DELAY_TIERS_6 = { 2, 3, 5, 6 }        -- 200/300/500/600ms @ 10Hz macro-turns (turn_ticks=6)
+
+function M.clamp_delay_turns(v, turn_ticks)
+    local tt = tonumber(turn_ticks) or proto.TURN_TICKS
+    local n = tonumber(v) or proto.INPUT_DELAY_TURNS
+    if tt >= 6 then
+        if n >= 6 then return 6 end
+        if n >= 5 then return 5 end
+        if n >= 3 then return 3 end
+        return 2
+    end
+    if n >= 12 then return 12 end
+    if n >= 9 then return 9 end
+    if n >= 6 then return 6 end
+    if n >= 4 then return 4 end
+    if n >= 3 then return 3 end
+    return 2
+end
+
+function M.next_delay_turns(cur, turn_ticks, bump_only)
+    local tt = tonumber(turn_ticks) or proto.TURN_TICKS
+    local tiers = (tt >= 6) and DELAY_TIERS_6 or DELAY_TIERS_3
+    local clamped = M.clamp_delay_turns(cur, tt)
+    for i = 1, #tiers do
+        if tiers[i] == clamped then
+            if bump_only then
+                return tiers[i + 1] -- nil if already at highest tier
+            end
+            return tiers[(i % #tiers) + 1]
+        end
+    end
+    return bump_only and nil or tiers[1]
+end
+
+-- Host-side automatic anti-stall protection: if >=3 net stalls (>=400ms) occur within 30s,
+-- queue a deterministic SYNC_DELAY bump (45s cooldown) so both peers step up cleanly together.
+function M.on_net_stall_ended(self, now_t, stall_ms)
+    if not self or not self.active or self.phase ~= "RUNNING" or self.local_pid ~= 1 then
+        return false
+    end
+    if (tonumber(stall_ms) or 0) < 400 then
+        return false
+    end
+    if not self._allow_auto_bump_in_test
+        and (os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA")) then
+        return false
+    end
+    local now = tonumber(now_t) or 0
+    local ring = self._stall_ring or {}
+    local kept = {}
+    for i = 1, #ring do
+        if (now - ring[i]) <= 30.0 then
+            kept[#kept + 1] = ring[i]
+        end
+    end
+    kept[#kept + 1] = now
+    self._stall_ring = kept
+
+    if #kept >= 3 and (now - (self._last_auto_bump_ts or -999)) >= 45.0 then
+        local nxt = M.next_delay_turns(self.input_delay_turns, self.turn_ticks, true)
+        if nxt then
+            self._last_auto_bump_ts = now
+            self._stall_ring = {}
+            self:log("Host auto-bumping input_delay_turns %d -> %d (3 stalls >=400ms in 30s)",
+                self.input_delay_turns or 2, nxt)
+            return self:queue_local_command({ op = "SYNC_DELAY", delay = nxt, auto = true })
+        end
+    end
+    return false
+end
+
 function M.begin_reconnect(self, local_pid, cfg, rc)
     self:begin_loading(local_pid, cfg)
     self.reconnect_mode = true
@@ -108,7 +180,8 @@ end
 
 function M.get_first_missing_remote_turn(self)
     local start_t = math.max(0, self.current_turn)
-    local limit_t = math.max(start_t + 32, self.next_send_turn + 8)
+    local win = (self.is_weak_net and self:is_weak_net()) and 96 or 32
+    local limit_t = math.max(start_t + win, self.next_send_turn + 8)
     for t = start_t, limit_t do
         local b = self.turns_received[t]
         if not b or b[self.remote_pid] == nil then
@@ -183,6 +256,10 @@ function M.handle_hot_resume_req(self, msg)
     if game and game.store then game.store.paused = was_paused end
     self:log("DIRECT HOT_RESUME_OK! Sent %d missing P1 turns (from %d), peer_want=%d -> resuming %s",
         #host_turns, want_from, peer_want, self.phase)
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("net", string.format("hot_resume_ok P1 sent=%d -> %s", #host_turns, self.phase),
+            (game and game.store and game.store.tick) or 0)
+    end
     if self.overlay then
         self.overlay:show_toast("2P 无感热续传成功（0 读条），恢复实时联机！", 3.5)
     end
@@ -213,6 +290,10 @@ function M.handle_hot_resume_ok(self, msg)
     if game and game.store then game.store.paused = was_paused end
     self:log("DIRECT HOT_RESUME complete on P2! Received %d host turns -> resuming %s",
         #(msg.host_turns or {}), self.phase)
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("net", string.format("hot_resume_ok P2 recv=%d -> %s", #(msg.host_turns or {}), self.phase),
+            (game and game.store and game.store.tick) or 0)
+    end
     if self.overlay then
         self.overlay:show_toast("樱花无感热续传成功（0 读条），继续战斗！", 3.5)
     end
@@ -329,6 +410,9 @@ function M.update_timers(self, now)
         if game and game.store then game.store.paused = true end
         self:close_hash_log()
         self:log("WAIT_RECONNECT grace window expired; match ended.")
+        if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+            self.boot.diagnostics:add_breadcrumb("net", "wait_reconnect_timeout", (game and game.store and game.store.tick) or 0)
+        end
         if self.overlay then
             self.overlay:show_toast("等待重连已超时，对局已结束，请点顶部「退出」返回大厅。", 10.0)
         end
@@ -337,6 +421,15 @@ end
 
 function M.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_direct)
     if not self.active then return end
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
+        local mode = (self.transport and self.transport:is_online()) and "online"
+            or ((self.boot.lobby and self.boot.lobby.net_tab) or (is_direct and "direct" or "lan"))
+        self.boot.diagnostics:record_disconnect(reason, {
+            tick = (game and game.store and game.store.tick) or 0,
+            mode = mode,
+            phase = self.phase,
+        })
+    end
     if can_reconnect then
         if self.phase == "RUNNING" or self.phase == "PAUSED" then
             self.pre_disconnect_phase = self.phase

@@ -44,7 +44,7 @@ local voice = {
     self_test = false,     -- local loopback test (hear yourself in lobby)
 
     -- Live runtime status
-    _tx_pack_buf = nil,    -- pending 40ms ADPCM frame for SakuraFrp 80ms low-PPS packing
+    _tx_pack_frames = {},  -- pending 40ms ADPCM b64 frames for 80ms (2-frame) / weak-net 120ms (3-frame) low-PPS packing
     _tx_pack_lvl = 0,
     _tx_pack_ts = 0,
     active_room = false,
@@ -411,6 +411,20 @@ function voice:get_mode_toast()
     end
 end
 
+local function enqueue_rx_b64_frame(self, b64)
+    if type(b64) ~= "string" or #b64 < 8 then return end
+    local bin = b64_decode(b64)
+    if bin and #bin >= 6 then
+        if self.backend == "love_audio" then
+            if la_open_spk(self) then
+                la_play_adpcm(self, bin)
+            end
+        elseif self.ch_cmd then
+            self.ch_cmd:push({ kind = "rx", data = bin })
+        end
+    end
+end
+
 function voice:on_voice_message(msg)
     if not self.supported or not msg or type(msg.d) ~= "string" then
         return
@@ -426,29 +440,24 @@ function voice:on_voice_message(msg)
     if self.peer_muted then
         return
     end
-    local bin = b64_decode(msg.d)
-    if bin and #bin >= 6 then
-        if self.backend == "love_audio" then
-            if la_open_spk(self) then
-                la_play_adpcm(self, bin)
-            end
-        elseif self.ch_cmd then
-            self.ch_cmd:push({ kind = "rx", data = bin })
+    -- Support both pipe-delimited multi-frame `d` (passes through all Go relay servers intact) and legacy `d2`/`d3`
+    if msg.d:find("|", 1, true) then
+        for seg in msg.d:gmatch("[^|]+") do
+            enqueue_rx_b64_frame(self, seg)
         end
+    else
+        enqueue_rx_b64_frame(self, msg.d)
     end
-    -- Optional 2nd packed 40ms frame (80ms SakuraFrp Low-PPS mode, 100% backward compatible)
-    if type(msg.d2) == "string" and #msg.d2 >= 8 then
-        local bin2 = b64_decode(msg.d2)
-        if bin2 and #bin2 >= 6 then
-            if self.backend == "love_audio" then
-                if la_open_spk(self) then
-                    la_play_adpcm(self, bin2)
-                end
-            elseif self.ch_cmd then
-                self.ch_cmd:push({ kind = "rx", data = bin2 })
-            end
-        end
-    end
+    if type(msg.d2) == "string" then enqueue_rx_b64_frame(self, msg.d2) end
+    if type(msg.d3) == "string" then enqueue_rx_b64_frame(self, msg.d3) end
+end
+
+function voice:is_weak_net()
+    local ls = self.boot and self.boot.lockstep
+    if ls and ls.is_weak_net and ls:is_weak_net() then return true end
+    local lb = self.boot and self.boot.lobby
+    if lb and lb.room and (tonumber(lb.room.input_delay_turns) or 0) >= 9 then return true end
+    return false
 end
 
 -- Automatically enable 2-frame (80ms) low-PPS packing on non-LAN / SakuraFrp connections (cuts voice PPS in half!)
@@ -468,48 +477,87 @@ function voice:should_use_low_pps()
     return false
 end
 
-function voice:flush_tx_pack(now, force)
-    if not self._tx_pack_buf then return end
-    if not force and (now - (self._tx_pack_ts or 0)) < 0.075 then return end
-    local d1 = self._tx_pack_buf
-    local l1 = self._tx_pack_lvl or 25
-    self._tx_pack_buf = nil
+-- Weak-net tiers coalesce 3x40ms = 120ms (~8.3 pkt/s, 1/3 PPS); non-LAN uses 2x40ms = 80ms; pure LAN uses 40ms.
+function voice:get_tx_pack_target()
+    if self:is_weak_net() then return 3 end
+    if self:should_use_low_pps() then return 2 end
+    return 1
+end
+
+function voice:reset_tx_pack()
+    self._tx_pack_frames = {}
     self._tx_pack_lvl = 0
     self._tx_pack_ts = 0
-    if self.transport and self.transport:is_connected() then
-        local qlen = self.transport.get_send_queue_len and self.transport:get_send_queue_len() or 0
-        if qlen < 8 then
-            self.transport:send({ t = "VOICE", d = d1, l = l1 })
-            self.tx_count = self.tx_count + 1
-        end
+end
+
+function voice:_emit_packed_frames(frames, lvl_int)
+    local n = type(frames) == "table" and #frames or 0
+    if n == 0 or not self.transport or not self.transport:is_connected() then return false end
+    local weak = self:is_weak_net()
+    local qlen = self.transport.get_send_queue_len and self.transport:get_send_queue_len() or 0
+    local rtt = self.transport.get_rtt_ms and self.transport:get_rtt_ms() or 0
+    local ls_wait = self.boot and self.boot.lockstep and self.boot.lockstep.waiting_for_peer == true
+    if weak and (qlen >= 2 or rtt >= 320 or ls_wait) then return false end
+    if qlen >= 8 then return false end
+
+    local pkt
+    if n == 1 then
+        pkt = { t = "VOICE", d = frames[1], l = lvl_int }
+    elseif self.transport.is_online and self.transport:is_online() then
+        -- Pipe-delimited multi-frame payload (<= 1,298 bytes for 3 frames) passes through ALL Go relay servers intact!
+        pkt = { t = "VOICE", d = table.concat(frames, "|"), l = lvl_int }
+    else
+        pkt = { t = "VOICE", d = frames[1], d2 = frames[2], d3 = frames[3], l = lvl_int }
     end
+    local ok = self.transport:send(pkt)
+    if ok ~= false then
+        self.tx_count = self.tx_count + 1
+        return true
+    end
+    return false
+end
+
+function voice:flush_tx_pack(now, force)
+    local buf = self._tx_pack_frames
+    if not buf or #buf == 0 then return end
+    local target = self:get_tx_pack_target()
+    local max_wait = (target >= 3) and 0.115 or 0.075
+    if not force and (now - (self._tx_pack_ts or 0)) < max_wait then return end
+    local frames = buf
+    local lvl = self._tx_pack_lvl or 25
+    self:reset_tx_pack()
+    self:_emit_packed_frames(frames, lvl)
 end
 
 function voice:send_adpcm_frame(adpcm_bin, norm, now)
     if not self.transport or not self.transport:is_connected() then return false end
+    local weak = self:is_weak_net()
     local qlen = self.transport.get_send_queue_len and self.transport:get_send_queue_len() or 0
+    local rtt = self.transport.get_rtt_ms and self.transport:get_rtt_ms() or 0
+    if weak and (qlen >= 2 or rtt >= 320) then
+        self:reset_tx_pack()
+        return false
+    end
     if qlen >= 8 then return false end
+
     local lvl_int = math.min(100, math.max(1, math.floor(norm * 100 + 0.5)))
     local b64 = b64_encode(adpcm_bin)
-    if self:should_use_low_pps() then
-        if not self._tx_pack_buf then
-            self._tx_pack_buf = b64
-            self._tx_pack_lvl = lvl_int
-            self._tx_pack_ts = now
-            return true
+    local target = self:get_tx_pack_target()
+    if target > 1 then
+        if type(self._tx_pack_frames) ~= "table" then self._tx_pack_frames = {} end
+        local buf = self._tx_pack_frames
+        if #buf == 0 then self._tx_pack_ts = now end
+        buf[#buf + 1] = b64
+        self._tx_pack_lvl = math.max(self._tx_pack_lvl or 1, lvl_int)
+        if #buf >= target then
+            local frames = buf
+            local l_max = self._tx_pack_lvl
+            self:reset_tx_pack()
+            return self:_emit_packed_frames(frames, l_max)
         end
-        local d1 = self._tx_pack_buf
-        local l_max = math.max(self._tx_pack_lvl or 1, lvl_int)
-        self._tx_pack_buf = nil
-        self._tx_pack_lvl = 0
-        self._tx_pack_ts = 0
-        self.transport:send({ t = "VOICE", d = d1, d2 = b64, l = l_max })
-        self.tx_count = self.tx_count + 1
         return true
     end
-    self.transport:send({ t = "VOICE", d = b64, l = lvl_int })
-    self.tx_count = self.tx_count + 1
-    return true
+    return self:_emit_packed_frames({ b64 }, lvl_int)
 end
 
 function voice:_update_love_audio(now, peer_ok, srv_ok, want_mic, want_spk)
@@ -615,7 +663,7 @@ function voice:_update_love_audio(now, peer_ok, srv_ok, want_mic, want_spk)
     if peer_ok and srv_ok then
         self:flush_tx_pack(now, false)
     else
-        self._tx_pack_buf = nil
+        self:reset_tx_pack()
     end
 end
 
@@ -740,7 +788,7 @@ function voice:update(dt, lobby, coop)
     if peer_ok and srv_ok then
         self:flush_tx_pack(now, false)
     else
-        self._tx_pack_buf = nil
+        self:reset_tx_pack()
     end
 end
 

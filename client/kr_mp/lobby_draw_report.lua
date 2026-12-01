@@ -6,10 +6,11 @@ local ui = require("kr_mp.ui_assets")
 local M = {}
 
 local QUICK_NOTES = {
-    { id = "desync", label = "不同步(DESYNC)", text = "战斗中途提示同步异常(DESYNC)" },
-    { id = "crash",  label = "闪退/报错",      text = "游戏闪退或弹出蓝色Lua报错界面" },
-    { id = "skill",  label = "英雄/塔异常",    text = "英雄技能、防御塔或援军表现异常" },
-    { id = "net",    label = "掉线/重连",      text = "联机掉线或追帧重连失败" },
+    { id = "desync", label = "不同步",      text = "战斗中途提示同步异常(DESYNC)" },
+    { id = "net",    label = "卡顿/掉线",   text = "联机卡顿、高延迟或频繁掉线重连" },
+    { id = "skill",  label = "英雄/塔异常", text = "英雄技能、防御塔或援军表现异常" },
+    { id = "crash",  label = "闪退/报错",   text = "游戏闪退或弹出蓝色Lua报错界面" },
+    { id = "chat",   label = "输入法/聊天", text = "中文输入法候选框或局内队聊异常" },
 }
 
 M.QUICK_NOTES = QUICK_NOTES
@@ -268,8 +269,10 @@ function M.draw(ctx)
     local title_col = prev.urgent and { 255, 198, 184, 255 } or T.gold_bright
     ui.print_shadow(ellipsize_px(fm.small_bold, prev.title, cw - 256),
         cx + 154, y + 8, title_col, nil, nil, nil, fm.small_bold)
-    ui.text(ellipsize_px(fm.tiny, prev.detail, cw - 130),
-        cx + 28, y + 30, { 226, 206, 168, 228 }, fm.tiny)
+    local sub_txt = (prev.player_hint and #prev.player_hint > 0) and prev.player_hint or prev.detail
+    local sub_col = (prev.player_hint and #prev.player_hint > 0) and { 255, 224, 128, 255 } or { 226, 206, 168, 228 }
+    ui.text(ellipsize_px(fm.tiny, sub_txt, cw - 130),
+        cx + 28, y + 30, sub_col, fm.tiny)
     add_btn("modal_back", "返回战桌", cx + cw - 92, y + 10, 82, 30, "parchment", { small = true })
 
     -- Two Symmetric Pinned Parchment Cards (y = 99..425)

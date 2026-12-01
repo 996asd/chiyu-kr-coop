@@ -59,6 +59,21 @@ function Show-ReportSummary([object]$doc, [string]$savedPath) {
     if ($doc.ticket -and $doc.ticket.code) {
         Write-Host "  反馈码   : #$($doc.ticket.code)  (接收时间: $($doc.ticket.received_at))" -ForegroundColor Green
     }
+    if ($doc._summary) {
+        $sm = $doc._summary
+        $tagItems = @(Get-JsonListItems $sm.tags)
+        $tagTxt = if ($tagItems.Count -gt 0) { $tagItems -join ", " } else { "无" }
+        Write-Host "  自动归因 : $($sm.fingerprint)  [$tagTxt]" -ForegroundColor Cyan
+        if ($sm.player_hint) {
+            Write-Host "  自检提示 : $($sm.player_hint)" -ForegroundColor Yellow
+        }
+        if ($sm.net_brief) {
+            Write-Host "  网络概要 : $($sm.net_brief)" -ForegroundColor Gray
+        }
+        if ($sm.desync_first_sub) {
+            Write-Host "  首分叉域 : $($sm.desync_first_sub)" -ForegroundColor Red
+        }
+    }
     Write-Host "  本地文件 : $savedPath" -ForegroundColor Gray
     Write-Host "  客户端   : v$($doc.env.mod_version) | FL $($doc.env.fl_version) | $($doc.env.os) | $($doc.env.screen_w)x$($doc.env.screen_h) | hash=$($doc.env.script_hash)" -ForegroundColor White
     if ($doc.integrity) {

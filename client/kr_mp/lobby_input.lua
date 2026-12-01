@@ -410,18 +410,19 @@ end
 
 function BTN_HANDLERS.delay_cycle(lobby)
     if lobby.role ~= "host" and lobby.role ~= "client" then return end
-    local cur = lobby.normalize_delay_turns(lobby.room.input_delay_turns)
-    lobby.room.input_delay_turns = (cur == 2) and 3 or ((cur == 3) and 4 or ((cur == 4) and 6 or 2))
+    lobby.room.input_delay_turns = lobby_room.next_delay_tier(lobby.room.input_delay_turns)
     local tips = {
-        [2] = "已切至【局域网 100ms 缓冲】：同 Wi-Fi / 低延迟最跟手",
-        [3] = "已切至【低抖动 150ms 缓冲】：适合同省低延迟樱花节点",
-        [4] = "已切至【樱花映射 200ms 缓冲】：免费 FRP / 跨省联机更丝滑不卡顿！",
-        [6] = "已切至【高延迟抗抖 300ms 缓冲】：适合晚高峰波动 / 热点联机",
+        [2]  = "已切至【局域网 100ms 缓冲】：同 Wi-Fi / 低延迟最跟手",
+        [3]  = "已切至【低抖动 150ms 缓冲】：适合同省低延迟樱花节点",
+        [4]  = "已切至【樱花映射 200ms 缓冲】：免费 FRP / 跨省联机更丝滑不卡顿！",
+        [6]  = "已切至【高延迟抗抖 300ms 缓冲】：适合晚高峰波动 / 热点联机",
+        [9]  = "已切至【校园网 500ms 省包】：发包减半(10Hz)+22秒防掉线+语音降频，专治晚高峰抖动！",
+        [12] = "已切至【极限弱网 600ms】：最大抗抖+省包模式+22秒保活，适合极差校园网/跨运营商！",
     }
     if lobby.role == "host" then
         lobby:save_prefs()
         lobby:broadcast_room_state()
-        lobby.overlay:show_toast(tips[lobby.room.input_delay_turns], 2.4)
+        lobby.overlay:show_toast(tips[lobby.room.input_delay_turns], 2.8)
     else
         send_guest_room_patch(lobby, { input_delay_turns = lobby.room.input_delay_turns },
             tips[lobby.room.input_delay_turns])

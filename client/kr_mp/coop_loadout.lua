@@ -486,6 +486,11 @@ function M.upgrade_hero_skills_for_level(hero, store, coop_ref)
 
     if changed and hero.hero.fn_level_up then
         local ok_lu = pcall(hero.hero.fn_level_up, hero, store, true)
+        if coop_ref and coop_ref.boot and coop_ref.boot.diagnostics and coop_ref.boot.diagnostics.add_breadcrumb then
+            coop_ref.boot.diagnostics:add_breadcrumb("skill",
+                string.format("auto_tier P%s %s lv=%d -> sl=%d", tostring(hero._mp_owner or "?"), tostring(hero.template_name), lvl, target_sl),
+                (store and store.tick) or 0)
+        end
         return ok_lu
     end
     return changed

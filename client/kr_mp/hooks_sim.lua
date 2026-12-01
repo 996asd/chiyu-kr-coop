@@ -375,6 +375,19 @@ local function step_mp_update(hooks, self_sim, d, dt)
     local max_steps = math.min(spd + 1, 3)
     d.dt = TICK_LENGTH
     d.to = d.to + dt * spd
+    -- Weak-net gentle jitter-buffer refill: when >=3 complete turns queued ahead after a stall at 1x,
+    -- smoothly add 1 extra tick every 5 render frames (~1.2x visual catch-up, zero determinism impact).
+    local ls = hooks.lockstep
+    if spd == 1 and ls.is_weak_net and ls:is_weak_net()
+        and ((ls.highest_complete_turn or -1) - (ls.current_turn or 0)) >= 3 then
+        hooks._weak_refill_fc = (hooks._weak_refill_fc or 0) + 1
+        if hooks._weak_refill_fc >= 5 then
+            hooks._weak_refill_fc = 0
+            d.to = d.to + TICK_LENGTH
+        end
+    else
+        hooks._weak_refill_fc = 0
+    end
     local stepped = 0
     while d.to >= TICK_LENGTH and stepped < max_steps do
         if d.paused or not hooks.lockstep:is_running() then break end

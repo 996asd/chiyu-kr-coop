@@ -381,7 +381,8 @@ local function draw_room(ctx)
         add_btn("voice_aux", aux_lbl, vx + 148, y, 46, 24, aux_style, { tiny = true, fg = aux_fg })
     end
 
-    add_btn("delay_cycle", delay_lbl, cx + cw - 216, y, 122, 24, "parchment", { tiny = true, active = (d_turns >= 4) })
+    local delay_style = (d_turns >= 9) and "azure" or "parchment"
+    add_btn("delay_cycle", delay_lbl, cx + cw - 216, y, 122, 24, delay_style, { tiny = true, active = (d_turns >= 4 and d_turns < 9) })
     add_btn("toggle_tower_marks", marks_on and "塔底徽记:开" or "塔底徽记:关", cx + cw - 88, y, 88, 24,
         marks_on and "wood" or "parchment", { tiny = true, fg = marks_on and { 226, 255, 218, 255 } or T.ink_sub })
 

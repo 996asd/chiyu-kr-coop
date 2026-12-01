@@ -305,6 +305,11 @@ local function record_peer_telemetry(self, msg, role_label)
             tostring(self.peer_mod_ver or "?"), tostring(self.peer_os or "?"),
             tostring(proto.MOD_VERSION), proto.get_os_name())
     end
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("net",
+            string.format("peer_join(%s) v%s/%s", tostring(role_label or "peer"),
+                tostring(self.peer_mod_ver or "?"), tostring(self.peer_os or "?")), 0)
+    end
     if self.peer_mod_ver and self.peer_mod_ver ~= proto.MOD_VERSION then
         if self.boot and self.boot.log then
             self.boot:log("[LOBBY] WARNING: mod_ver mismatch local=v%s peer=v%s",

@@ -18,6 +18,7 @@ local lockstep = {
 
     turn_ticks = proto.TURN_TICKS,
     input_delay_turns = proto.INPUT_DELAY_TURNS,
+    weak_net = 0,
     game_speed = 1, -- 1 or 2 (synchronized across both peers)
 
     current_turn = 0,
@@ -29,6 +30,8 @@ local lockstep = {
 
     waiting_for_peer = false,
     wait_start_ts = 0,
+    _stall_ring = {},
+    _last_auto_bump_ts = -999,
 
     local_loaded = false,
     remote_loaded = false,
@@ -100,6 +103,18 @@ function lockstep:is_paused()
     return self.active and self.phase == "PAUSED"
 end
 
+function lockstep:get_delay_ms()
+    return math.floor((self.input_delay_turns or proto.INPUT_DELAY_TURNS)
+        * (self.turn_ticks or proto.TURN_TICKS) * (1000 / 60) + 0.5)
+end
+
+-- Weak-net / Campus Wi-Fi profile activates strictly at >= 450ms total input buffer (>= 27 ticks @ 60Hz)
+function lockstep:is_weak_net()
+    if not self.active then return false end
+    return ((self.input_delay_turns or proto.INPUT_DELAY_TURNS)
+        * (self.turn_ticks or proto.TURN_TICKS)) >= 27
+end
+
 function lockstep:close_hash_log()
     if self.hash_log_file then
         self.hash_log_file:flush()
@@ -115,6 +130,7 @@ function lockstep:reset()
     self:close_hash_log()
     self.active = false
     self.phase = "IDLE"
+    self.weak_net = 0
     self.game_speed = 1
     self.current_turn = 0
     self.next_send_turn = 0
@@ -123,6 +139,9 @@ function lockstep:reset()
     self.local_cmd_buf = {}
     self.local_seq = 0
     self.waiting_for_peer = false
+    self.wait_start_ts = 0
+    self._stall_ring = {}
+    self._last_auto_bump_ts = -999
     self.local_loaded = false
     self.remote_loaded = false
     self.match_id = nil
@@ -165,6 +184,7 @@ function lockstep:begin_loading(local_pid, cfg)
     self.remote_pid = (local_pid == 1) and 2 or 1
     self.turn_ticks = (cfg and cfg.turn_ticks) or proto.TURN_TICKS
     self.input_delay_turns = (cfg and cfg.input_delay_turns) or proto.INPUT_DELAY_TURNS
+    self.weak_net = (cfg and tonumber(cfg.weak_net)) or 0
     self.game_speed = 1
     self.match_id = cfg and cfg.match_id or nil
     if local_pid == 1 and not (self.transport and self.transport:is_online()) and cfg then
@@ -260,6 +280,9 @@ function lockstep:start_running()
         game.store.paused = false
     end
     self:log("LOCKSTEP RUNNING! (P%d)", self.local_pid)
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("flow", string.format("lockstep_running P%d", self.local_pid), 0)
+    end
     if self.overlay then
         self.overlay:show_toast(string.format("双人合作开局！你是 %dP（%s）",
             self.local_pid, self.local_pid == 1 and "蓝方" or "红方"), 4.5)
@@ -320,8 +343,16 @@ function lockstep:on_sync_speed(speed, by_pid)
     local spd = (tonumber(speed) == 2) and 2 or 1
     self.game_speed = spd
     self:log("Match speed set to %dx by P%d", spd, tonumber(by_pid) or 0)
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("sync", string.format("speed=%dx by P%d", spd, tonumber(by_pid) or 0),
+            (game and game.store and game.store.tick) or 0)
+    end
     if self.overlay then
-        self.overlay:show_toast(string.format("同步倍速已切换为 %dx（由 %dP 触发）", spd, tonumber(by_pid) or 0), 2.5)
+        if spd == 2 and self:is_weak_net() then
+            self.overlay:show_toast(string.format("同步倍速已切换为 2x（由 %dP 触发 · 弱网档开 2x 易加重卡顿，建议保持 1x）", tonumber(by_pid) or 0), 3.6)
+        else
+            self.overlay:show_toast(string.format("同步倍速已切换为 %dx（由 %dP 触发）", spd, tonumber(by_pid) or 0), 2.5)
+        end
     end
 end
 
@@ -350,14 +381,6 @@ function lockstep:on_sync_resume(by_pid)
     if self.overlay then
         self.overlay:show_toast(string.format("对局已恢复（由 %dP 触发）", tonumber(by_pid) or 0), 2.5)
     end
-end
-
-local function clamp_delay_turns(v)
-    local n = tonumber(v) or proto.INPUT_DELAY_TURNS
-    if n >= 6 then return 6 end
-    if n >= 4 then return 4 end
-    if n >= 3 then return 3 end
-    return 2
 end
 
 function lockstep:record_turn(turn_id, pid, cmds)
@@ -396,20 +419,32 @@ function lockstep:request_cycle_delay()
         return false
     end
     if self.phase ~= "RUNNING" then return false end
-    local cur = clamp_delay_turns(self.input_delay_turns)
-    local nxt = (cur == 2) and 3 or ((cur == 3) and 4 or ((cur == 4) and 6 or 2))
+    local nxt = ls_reconnect.next_delay_turns(self.input_delay_turns, self.turn_ticks, false)
     return self:queue_local_command({ op = "SYNC_DELAY", delay = nxt })
 end
 
-function lockstep:on_sync_delay_exec(delay_turns, by_pid)
+function lockstep:on_sync_delay_exec(delay_turns, by_pid, is_auto)
     if not self.active then return end
-    local d = clamp_delay_turns(delay_turns)
+    local d = ls_reconnect.clamp_delay_turns(delay_turns, self.turn_ticks)
     self.input_delay_turns = d
-    local ms = d * self.turn_ticks * (1000 / 60)
-    self:log("Live input_delay_turns changed to %d (%dms) by P%d at tick %d",
-        d, math.floor(ms + 0.5), tonumber(by_pid) or 0, (game and game.store and game.store.tick) or 0)
+    local ms = self:get_delay_ms()
+    local tk = (game and game.store and game.store.tick) or 0
+    self:log("Live input_delay_turns changed to %d (%dms, weak=%s, auto=%s) by P%d at tick %d",
+        d, ms, tostring(self:is_weak_net()), tostring(is_auto == true), tonumber(by_pid) or 0, tk)
+    if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("sync",
+            string.format("delay=%d (%dms%s) by P%d", d, ms, is_auto and " auto" or "", tonumber(by_pid) or 0), tk)
+    end
     if self.phase ~= "CATCHING_UP" and self.overlay then
-        self.overlay:show_toast(string.format("输入缓冲已热切为 %dms（%d 回合 · 晚高峰防卡顿）", math.floor(ms + 0.5), d), 2.5)
+        local msg
+        if is_auto then
+            msg = string.format("检测到连续网络波动，已自动升档至 %dms（%d 回合 · 防卡顿保护）", ms, d)
+        elseif self:is_weak_net() then
+            msg = string.format("输入缓冲已热切为 %dms（%d 回合 · 弱网省包与 22s 保活已启用）", ms, d)
+        else
+            msg = string.format("输入缓冲已热切为 %dms（%d 回合 · 晚高峰防卡顿）", ms, d)
+        end
+        self.overlay:show_toast(msg, 3.0)
     end
 end
 
@@ -434,16 +469,20 @@ function lockstep:send_next_turn()
 
     self:record_turn(turn_id, self.local_pid, cmds)
 
+    local weak = self:is_weak_net()
     local pkt = {
         t = "TURN",
         turn = turn_id,
         pid = self.local_pid,
-        cmds = cmds,
     }
+    -- Compact weak-net TURN: omit empty cmds & verbose hs text (receiver defaults cmds={} and full DESYNC_DIAG still fires on mismatch)
+    if not weak or #cmds > 0 then
+        pkt.cmds = cmds
+    end
     if self.pending_hash_tick and self.pending_hash_hex then
         pkt.ht = self.pending_hash_tick
         pkt.hh = self.pending_hash_hex
-        if self.pending_hash_snap then
+        if self.pending_hash_snap and not weak then
             pkt.hs = self.pending_hash_snap
         end
         self.pending_hash_tick = nil
@@ -540,6 +579,9 @@ function MSG_HANDLERS.DESYNC_DIAG(self, msg)
     local rtick = tonumber(msg.tick)
     local rpid = tonumber(msg.pid) or self.remote_pid
     self:log("  REMOTE DIAG (P%s tick=%s): %s", tostring(rpid), tostring(rtick or "?"), tostring(msg.snap or ""))
+    if type(msg.sub) == "table" then
+        self:log("  REMOTE SUB : %s", state_hash.format_sub(msg.sub))
+    end
     if msg.ents and msg.ents ~= "" then
         self:log("  REMOTE ENTS: %s", tostring(msg.ents))
     end
@@ -549,6 +591,7 @@ function MSG_HANDLERS.DESYNC_DIAG(self, msg)
             remote_hash = msg.hash,
             remote_snap = msg.snap,
             remote_ents = msg.ents,
+            remote_sub = type(msg.sub) == "table" and msg.sub or nil,
             detected_by = "peer",
         }, self)
     end
@@ -560,6 +603,7 @@ function MSG_HANDLERS.DESYNC_DIAG(self, msg)
         local loc_line = loc_snap and state_hash.format_line(loc_snap) or ""
         local ents_summary = (rtick and self.local_hash_diags[rtick]) or (st and state_hash.build_diag_summary(st, 24) or "")
         local loc_hex = loc_snap and loc_snap.hash or tostring(self.last_hash_hex)
+        local loc_sub = loc_snap and loc_snap.sub or nil
         self.desync_info = {
             tick = rtick or (st and st.tick) or 0,
             local_hash = loc_hex,
@@ -570,6 +614,7 @@ function MSG_HANDLERS.DESYNC_DIAG(self, msg)
         self:close_hash_log()
         self:log("!!! MP DESYNC REPORTED BY PEER AT TICK %s !!! local=%s", tostring(rtick or "?"), loc_hex)
         if loc_line ~= "" then self:log("  LOCAL  SNAP: %s", loc_line) end
+        if loc_sub then self:log("  LOCAL  SUB : %s", state_hash.format_sub(loc_sub)) end
         if ents_summary ~= "" then self:log("  LOCAL  ENTS: %s", ents_summary) end
         if self.boot and self.boot.diagnostics then
             self.boot.diagnostics:on_desync({
@@ -580,6 +625,8 @@ function MSG_HANDLERS.DESYNC_DIAG(self, msg)
                 remote_snap = msg.snap,
                 local_ents = ents_summary,
                 remote_ents = msg.ents,
+                local_sub = loc_sub,
+                remote_sub = type(msg.sub) == "table" and msg.sub or nil,
                 detected_by = "peer",
             }, self)
         end
@@ -592,6 +639,7 @@ function MSG_HANDLERS.DESYNC_DIAG(self, msg)
                 hash = loc_hex,
                 snap = loc_line,
                 ents = ents_summary,
+                sub = loc_sub,
             })
         end
         if self.overlay then
@@ -632,8 +680,9 @@ function lockstep:merge_turn_into_commands(turn_id)
         end
     end
 
-    -- Keep 32-turn sliding window so in-flight turns survive SakuraFrp hot-resume
-    local old = turn_id - 32
+    -- Keep 32-turn sliding window (expanded to 96 turns in weak-net mode) so in-flight turns survive hot-resume
+    local keep_win = self:is_weak_net() and 96 or 32
+    local old = turn_id - keep_win
     if old >= 0 then
         self.turns_received[old] = nil
         self.turn_merged[old] = nil
@@ -652,12 +701,24 @@ function lockstep:can_step_tick(next_tick)
         local bucket = self.turns_received[turn_id]
         if not bucket or bucket[1] == nil or bucket[2] == nil then
             if not self.waiting_for_peer then
+                local now_t = love.timer and love.timer.getTime() or 0
                 self.waiting_for_peer = true
-                self.wait_start_ts = love.timer and love.timer.getTime() or 0
+                self.wait_start_ts = now_t
+                if self.boot and self.boot.diagnostics and self.boot.diagnostics.begin_net_stall then
+                    self.boot.diagnostics:begin_net_stall(now_t, next_tick)
+                end
             end
             return false
         end
-        self.waiting_for_peer = false
+        if self.waiting_for_peer then
+            self.waiting_for_peer = false
+            local now_t = love and love.timer and love.timer.getTime and love.timer.getTime() or 0
+            local stall_ms = (self.wait_start_ts or 0) > 0 and math.max(0, (now_t - self.wait_start_ts) * 1000) or 0
+            if self.boot and self.boot.diagnostics and self.boot.diagnostics.end_net_stall then
+                self.boot.diagnostics:end_net_stall(now_t, next_tick)
+            end
+            ls_reconnect.on_net_stall_ended(self, now_t, stall_ms)
+        end
         self.current_turn = turn_id
         self:merge_turn_into_commands(turn_id)
     end
@@ -788,6 +849,9 @@ function lockstep:verify_hash_pair(tick)
         self:close_hash_log()
         self:log("!!! MP DESYNC DETECTED AT TICK %d !!! local=%s remote=%s", tick, loc.hash, rem)
         self:log("  LOCAL  SNAP: %s", loc_line)
+        if loc.sub then
+            self:log("  LOCAL  SUB : %s", state_hash.format_sub(loc.sub))
+        end
         if rem_line then
             self:log("  REMOTE SNAP: %s", rem_line)
         end
@@ -802,6 +866,7 @@ function lockstep:verify_hash_pair(tick)
                 local_snap = loc_line,
                 remote_snap = rem_line,
                 local_ents = ents_summary,
+                local_sub = loc.sub,
                 detected_by = "local",
             }, self)
         end
@@ -814,6 +879,7 @@ function lockstep:verify_hash_pair(tick)
                 hash = loc.hash,
                 snap = loc_line,
                 ents = ents_summary,
+                sub = loc.sub,
             })
         end
         if self.overlay then

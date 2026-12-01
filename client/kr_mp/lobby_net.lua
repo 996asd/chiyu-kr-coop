@@ -550,6 +550,11 @@ end
 
 function TRANSPORT_HANDLERS.lan_connect_failed(self, ev)
     self.pending_lan_join = nil
+    if not ev.silent and self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
+        self.boot.diagnostics:record_disconnect(ev.reason or "lan_connect_failed", {
+            tick = 0, mode = self.net_tab or "lan", phase = "LOBBY",
+        })
+    end
     if not ev.silent then
         self.overlay:show_toast("连接房主失败：" .. tostring(ev.reason), 5.0)
     end
@@ -585,6 +590,11 @@ function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
         -- Silent drop of internet port-scanner / HTTP probe on SakuraFrp or LAN host socket
         return
     elseif (ev.reason == "early_eof_refused" or self.view == "home") and self.role == "client" then
+        if self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
+            self.boot.diagnostics:record_disconnect(ev.reason or "peer_disconnected", {
+                tick = 0, mode = self.net_tab or "lan", phase = "LOBBY",
+            })
+        end
         local was_early = (ev.reason == "early_eof_refused")
         local was_rc = (self._pending_session_reconnect == true)
         self._pending_session_reconnect = false
@@ -612,13 +622,18 @@ function TRANSPORT_HANDLERS.server_connect_failed(self, ev)
     self.server_handshaking = false
     self.server_connect_silent = false
     self.pending_online_action = nil
+    if not ev.silent and self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
+        self.boot.diagnostics:record_disconnect(ev.reason or "server_connect_failed", {
+            tick = 0, mode = "online", phase = "LOBBY",
+        })
+    end
     if not ev.silent then
         self.overlay:show_toast("连接公网服务器失败：" .. tostring(ev.reason), 4.5)
     end
     autotest:on_server_connect_failed()
 end
 
-function TRANSPORT_HANDLERS.server_disconnected(self, _, now)
+function TRANSPORT_HANDLERS.server_disconnected(self, ev, now)
     local was_connected = self.server_connected
     local was_handshaking = self.server_handshaking
     local was_silent = self.server_connect_silent
@@ -627,8 +642,13 @@ function TRANSPORT_HANDLERS.server_disconnected(self, _, now)
     self.server_connect_silent = false
     self.pending_online_action = nil
     if self.lockstep and self.lockstep:is_active() then
-        self.lockstep:on_peer_disconnected("与公网中继服断开连接", false)
+        self.lockstep:on_peer_disconnected(ev and ev.reason or "与公网中继服断开连接", false)
     elseif self.view == "room" and not self.online_reconnecting_room then
+        if self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
+            self.boot.diagnostics:record_disconnect(ev and ev.reason or "server_disconnected", {
+                tick = 0, mode = "online", phase = "LOBBY_ROOM",
+            })
+        end
         self.peer_connected = false
         self.peer_ready = false
         if self.online_room_code and self.online_token then

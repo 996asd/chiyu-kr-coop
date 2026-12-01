@@ -142,6 +142,7 @@ function state_hash.compute(store, prng, coop)
         end
     end
 
+    local h_econ = FNV_OFFSET
     h = fnv_int(h, tick)
     h = fnv_int(h, gold)
     if g1 ~= nil then
@@ -154,6 +155,19 @@ function state_hash.compute(store, prng, coop)
     h = fnv_int(h, rng_calls)
     h = fnv_int(h, rng_state)
 
+    h_econ = fnv_int(h_econ, tick)
+    h_econ = fnv_int(h_econ, gold)
+    if g1 ~= nil then
+        h_econ = fnv_int(h_econ, g1)
+        h_econ = fnv_int(h_econ, g2)
+    end
+    h_econ = fnv_int(h_econ, lives)
+    h_econ = fnv_int(h_econ, wave)
+    h_econ = fnv_int(h_econ, sim_ent_count)
+    h_econ = fnv_int(h_econ, rng_calls)
+    h_econ = fnv_int(h_econ, rng_state)
+
+    local h_hero, h_tower, h_ally, h_enemy, h_proj = FNV_OFFSET, FNV_OFFSET, FNV_OFFSET, FNV_OFFSET, FNV_OFFSET
     local enemy_cnt, soldier_cnt, tower_cnt, bullet_cnt, hero_cnt = 0, 0, 0, 0, 0
     local hp_sum = 0
 
@@ -161,20 +175,26 @@ function state_hash.compute(store, prng, coop)
         local id = tmp_ids[i]
         local e = tmp_ents[i]
         tmp_ents[i] = nil
+        local tpl = e.template_name
         h = fnv_int(h, id)
-        h = fnv_str(h, e.template_name)
+        h = fnv_str(h, tpl)
 
+        local px_q, py_q = nil, nil
         local pos = e.pos
         if pos then
-            h = fnv_int(h, q100(pos.x))
-            h = fnv_int(h, q100(pos.y))
+            px_q = q100(pos.x)
+            py_q = q100(pos.y)
+            h = fnv_int(h, px_q)
+            h = fnv_int(h, py_q)
         end
+        local hp_q, dead_b = nil, nil
         local health = e.health
         if health then
-            local hp_q = q100(health.hp)
+            hp_q = q100(health.hp)
+            dead_b = health.dead and 1 or 0
             hp_sum = hp_sum + hp_q
             h = fnv_int(h, hp_q)
-            h = fnv_u8(h, health.dead and 1 or 0)
+            h = fnv_u8(h, dead_b)
         end
         local np = e.nav_path
         if np then
@@ -202,11 +222,52 @@ function state_hash.compute(store, prng, coop)
         if e.enemy then enemy_cnt = enemy_cnt + 1 end
         if e.soldier then soldier_cnt = soldier_cnt + 1 end
         if e.bullet then bullet_cnt = bullet_cnt + 1 end
+
+        -- Independent subsystem hashes (zero extra pass; overall snap.hash remains bit-for-bit unchanged)
+        if hr then
+            h_hero = fnv_int(h_hero, id)
+            h_hero = fnv_str(h_hero, tpl)
+            if px_q then h_hero = fnv_int(fnv_int(h_hero, px_q), py_q) end
+            if hp_q then h_hero = fnv_u8(fnv_int(h_hero, hp_q), dead_b) end
+            h_hero = fnv_int(fnv_int(h_hero, hr.xp or 0), hr.level or 0)
+        elseif tw then
+            h_tower = fnv_int(h_tower, id)
+            h_tower = fnv_str(h_tower, tpl)
+            h_tower = fnv_int(h_tower, tw.spent or 0)
+            if e._mp_owner then h_tower = fnv_u8(h_tower, e._mp_owner) end
+            if tw.holder_id then h_tower = fnv_str(h_tower, tostring(tw.holder_id)) end
+        elseif e.enemy then
+            h_enemy = fnv_int(h_enemy, id)
+            h_enemy = fnv_str(h_enemy, tpl)
+            if px_q then h_enemy = fnv_int(fnv_int(h_enemy, px_q), py_q) end
+            if hp_q then h_enemy = fnv_u8(fnv_int(h_enemy, hp_q), dead_b) end
+            if np then h_enemy = fnv_int(fnv_int(fnv_int(h_enemy, np.pi or 0), np.spi or 0), np.ni or 0) end
+        elseif e.soldier then
+            h_ally = fnv_int(h_ally, id)
+            h_ally = fnv_str(h_ally, tpl)
+            if px_q then h_ally = fnv_int(fnv_int(h_ally, px_q), py_q) end
+            if hp_q then h_ally = fnv_u8(fnv_int(h_ally, hp_q), dead_b) end
+        else
+            h_proj = fnv_int(h_proj, id)
+            h_proj = fnv_str(h_proj, tpl)
+            if px_q then h_proj = fnv_int(fnv_int(h_proj, px_q), py_q) end
+            if hp_q then h_proj = fnv_u8(fnv_int(h_proj, hp_q), dead_b) end
+            local tid = (e.bullet and e.bullet.target_id) or (e.modifier and e.modifier.target_id)
+            if type(tid) == "number" then h_proj = fnv_int(h_proj, tid) end
+        end
     end
 
     return {
         tick = tick,
         hash = to_hex32(h),
+        sub = {
+            econ = to_hex32(h_econ),
+            hero = to_hex32(h_hero),
+            tower = to_hex32(h_tower),
+            ally = to_hex32(h_ally),
+            enemy = to_hex32(h_enemy),
+            proj = to_hex32(h_proj),
+        },
         gold = gold,
         lives = lives,
         wave = wave,
@@ -221,6 +282,27 @@ function state_hash.compute(store, prng, coop)
         rng = rng_calls,
         rng_s = string.format("%08X", rng_state),
     }
+end
+
+state_hash.SUB_ORDER = { "econ", "hero", "tower", "ally", "enemy", "proj" }
+
+function state_hash.format_sub(sub)
+    if type(sub) ~= "table" then return "" end
+    return string.format("econ=%s hero=%s tower=%s ally=%s enemy=%s proj=%s",
+        tostring(sub.econ or "-"), tostring(sub.hero or "-"), tostring(sub.tower or "-"),
+        tostring(sub.ally or "-"), tostring(sub.enemy or "-"), tostring(sub.proj or "-"))
+end
+
+function state_hash.diff_sub(a, b)
+    local out = {}
+    if type(a) ~= "table" or type(b) ~= "table" then return out end
+    for i = 1, #state_hash.SUB_ORDER do
+        local k = state_hash.SUB_ORDER[i]
+        if a[k] and b[k] and a[k] ~= b[k] then
+            out[#out + 1] = k
+        end
+    end
+    return out
 end
 
 function state_hash.format_line(snap)

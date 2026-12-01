@@ -7,7 +7,9 @@ local proto = require("kr_mp.proto")
 
 local M = {}
 
-M.WATCHDOG_SEC = tonumber(os.getenv("KR_MP_WATCHDOG_SEC")) or 12.0
+M._env_watchdog_sec = tonumber(os.getenv("KR_MP_WATCHDOG_SEC"))
+M.WATCHDOG_SEC = M._env_watchdog_sec or 12.0
+M.WATCHDOG_WEAK_SEC = tonumber(os.getenv("KR_MP_WATCHDOG_WEAK_SEC")) or 22.0
 M.MAX_RECV_BUF = 4 * 1024 * 1024 -- 4 MB safety cap against non-newline binary probes
 
 M.DNS_WORKER_CODE = [[
@@ -39,6 +41,28 @@ end
 
 function M.is_lockstep_waiting(conn)
     return conn.boot ~= nil and conn.boot.lockstep ~= nil and conn.boot.lockstep.waiting_for_peer == true
+end
+
+function M.is_weak_net(conn)
+    local ls = conn and conn.boot and conn.boot.lockstep
+    if ls and ls.is_weak_net and ls:is_weak_net() then
+        return true
+    end
+    local lb = conn and conn.boot and conn.boot.lobby
+    if lb and lb.room and (tonumber(lb.room.input_delay_turns) or 0) >= 9 then
+        return true
+    end
+    return false
+end
+
+function M.get_watchdog_sec(conn)
+    if M._env_watchdog_sec then
+        return M._env_watchdog_sec
+    end
+    if M.is_weak_net(conn) then
+        return M.WATCHDOG_WEAK_SEC
+    end
+    return M.WATCHDOG_SEC
 end
 
 -- Protect 12s watchdog against local main-thread stalls (e.g., FL level load/unload texture GC)
@@ -164,7 +188,8 @@ function M.flush_send(conn, sock, on_error)
                 conn.active_chunk = table.remove(conn.send_queue, 1)
                 conn.send_offset = 1
             elseif #conn.voice_queue > 0 then
-                if M.is_lockstep_waiting(conn) then
+                local weak = M.is_weak_net(conn)
+                if M.is_lockstep_waiting(conn) or (weak and ((conn.rtt_ms or 0) >= 320)) then
                     conn.voice_dropped = (conn.voice_dropped or 0) + #conn.voice_queue
                     conn.voice_queue = {}
                     break
@@ -195,7 +220,11 @@ function M.send(conn, sock, msg, on_error)
     end
     if msg and msg.t == "VOICE" and msg.l ~= -1 then
         -- Anti-HoL QoS: always yield live audio to lockstep TURN/control traffic (l==-1 is reliable legacy chat fallback)
-        if #conn.send_queue > 2 or #conn.voice_queue >= 2 or M.is_lockstep_waiting(conn) then
+        local weak = M.is_weak_net(conn)
+        local congested = weak
+            and (#conn.send_queue > 0 or #conn.voice_queue >= 1 or (conn.rtt_ms or 0) >= 320)
+            or (#conn.send_queue > 2 or #conn.voice_queue >= 2)
+        if congested or M.is_lockstep_waiting(conn) then
             conn.voice_dropped = (conn.voice_dropped or 0) + 1
             return false
         end
@@ -266,6 +295,9 @@ function M.pump_connected(conn, get_sock, now, events, opts)
                         conn:send({ t = "PONG", ts = msg.ts })
                     elseif msg.t == "PONG" and type(msg.ts) == "number" then
                         conn.rtt_ms = math.floor((socket.gettime() - msg.ts) * 1000 + 0.5)
+                        if conn.boot and conn.boot.diagnostics and conn.boot.diagnostics.record_rtt then
+                            conn.boot.diagnostics:record_rtt(conn.rtt_ms)
+                        end
                     else
                         events[#events + 1] = { type = "msg", msg = msg }
                     end
@@ -291,7 +323,8 @@ function M.pump_connected(conn, get_sock, now, events, opts)
     end
 
     local sock = get_sock()
-    if sock and conn.state == "connected" and (conn.last_recv_ts or 0) > 0 and (now - conn.last_recv_ts) >= M.WATCHDOG_SEC then
+    local wd_sec = M.get_watchdog_sec(conn)
+    if sock and conn.state == "connected" and (conn.last_recv_ts or 0) > 0 and (now - conn.last_recv_ts) >= wd_sec then
         if opts.on_watchdog then opts.on_watchdog(now - conn.last_recv_ts) end
         conn.pending_disconnect_reason = nil
         return "watchdog_timeout"

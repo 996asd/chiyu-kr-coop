@@ -4,6 +4,7 @@
 --   1. NEVER uploads silently; strictly triggered by explicit user click.
 --   2. Reuses active Online Relay TCP when connected to a report_ok server (zero match/room disruption).
 --   3. Falls back to an isolated temporary non-blocking net_online socket so Sakura/LAN rooms are NEVER dropped.
+local telemetry = require("kr_mp.diagnostics_telemetry")
 local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 
@@ -73,6 +74,7 @@ function M.get_preview_summary(diag)
         and string.format("文件校验:正常(%d)", tonumber(integ.ok_count) or 0)
         or string.format("文件校验:%s(改%d/缺%d)", tostring(integ.status or "?"), #(integ.modified or {}), #(integ.missing or {}))
     local detail = string.format("v%s · %s · 已自动脱敏(隐藏樱花密钥/用户名/外网IP)", tostring(proto.MOD_VERSION), integ_txt)
+    local hint = telemetry.get_live_player_hint(diag.telemetry, diag.boot, integ)
 
     if not diag.active_match and not diag.last_match and not diag.last_crash and diag.prev_issue_fname then
         return {
@@ -80,6 +82,7 @@ function M.get_preview_summary(diag)
             urgent = true,
             title = "已自动锁定上次崩溃/异常黑匣子：" .. tostring(diag.prev_issue_fname),
             detail = detail,
+            player_hint = hint,
             has_blackbox = true,
         }
     end
@@ -89,6 +92,7 @@ function M.get_preview_summary(diag)
             urgent = true,
             title = "已捕获本次 Lua 崩溃堆栈与完整黑匣子",
             detail = detail,
+            player_hint = hint,
             has_blackbox = (diag.active_match ~= nil or diag.last_match ~= nil),
         }
     end
@@ -102,6 +106,7 @@ function M.get_preview_summary(diag)
                 urgent = true,
                 title = string.format("已锁定同步异常黑匣子 · %s (第 %s 帧 DESYNC)", lname, tostring(m.desync.tick or m.last_tick or 0)),
                 detail = detail,
+                player_hint = hint,
                 has_blackbox = true,
             }
         end
@@ -110,6 +115,7 @@ function M.get_preview_summary(diag)
             urgent = false,
             title = string.format("最近对局黑匣子 · %s (%dP · 第 %d 帧)", lname, tonumber(m.pid) or 1, tonumber(m.last_tick) or 0),
             detail = detail,
+            player_hint = hint,
             has_blackbox = true,
         }
     end
@@ -118,6 +124,7 @@ function M.get_preview_summary(diag)
         urgent = false,
         title = "当前联机大厅运行日志与环境信息（最近 400 行日志）",
         detail = detail,
+        player_hint = hint,
         has_blackbox = false,
     }
 end

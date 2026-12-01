@@ -347,9 +347,21 @@ local function draw_battle_status_row(G, T, font_map, s, x, y, w, is_p1, has_cat
                     x + 16, y + 43, T.gold_bright, w - 106, "left", nil, font_map.tiny_bold)
                 add_btn("mp_export_report", "导出报错", x + w - 88, y + 39, 72, 20, "azure", { tiny = true })
             end
+        elseif show_wait_alert then
+            local wsec = math.max(0, math.floor((tonumber(s.mp_wait_secs) or 0) + 0.5))
+            local wmax = tonumber(s.mp_watchdog_sec) or (s.mp_weak_net and 22 or 12)
+            local wt
+            if wsec >= 2 then
+                wt = s.mp_weak_net
+                    and string.format("弱网缓冲中 (%ds/%ds) · 正在等队友指令", wsec, wmax)
+                    or string.format("网络波动，等待队友 (%ds/%ds)", wsec, wmax)
+            else
+                wt = s.mp_weak_net and "弱网缓冲中，正在等待队友指令..." or "网络波动，正在等待队友指令..."
+            end
+            ui.print_shadow(string.format("%s · 帧 %d", wt, tick),
+                x + 16, y + 43, T.gold_bright, w - 32, "center", nil, font_map.tiny_bold)
         else
-            local wt = show_wait_alert and "网络波动，正在等待队友指令..." or phase_cn
-            ui.print_shadow(string.format("%s · 帧 %d · 校验 #%s", wt, tick, hash_hex),
+            ui.print_shadow(string.format("%s · 帧 %d · 校验 #%s", phase_cn, tick, hash_hex),
                 x + 16, y + 43, T.gold_bright, w - 32, "center", nil, font_map.tiny_bold)
         end
     end
@@ -441,7 +453,11 @@ local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_
     local pill_x = x + w - 15 - pill_w
     G.setColor(22, 12, 5, 225)
     G.rectangle("fill", pill_x, cy + 1, pill_w, 23, 6, 6)
-    G.setColor(is_p1 and 188 or 136, is_p1 and 138 or 94, is_p1 and 62 or 44, 210)
+    if s.mp_weak_net then
+        G.setColor(102, 188, 255, 225)
+    else
+        G.setColor(is_p1 and 188 or 136, is_p1 and 138 or 94, is_p1 and 62 or 44, 210)
+    end
     G.setLineWidth(1.2)
     G.rectangle("line", pill_x, cy + 1, pill_w, 23, 6, 6)
     ui.draw_ping_dot(pill_x + 9, cy + 12.5, rtt, s.mp_phase ~= "DISCONNECTED" and s.mp_phase ~= "WAIT_RECONNECT")

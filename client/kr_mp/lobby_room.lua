@@ -10,19 +10,47 @@ local stage_flow = require("kr_mp.stage_flow")
 
 local M = {}
 
+M.DELAY_TIERS = { 2, 3, 4, 6, 9, 12 }
+
 M.DELAY_LABELS = {
-    [2] = "缓冲:局域网100ms",
-    [3] = "缓冲:低抖150ms",
-    [4] = "缓冲:樱花200ms",
-    [6] = "缓冲:抗抖300ms",
+    [2]  = "缓冲:局域网100ms",
+    [3]  = "缓冲:低抖150ms",
+    [4]  = "缓冲:樱花200ms",
+    [6]  = "缓冲:抗抖300ms",
+    [9]  = "缓冲:校园网500ms",
+    [12] = "缓冲:极限600ms",
 }
 
 function M.normalize_delay_turns(v)
     local n = tonumber(v) or proto.INPUT_DELAY_TURNS
+    if n >= 12 then return 12 end
+    if n >= 9 then return 9 end
     if n >= 6 then return 6 end
     if n >= 4 then return 4 end
     if n >= 3 then return 3 end
     return 2
+end
+
+function M.next_delay_tier(v)
+    local cur = M.normalize_delay_turns(v)
+    for i = 1, #M.DELAY_TIERS do
+        if M.DELAY_TIERS[i] == cur then
+            return M.DELAY_TIERS[(i % #M.DELAY_TIERS) + 1]
+        end
+    end
+    return M.DELAY_TIERS[1]
+end
+
+-- Map lobby delay tier into authoritative match turn cadence (10Hz macro-turns for 500ms/600ms weak-net tiers).
+-- Standard 100ms-300ms tiers remain 100% untouched at 20Hz (turn_ticks = 3).
+function M.resolve_match_timing(room_delay)
+    local d = M.normalize_delay_turns(room_delay)
+    if d >= 12 then
+        return 6, 6, 2 -- 600ms buffer @ 10 pkt/s (extreme weak-net)
+    elseif d >= 9 then
+        return 6, 5, 1 -- 500ms buffer @ 10 pkt/s (campus Wi-Fi packet-saver)
+    end
+    return proto.TURN_TICKS, d, 0
 end
 
 function M.copy_array(t)
@@ -351,7 +379,11 @@ function M.host_start_match(self, is_chain)
     local delay_turns = M.normalize_delay_turns(self.room.input_delay_turns)
     local measured_rtt = (self.transport and self.transport:get_rtt_ms()) or 0
     if not autotest:is_active() then
-        if delay_turns < 6 and measured_rtt >= 110 then
+        if delay_turns < 9 and measured_rtt >= 220 then
+            delay_turns = 9
+            self.room.input_delay_turns = 9
+            self.overlay:show_toast(string.format("检测到极高延迟 (%dms)，已自动启用【校园网500ms·省包】缓冲！", measured_rtt), 3.0)
+        elseif delay_turns < 6 and measured_rtt >= 110 then
             delay_turns = 6
             self.room.input_delay_turns = 6
             self.overlay:show_toast(string.format("检测到较高延迟 (%dms)，已自动启用【抗抖300ms】缓冲！", measured_rtt), 2.8)
@@ -361,6 +393,7 @@ function M.host_start_match(self, is_chain)
             self.overlay:show_toast(string.format("检测到跨网延迟 (%dms)，已自动启用【樱花200ms】防卡顿缓冲！", measured_rtt), 2.8)
         end
     end
+    local turn_ticks, match_delay_turns, weak_net = M.resolve_match_timing(delay_turns)
     local cfg = {
         match_id = match_id,
         level_idx = self.room.level_idx,
@@ -368,8 +401,9 @@ function M.host_start_match(self, is_chain)
         level_difficulty = self.room.level_difficulty or 2,
         seed = seed,
         tick_len = 1 / 60,
-        turn_ticks = proto.TURN_TICKS,
-        input_delay_turns = delay_turns,
+        turn_ticks = turn_ticks,
+        input_delay_turns = match_delay_turns,
+        weak_net = weak_net,
         econ_mode = self.room.econ_mode,
         tower_mode = self.room.tower_mode,
         heroes = { self.room.heroes[1], self.room.heroes[2] },
@@ -383,8 +417,8 @@ function M.host_start_match(self, is_chain)
         slot_snapshot = slot_snap,
     }
 
-    self.boot:log("[LOBBY] Host launching 2P Co-op match (online=%s, chain=%s, level=%d, seed=%d, delay=%d, econ=%s, tower=%s, deck=%d)",
-        tostring(self.transport:is_online()), tostring(is_chain == true), cfg.level_idx, cfg.seed, cfg.input_delay_turns, cfg.econ_mode, cfg.tower_mode, #cfg.towers)
+    self.boot:log("[LOBBY] Host launching 2P Co-op match (online=%s, chain=%s, level=%d, seed=%d, tt=%d, delay=%d, weak=%d, econ=%s, tower=%s, deck=%d)",
+        tostring(self.transport:is_online()), tostring(is_chain == true), cfg.level_idx, cfg.seed, cfg.turn_ticks, cfg.input_delay_turns, cfg.weak_net or 0, cfg.econ_mode, cfg.tower_mode, #cfg.towers)
     local sent_ok = self.transport:send({ t = "START_MATCH", cfg = cfg, direct_chain = (is_chain == true) })
     if not sent_ok then
         self.overlay:show_toast("发送开局指令失败：网络连接已断开！请等待重连或退出重开房间。", 4.0)

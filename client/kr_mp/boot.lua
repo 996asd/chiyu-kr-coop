@@ -308,6 +308,11 @@ function boot:wrap_love_callbacks()
 end
 
 function boot:on_update(dt)
+    if self.diagnostics and dt and dt > 0.08
+        and self.lockstep and self.lockstep:is_running()
+        and not (game and game.store and game.store.paused) then
+        self.diagnostics:record_local_stall(dt, (game and game.store and game.store.tick) or 0)
+    end
     if self.hooks and self.hooks.on_update then
         self.hooks:on_update(dt)
     end
@@ -347,6 +352,8 @@ function boot:on_update(dt)
         mp_g2 = self.coop and self.coop:get_player_gold(2) or 0,
         mp_rtt = self.transport and self.transport:get_rtt_ms() or 0,
         mp_delay_ms = self.lockstep and math.floor((self.lockstep.input_delay_turns or 2) * (self.lockstep.turn_ticks or 3) * (1000 / 60) + 0.5) or 100,
+        mp_weak_net = (self.lockstep and self.lockstep.is_weak_net and self.lockstep:is_weak_net()) or false,
+        mp_watchdog_sec = (self.lockstep and self.lockstep.is_weak_net and self.lockstep:is_weak_net()) and 22 or 12,
         mp_phase = self.lockstep and self.lockstep.phase or "IDLE",
         mp_reconnect_remain = self.lockstep and self.lockstep.get_reconnect_remaining and self.lockstep:get_reconnect_remaining() or 0,
         mp_direct_reconnect = self.lockstep and self.lockstep.direct_reconnect == true or false,

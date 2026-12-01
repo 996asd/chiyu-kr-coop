@@ -9,6 +9,7 @@ local proto = require("kr_mp.proto")
 local win_util = require("kr_mp.win_util")
 local catalog = require("kr_mp.catalog")
 local cloud = require("kr_mp.diagnostics_cloud")
+local telemetry = require("kr_mp.diagnostics_telemetry")
 
 local REPORT_FORMAT = "kr-mp-report-v1"
 local REPORTS_DIR_NAME = "kr_mp_reports"
@@ -34,6 +35,7 @@ local diagnostics = {
     last_export_path = nil,
     _manifest_cache = nil,
     _user_profile_cache = nil,
+    telemetry = telemetry.new_state(),
     upload = cloud.new_state(),
 }
 
@@ -224,6 +226,7 @@ function diagnostics:init(boot, overlay)
     self.has_unread_issue = false
     self.last_export_path = nil
     self._manifest_cache = nil
+    self.telemetry = telemetry.new_state()
     self:_reset_upload_state()
 
     -- Detect if previous run ended with an auto-saved crash or desync report so restarting doesn't lose it
@@ -248,7 +251,40 @@ function diagnostics:record_log(line)
     ring_push(self.log_ring, line)
 end
 
+function diagnostics:record_rtt(rtt_ms)
+    telemetry.record_rtt(self.telemetry, rtt_ms)
+end
+
+function diagnostics:begin_net_stall(now_ts, tick)
+    telemetry.begin_net_stall(self.telemetry, now_ts, tick)
+end
+
+function diagnostics:end_net_stall(now_ts, tick)
+    local dur_ms = telemetry.end_net_stall(self.telemetry, now_ts, tick)
+    if dur_ms >= 500 then
+        telemetry.add_breadcrumb(self.telemetry, "net", string.format("net_stall %dms", dur_ms), tick)
+    end
+    return dur_ms
+end
+
+function diagnostics:record_local_stall(dt_sec, tick)
+    telemetry.record_local_stall(self.telemetry, dt_sec, tick)
+end
+
+function diagnostics:record_disconnect(raw_reason, opts)
+    return telemetry.record_disconnect(self.telemetry, raw_reason, opts)
+end
+
+function diagnostics:add_breadcrumb(cat, msg, tick)
+    telemetry.add_breadcrumb(self.telemetry, cat, msg, tick)
+end
+
+function diagnostics:get_live_player_hint()
+    return telemetry.get_live_player_hint(self.telemetry, self.boot, self:check_manifest(false))
+end
+
 function diagnostics:on_match_start(local_pid, cfg, is_reconnect, net_mode)
+    telemetry.reset_match_metrics(self.telemetry)
     self.active_match = {
         started_at = os.date("%Y-%m-%d %H:%M:%S"),
         pid = tonumber(local_pid) or 1,
@@ -265,6 +301,15 @@ function diagnostics:on_match_start(local_pid, cfg, is_reconnect, net_mode)
         target_turn = 0,
         auto_report_fname = nil,
     }
+    local lvl = tonumber(cfg and cfg.level_idx) or 0
+    local h1 = (cfg and cfg.heroes and cfg.heroes[1]) or 0
+    local h2 = (cfg and cfg.heroes and cfg.heroes[2]) or 0
+    telemetry.add_breadcrumb(self.telemetry, "flow",
+        string.format("match_start P%d L%d mode=%s rc=%s heroes=(%s,%s) delay=%dx%d",
+            self.active_match.pid, lvl, self.active_match.net_mode, tostring(is_reconnect == true),
+            tostring(h1), tostring(h2),
+            tonumber(cfg and cfg.input_delay_turns) or proto.INPUT_DELAY_TURNS,
+            tonumber(cfg and cfg.turn_ticks) or proto.TURN_TICKS), 0)
 end
 
 function diagnostics:mark_reconnect(is_reconnect)
@@ -297,6 +342,9 @@ function diagnostics:on_hash_checkpoint(snap, formatted_line)
     if type(snap) == "table" then
         m.last_tick = tonumber(snap.tick) or m.last_tick
         m.last_hash = tostring(snap.hash or m.last_hash)
+        if type(snap.sub) == "table" then
+            telemetry.record_sub_hash(self.telemetry, m.last_tick, m.last_hash, snap.sub)
+        end
     end
     if type(formatted_line) == "string" and #formatted_line > 0 then
         ring_push(m.recent_hashes, formatted_line)
@@ -338,13 +386,21 @@ function diagnostics:on_match_end(phase, lockstep_ref)
     if not m then return end
     m.ended_at = os.date("%Y-%m-%d %H:%M:%S")
     m.end_phase = tostring(phase or "ENDED")
+    local now_t = (love and love.timer and love.timer.getTime and love.timer.getTime()) or os.clock()
     if lockstep_ref then
         m.sync_ok_count = tonumber(lockstep_ref.sync_ok_count) or m.sync_ok_count
         m.turns, m.target_turn = extract_sorted_turns(lockstep_ref)
         m.hot_resumes = tonumber(lockstep_ref.hot_resume_count) or 0
         m.cold_reconnects = tonumber(lockstep_ref.cold_reconnect_count) or 0
         m.delay_turns = tonumber(lockstep_ref.input_delay_turns) or 2
+        m.turn_ticks = tonumber(lockstep_ref.turn_ticks) or proto.TURN_TICKS
     end
+    m.rtt_stats = telemetry.export_rtt_stats(self.telemetry)
+    m.stalls = telemetry.export_stalls(self.telemetry, now_t)
+    m.runtime_snapshot = telemetry.capture_runtime_snapshot(self.boot)
+    telemetry.add_breadcrumb(self.telemetry, "flow",
+        string.format("match_end phase=%s tick=%d sync_ok=%d", m.end_phase, m.last_tick or 0, m.sync_ok_count or 0),
+        m.last_tick or 0)
     self.last_match = m
     self.active_match = nil
 end
@@ -352,6 +408,7 @@ end
 function diagnostics:on_desync(info, lockstep_ref)
     local m = self.active_match or self.last_match
     if not m then return nil end
+    local first_desync = (m.desync == nil)
     local d = m.desync or {}
     if type(info) == "table" then
         if info.tick then d.tick = tonumber(info.tick) or d.tick end
@@ -361,10 +418,22 @@ function diagnostics:on_desync(info, lockstep_ref)
         if info.remote_snap and info.remote_snap ~= "" then d.remote_snap = tostring(info.remote_snap) end
         if info.local_ents and info.local_ents ~= "" then d.local_ents = tostring(info.local_ents) end
         if info.remote_ents and info.remote_ents ~= "" then d.remote_ents = tostring(info.remote_ents) end
+        if type(info.local_sub) == "table" then d.local_sub = deep_copy(info.local_sub) end
+        if type(info.remote_sub) == "table" then d.remote_sub = deep_copy(info.remote_sub) end
         if info.detected_by and not d.detected_by then d.detected_by = tostring(info.detected_by) end
+    end
+    if not d.sub_history then
+        local hist = telemetry.export_sub_history(self.telemetry)
+        if #hist > 0 then d.sub_history = hist end
     end
     m.desync = d
     self.has_unread_issue = true
+    if first_desync then
+        telemetry.add_breadcrumb(self.telemetry, "sync",
+            string.format("DESYNC by=%s loc=%s rem=%s", tostring(d.detected_by or "?"),
+                tostring(d.local_hash or "?"), tostring(d.remote_hash or "?")),
+            tonumber(d.tick) or m.last_tick or 0)
+    end
 
     if not m.auto_report_fname then
         local lvl = tonumber(m.cfg and m.cfg.level_idx) or 0
@@ -477,6 +546,13 @@ function diagnostics:build_report(reason, extra)
         safe_logs[i] = diagnostics.sanitize_text(raw_logs[i], secrets)
     end
 
+    local m = self.active_match or self.last_match
+    local use_frozen_m = (m ~= nil and m ~= self.active_match)
+    local now_t = (love and love.timer and love.timer.getTime and love.timer.getTime()) or os.clock()
+    local turn_ticks = (use_frozen_m and m.turn_ticks) or (ls and ls.turn_ticks) or proto.TURN_TICKS
+    local delay_turns = (use_frozen_m and m.delay_turns) or (ls and ls.input_delay_turns) or proto.INPUT_DELAY_TURNS
+    local delay_ms = math.floor(delay_turns * turn_ticks * (1000 / 60) + 0.5)
+
     local report = {
         format = REPORT_FORMAT,
         created_at = os.date("%Y-%m-%d %H:%M:%S"),
@@ -496,12 +572,19 @@ function diagnostics:build_report(reason, extra)
         network = {
             mode = (tr and tr:is_online()) and "online" or ((b and b.lobby and b.lobby.net_tab) or "lan"),
             rtt_ms = (tr and tr.get_rtt_ms and tr:get_rtt_ms()) or 0,
-            delay_turns = (ls and ls.input_delay_turns) or 2,
-            hot_resumes = (ls and ls.hot_resume_count) or 0,
-            cold_reconnects = (ls and ls.cold_reconnect_count) or 0,
+            turn_ticks = turn_ticks,
+            delay_turns = delay_turns,
+            delay_ms = delay_ms,
+            hot_resumes = (use_frozen_m and m.hot_resumes) or (ls and ls.hot_resume_count) or 0,
+            cold_reconnects = (use_frozen_m and m.cold_reconnects) or (ls and ls.cold_reconnect_count) or 0,
             peer_mod_ver = (b and b.lobby and b.lobby.peer_mod_ver) or nil,
             peer_os = (b and b.lobby and b.lobby.peer_os) or nil,
+            rtt_stats = (use_frozen_m and m.rtt_stats) or telemetry.export_rtt_stats(self.telemetry),
+            stalls = (use_frozen_m and m.stalls) or telemetry.export_stalls(self.telemetry, now_t),
+            disconnects = telemetry.export_disconnects(self.telemetry, diagnostics.sanitize_text, secrets),
         },
+        breadcrumbs = telemetry.export_breadcrumbs(self.telemetry, diagnostics.sanitize_text, secrets),
+        runtime_snapshot = (use_frozen_m and m.runtime_snapshot) or telemetry.capture_runtime_snapshot(b),
         logs = safe_logs,
     }
 
@@ -512,7 +595,6 @@ function diagnostics:build_report(reason, extra)
         }
     end
 
-    local m = self.active_match or self.last_match
     if m then
         local cfg = m.cfg or {}
         local lvl = tonumber(cfg.level_idx) or 0
@@ -562,6 +644,8 @@ function diagnostics:build_report(reason, extra)
         end
     end
 
+    -- Top-level "_summary" sorts BEFORE "blackbox" in proto.encode(), placing triage data at byte 0!
+    report._summary = telemetry.build_summary(report)
     return report
 end
 
@@ -587,6 +671,15 @@ function diagnostics:build_clipboard_summary(report, saved_path)
         lines[#lines + 1] = string.format("队友环境：v%s (%s)",
             tostring(net.peer_mod_ver or "?"), tostring(net.peer_os or "?"))
     end
+    local sum = report._summary
+    if type(sum) == "table" then
+        local tag_str = (type(sum.tags) == "table" and #sum.tags > 0) and table.concat(sum.tags, ",") or "NONE"
+        lines[#lines + 1] = string.format("自动归因：%s [%s] | %s",
+            tostring(sum.fingerprint or "?"), tag_str, tostring(sum.net_brief or ""))
+        if sum.player_hint then
+            lines[#lines + 1] = "自检提示：" .. tostring(sum.player_hint)
+        end
+    end
     if m then
         lines[#lines + 1] = string.format("对局：%dP | 关卡 %s | 难度 %d | 英雄 %s & %s | 帧 %d (校验√%d)",
             tonumber(m.pid) or 1, tostring(m.level_name), tonumber(m.difficulty) or 2,
@@ -595,8 +688,9 @@ function diagnostics:build_clipboard_summary(report, saved_path)
             tonumber(m.last_tick) or 0, tonumber(m.sync_ok_count) or 0)
         if m.desync then
             local d = m.desync
-            lines[#lines + 1] = string.format("DESYNC @ 第 %s 帧 | local=%s remote=%s",
-                tostring(d.tick or "?"), tostring(d.local_hash or "?"), tostring(d.remote_hash or "?"))
+            local sub_note = (sum and sum.desync_first_sub) and (" | 首分叉子系统=" .. tostring(sum.desync_first_sub)) or ""
+            lines[#lines + 1] = string.format("DESYNC @ 第 %s 帧 | local=%s remote=%s%s",
+                tostring(d.tick or "?"), tostring(d.local_hash or "?"), tostring(d.remote_hash or "?"), sub_note)
             if d.local_snap then lines[#lines + 1] = "LOCAL  SNAP: " .. d.local_snap end
             if d.remote_snap then lines[#lines + 1] = "REMOTE SNAP: " .. d.remote_snap end
             if d.local_ents then lines[#lines + 1] = "LOCAL  ENTS: " .. d.local_ents end

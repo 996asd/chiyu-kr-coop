@@ -674,7 +674,7 @@ end
 
 function HANDLERS.SYNC_DELAY(ctx, cmd)
     if ctx.cmds.lockstep and ctx.cmds.lockstep:is_active() then
-        ctx.cmds.lockstep:on_sync_delay_exec(cmd.delay, ctx.pid)
+        ctx.cmds.lockstep:on_sync_delay_exec(cmd.delay, ctx.pid, cmd.auto == true)
     end
 end
 

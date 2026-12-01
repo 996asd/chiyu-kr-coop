@@ -561,7 +561,12 @@ function coop:on_before_entity_inserted(e, st)
     local pid = resolve_player_hero_seat(self, e, st)
     if not pid then return end
     e._mp_owner = pid
-    hero_skills.apply_to_hero_entity(e, pid, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[pid])
+    local applied = hero_skills.apply_to_hero_entity(e, pid, self.cfg.hero_skills, self.cfg.heroes and self.cfg.heroes[pid])
+    if applied and self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+        self.boot.diagnostics:add_breadcrumb("skill",
+            string.format("pre_insert P%d %s skills_applied", pid, tostring(e.template_name)),
+            (st and st.tick) or 0)
+    end
 end
 
 function coop:on_entity_inserted(e, st)
@@ -581,6 +586,11 @@ function coop:on_entity_inserted(e, st)
         self.hero_ids[pid] = e.id
         e._mp_owner = pid
         self:log("Registered P%d Hero: id=%d tpl=%s", pid, e.id, tostring(e.template_name))
+        if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+            self.boot.diagnostics:add_breadcrumb("hero",
+                string.format("spawn P%d #%d %s lv=%d", pid, e.id, tostring(e.template_name), tonumber(e.hero.level) or 0),
+                (st and st.tick) or 0)
+        end
     else
         e._mp_owner = pid
     end
