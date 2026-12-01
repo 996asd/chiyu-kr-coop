@@ -66,11 +66,14 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
 
     ui.draw_pill(cx + 14, y + 11, 172, 20, "方式一 · 云端上传 (推荐)",
         { 38, 128, 62, 245 }, { 24, 82, 38, 255 }, { 248, 255, 244, 255 }, fm.tiny_bold)
-    if active_ok then
+    if active_ok and not u.custom_target then
         ui.draw_pill(cx + left_w - 154, y + 11, 140, 20, "已连公网服 · 秒传 √",
             { 34, 108, 158, 240 }, { 22, 68, 104, 255 }, { 242, 250, 255, 255 }, fm.tiny_bold)
+    elseif not u.custom_target then
+        ui.draw_pill(cx + left_w - 166, y + 11, 152, 20, "官方云直传 · 免配置 √",
+            { 34, 108, 158, 240 }, { 22, 68, 104, 255 }, { 242, 250, 255, 255 }, fm.tiny_bold)
     else
-        ui.draw_pill(cx + left_w - 154, y + 11, 140, 20, "临时短连 · 不掉房",
+        ui.draw_pill(cx + left_w - 154, y + 11, 140, 20, "自定义通道 · 不掉房",
             { 96, 68, 36, 225 }, { 148, 112, 60, 210 }, T.gold_bright, fm.tiny_bold)
     end
 
@@ -100,9 +103,9 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
     })
     add_btn("paste_report_note", "粘贴", cx + 14 + note_w + 6, y + 111, 56, 26, "wood", { tiny = true })
 
-    -- Target Relay Server Row (symmetric height whether active_ok or custom input!)
+    -- Target Channel Row (symmetric height: zero-config built-in EdgeOne cloud by default!)
     local srv_y = y + 144
-    if active_ok then
+    if active_ok and not u.custom_target then
         local cur_srv = mask_addr_if_needed(lobby, lobby.transport:get_server_addr() or "")
         ui.draw_parchment_card(cx + 14, srv_y + 2, left_w - 28, 42, {
             top = { 230, 246, 232, 245 }, bot = { 216, 236, 218, 245 },
@@ -114,19 +117,32 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
             cx + 102, srv_y + 8, { 26, 98, 42, 255 }, fm.tiny_bold)
         ui.text("无需另填地址，点下方绿按钮立刻安全上传生成反馈码。",
             cx + 22, srv_y + 26, T.ink_sub, fm.tiny, left_w - 44, "left")
+    elseif not u.custom_target then
+        ui.draw_parchment_card(cx + 14, srv_y + 2, left_w - 28, 42, {
+            top = { 230, 246, 232, 245 }, bot = { 216, 236, 218, 245 },
+            border = { 54, 134, 70, 215 }, border_w = 1.4, radius = 7,
+        })
+        ui.draw_pill(cx + 22, srv_y + 7, 78, 17, "官方云就绪 √",
+            { 38, 128, 62, 240 }, { 24, 82, 38, 255 }, { 248, 255, 244, 255 }, fm.tiny_bold)
+        ui.text("免填地址 · 樱花/局域网/安卓通用",
+            cx + 106, srv_y + 8, { 26, 98, 42, 255 }, fm.tiny_bold)
+        ui.text("点下方按钮秒传生成 #R-XXXX（国内免翻墙，绝不掉当前房）",
+            cx + 22, srv_y + 26, T.ink_sub, fm.tiny, left_w - 102, "left")
+        add_btn("report_toggle_custom", "自定义", cx + left_w - 74, srv_y + 11, 52, 24, "wood", { tiny = true })
     else
-        ui.text("目标公网中继服（默认自动带入公网页地址）：", cx + 14, srv_y, T.ink_muted, fm.tiny)
+        ui.text("自定义上传目标（支持 https:// 接口或 群服IP:17780）：", cx + 14, srv_y, T.ink_muted, fm.tiny)
         local srv_focused = (lobby.focused_field == "report_server")
         local srv_raw = ui.utf8_sanitize(u.server_addr or "")
         local srv_empty = (#srv_raw == 0)
-        local srv_shown = srv_empty and "填公网服地址 (如 群服IP:17780)"
+        local srv_shown = srv_empty and "留空则使用官方免翻墙云端"
             or (srv_focused and srv_raw or mask_addr_if_needed(lobby, srv_raw))
-        if not srv_empty and #srv_shown > 34 then srv_shown = ui.utf8_trunc_tail(srv_shown, 30, "...") end
-        local srv_w = left_w - 28 - 62
+        if not srv_empty and #srv_shown > 28 then srv_shown = ui.utf8_trunc_tail(srv_shown, 24, "...") end
+        local srv_w = left_w - 28 - 118
         add_btn("report_server_box", srv_shown .. (srv_focused and "|" or ""), cx + 14, srv_y + 17, srv_w, 26, "input", {
             small = true, placeholder = srv_empty and (not srv_focused), focused = srv_focused,
         })
-        add_btn("paste_report_server", "粘贴", cx + 14 + srv_w + 6, srv_y + 17, 56, 26, "wood", { tiny = true })
+        add_btn("paste_report_server", "粘贴", cx + 14 + srv_w + 5, srv_y + 17, 50, 26, "wood", { tiny = true })
+        add_btn("report_toggle_custom", "官方云", cx + 14 + srv_w + 60, srv_y + 17, 58, 26, "azure", { tiny = true })
     end
 
     -- Status / Royal Ticket Plaque (y + 195 .. y + 269, height 74)
@@ -164,7 +180,7 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
             })
             ui.text(ellipsize_px(fm.tiny_bold, "上传未成功：" .. tostring(u.err), box_w - 20),
                 box_x + 10, box_y + 11, { 164, 34, 28, 255 }, fm.tiny_bold)
-            ui.text("若当前没开公网服，直接点右侧「一键本地导出 (.json)」也能同样精准复现！",
+            ui.text("若当前网络受限暂不可达，点右侧「一键本地导出 (.json)」也能同样精准复现！",
                 box_x + 10, box_y + 34, T.ink_sub, fm.tiny, box_w - 20, "left")
         else
             ui.draw_parchment_card(box_x, box_y, box_w, box_h, {
@@ -318,7 +334,19 @@ end
 function H.report_cloud_upload(lobby)
     local diag = lobby.boot and lobby.boot.diagnostics
     if diag then
-        diag:start_cloud_upload(lobby, diag.upload and diag.upload.server_addr, diag.upload and diag.upload.note, "lobby_modal")
+        local u = diag.upload
+        local override = (u and u.custom_target) and u.server_addr or nil
+        diag:start_cloud_upload(lobby, override, u and u.note, "lobby_modal")
+    end
+end
+function H.report_toggle_custom(lobby)
+    local diag = lobby.boot and lobby.boot.diagnostics
+    local u = diag and diag.upload
+    if not u then return end
+    u.custom_target = not u.custom_target
+    if not u.custom_target then
+        u.server_addr = ""
+        if lobby.focused_field == "report_server" then lobby:set_focus(nil) end
     end
 end
 function H.report_copy_ticket(lobby)

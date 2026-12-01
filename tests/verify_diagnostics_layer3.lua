@@ -105,8 +105,9 @@ local mock_lobby = {
 }
 
 local ok_old, err_old = diagnostics:start_cloud_upload(mock_lobby, nil, "测试", "test")
-check(ok_old == false and err_old == "unsupported_server", "old server report_ok=false rejected cleanly")
-check(diagnostics.upload.state == "error", "upload state becomes error on unsupported server")
+check(ok_old == false and diagnostics.upload.via == "https" and err_old == "no_thread",
+    "old server report_ok=false bypasses relay and attempts built-in HTTPS fallback")
+check(diagnostics.upload.state == "error", "upload state becomes error when love.thread is absent in headless mock")
 check(#sent_packets == 0, "no BUG_REPORT sent to unsupported server")
 
 -- 4. Path A: Active Online Socket Reuse — New Server (report_ok=true) sends BUG_REPORT & handles BUG_REPORT_OK

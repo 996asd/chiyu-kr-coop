@@ -492,4 +492,120 @@ local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
 end
 ]===]
 
+-- Embeddable WinINet HTTPS/HTTP POST snippet for standalone love.thread workers (e.g. diagnostics_cloud.lua)
+-- Supports native TLS, JSON request body, real HTTP status code + error body, and PRECONFIG -> DIRECT fallback.
+M.WININET_THREAD_POST_SRC = [===[
+local function kr_parse_http_url(url)
+    if type(url) ~= "string" then return nil end
+    local scheme, rest = url:match("^(https?)://(.+)$")
+    if not scheme or not rest then return nil end
+    local hostport, path = rest:match("^([^/]+)(/.*)$")
+    if not hostport then
+        hostport, path = rest, "/"
+    end
+    local host, port_str = hostport:match("^([^:]+):(%d+)$")
+    local port
+    if host and port_str then
+        port = tonumber(port_str)
+    else
+        host = hostport
+        port = (scheme == "https") and 443 or 80
+    end
+    if not host or #host == 0 or not port or port <= 0 or port > 65535 then return nil end
+    return scheme, host, port, path
+end
+
+local function kr_wininet_post_once(wininet, access_type, url, body_str, content_type, user_agent, timeout_ms)
+    local ffi = require("ffi")
+    local bit = require("bit")
+    local scheme, host, port, path = kr_parse_http_url(url)
+    if not scheme then return nil, "invalid_url", 0 end
+
+    local hNet = wininet.InternetOpenA(user_agent or "KR-MP-Diag/2.5", tonumber(access_type) or 0, nil, nil, 0)
+    if hNet == nil then return nil, "wininet_open_fail", 0 end
+    local to = ffi.new("uint32_t[1]", tonumber(timeout_ms) or 12000)
+    pcall(wininet.InternetSetOptionA, hNet, 2, to, 4) -- CONNECT_TIMEOUT
+    pcall(wininet.InternetSetOptionA, hNet, 5, to, 4) -- SEND_TIMEOUT
+    pcall(wininet.InternetSetOptionA, hNet, 6, to, 4) -- RECEIVE_TIMEOUT
+
+    local hConn = wininet.InternetConnectA(hNet, host, port, nil, nil, 3, 0, 0) -- INTERNET_SERVICE_HTTP = 3
+    if hConn == nil then
+        wininet.InternetCloseHandle(hNet)
+        return nil, "wininet_connect_fail", 0
+    end
+
+    local flags = bit.bor(0x80000000, 0x04000000, 0x00000100, 0x00080000) -- RELOAD | NO_CACHE_WRITE | PRAGMA_NOCACHE | NO_COOKIES
+    if scheme == "https" then
+        flags = bit.bor(flags, 0x00800000) -- INTERNET_FLAG_SECURE
+    end
+    local hReq = wininet.HttpOpenRequestA(hConn, "POST", path, nil, nil, nil, flags, 0)
+    if hReq == nil then
+        wininet.InternetCloseHandle(hConn)
+        wininet.InternetCloseHandle(hNet)
+        return nil, "wininet_openreq_fail", 0
+    end
+
+    local hdrs = "Content-Type: " .. tostring(content_type or "application/json; charset=UTF-8") .. "\r\nAccept: application/json\r\n"
+    local payload = tostring(body_str or "")
+    local payload_ptr = (#payload > 0) and ffi.cast("void*", payload) or nil
+    local sent = wininet.HttpSendRequestA(hReq, hdrs, #hdrs, payload_ptr, #payload)
+    if sent == 0 then
+        wininet.InternetCloseHandle(hReq)
+        wininet.InternetCloseHandle(hConn)
+        wininet.InternetCloseHandle(hNet)
+        return nil, "wininet_send_fail", 0
+    end
+
+    local status = 0
+    local code_buf = ffi.new("uint32_t[1]", 0)
+    local code_len = ffi.new("uint32_t[1]", 4)
+    if wininet.HttpQueryInfoA(hReq, 0x20000013, code_buf, code_len, nil) ~= 0 then
+        status = tonumber(code_buf[0]) or 0
+    end
+
+    local chunks, total = {}, 0
+    local buf = ffi.new("uint8_t[8192]")
+    local bytes_read = ffi.new("uint32_t[1]")
+    while total < 131072 do
+        bytes_read[0] = 0
+        local r = wininet.InternetReadFile(hReq, buf, 8192, bytes_read)
+        local n = tonumber(bytes_read[0]) or 0
+        if r == 0 or n <= 0 then break end
+        chunks[#chunks + 1] = ffi.string(buf, n)
+        total = total + n
+    end
+    wininet.InternetCloseHandle(hReq)
+    wininet.InternetCloseHandle(hConn)
+    wininet.InternetCloseHandle(hNet)
+    return table.concat(chunks), "wininet", status
+end
+
+local function kr_wininet_post(url, body_str, content_type, user_agent, timeout_ms)
+    local ok_ffi, ffi = pcall(require, "ffi")
+    if not ok_ffi or not ffi or ffi.os ~= "Windows" then return nil, "non_windows", 0 end
+    local ok_bit = pcall(require, "bit")
+    if not ok_bit then return nil, "no_bit", 0 end
+    pcall(ffi.cdef, [=[
+        void* InternetOpenA(const char* lpszAgent, uint32_t dwAccessType, const char* lpszProxy, const char* lpszProxyBypass, uint32_t dwFlags);
+        void* InternetConnectA(void* hInternet, const char* lpszServerName, uint16_t nServerPort, const char* lpszUserName, const char* lpszPassword, uint32_t dwService, uint32_t dwFlags, uintptr_t dwContext);
+        void* HttpOpenRequestA(void* hConnect, const char* lpszVerb, const char* lpszObjectName, const char* lpszVersion, const char* lpszReferer, const char** lplpszAcceptTypes, uint32_t dwFlags, uintptr_t dwContext);
+        int32_t HttpSendRequestA(void* hRequest, const char* lpszHeaders, uint32_t dwHeadersLength, void* lpOptional, uint32_t dwOptionalLength);
+        int32_t HttpQueryInfoA(void* hRequest, uint32_t dwInfoLevel, void* lpBuffer, uint32_t* lpdwBufferLength, uint32_t* lpdwIndex);
+        int32_t InternetReadFile(void* hFile, void* lpBuffer, uint32_t dwNumberOfBytesToRead, uint32_t* lpdwNumberOfBytesRead);
+        int32_t InternetCloseHandle(void* hInternet);
+        int32_t InternetSetOptionA(void* hInternet, uint32_t dwOption, void* lpBuffer, uint32_t dwBufferLength);
+    ]=])
+    local ok_lib, wininet = pcall(ffi.load, "wininet")
+    if not ok_lib or not wininet then return nil, "wininet_load_fail", 0 end
+    local body, tag, status = kr_wininet_post_once(wininet, 0, url, body_str, content_type, user_agent, timeout_ms)
+    if not body and (tag == "wininet_connect_fail" or tag == "wininet_send_fail") then
+        local b2, t2, s2 = kr_wininet_post_once(wininet, 1, url, body_str, content_type, user_agent, timeout_ms)
+        if b2 or (s2 and s2 ~= 0) then
+            return b2, (t2 == "wininet") and "wininet_direct" or t2, s2
+        end
+    end
+    return body, tag, status
+end
+]===]
+
 return M

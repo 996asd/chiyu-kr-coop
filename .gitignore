@@ -23,6 +23,7 @@ server/kr-mp-server-linux-amd64
 *.jks
 *.keystore
 .android_tools/
+cloud_report/node_modules/
 
 # OS & editor files
 .DS_Store

@@ -408,16 +408,25 @@ local FIELD_SPECS = {
         end,
     },
     report_server = {
-        max_len = 80,
-        char_pat = "^[%d%.:a-zA-Z%-]$",
+        max_len = 160,
+        char_pat = "^[%d%.:a-zA-Z%-/_]$",
         get = function(lobby) local u = get_diag_upload(lobby); return (u and u.server_addr) or "" end,
         set = function(lobby, v) local u = get_diag_upload(lobby); if u then u.server_addr = v end end,
         paste = function(lobby, clip)
-            local clean = proto.sanitize_addr(clip):sub(1, 80)
+            local raw = tostring(clip or ""):gsub("[\r\n]+", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            local clean
+            if raw:match("^https?://") then
+                clean = raw:sub(1, 160)
+            else
+                clean = proto.sanitize_addr(raw):sub(1, 80)
+            end
             if #clean == 0 then return false end
             local u = get_diag_upload(lobby)
-            if u then u.server_addr = clean end
-            lobby.overlay:show_toast("已粘贴中继服地址：" .. clean, 2.5)
+            if u then
+                u.custom_target = true
+                u.server_addr = clean
+            end
+            lobby.overlay:show_toast("已粘贴报错上传目标：" .. clean, 2.5)
             return true
         end,
     },

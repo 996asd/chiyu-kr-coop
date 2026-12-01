@@ -1,7 +1,8 @@
 ﻿param(
     [Parameter(Position = 0)]
     [string]$Code = "",
-    [string]$ServerHttp = "http://127.0.0.1:17781",
+    [string]$ServerHttp = "",
+    [switch]$Local,
     [string]$ReportsDir = "",
     [string]$AdminToken = "",
     [int]$Limit = 20,
@@ -16,6 +17,22 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $FetchedDir = Join-Path $RepoRoot "logs\fetched_reports"
 New-Item -ItemType Directory -Force -Path $FetchedDir | Out-Null
+
+# Default cloud report backend (EdgeOne Pages) with -Local fallback to 127.0.0.1:17781
+if (-not $ServerHttp) {
+    if ($Local) {
+        $ServerHttp = "http://127.0.0.1:17781"
+    } else {
+        $envUrl = $env:KR_MP_REPORT_URL
+        if (-not $envUrl) { $envUrl = [Environment]::GetEnvironmentVariable("KR_MP_REPORT_URL", "User") }
+        $ServerHttp = if ($envUrl) { $envUrl } else { "https://kr-mp-report-eixhrorj.edgeone.dev" }
+    }
+}
+
+if (-not $AdminToken) {
+    $AdminToken = $env:KR_MP_REPORT_TOKEN
+    if (-not $AdminToken) { $AdminToken = [Environment]::GetEnvironmentVariable("KR_MP_REPORT_TOKEN", "User") }
+}
 
 function Get-HttpHeaders {
     $h = @{}
@@ -48,7 +65,7 @@ function Get-JsonListItems($val) {
     if ($val -is [System.Array]) { return $val }
     if ($val -is [string]) { return @($val) }
     # Lua proto.encode({}) emits "{}" which ConvertFrom-Json parses as an empty PSCustomObject
-    if ($val.PSObject.Properties.Count -eq 0) { return @() }
+    if (@($val.PSObject.Properties).Count -eq 0) { return @() }
     return @($val)
 }
 
@@ -85,8 +102,9 @@ function Show-ReportSummary([object]$doc, [string]$savedPath) {
         Write-Host "  完整性   : $($doc.integrity.status) (正常 $($doc.integrity.ok_count), 改动 $mCnt, 缺失 $missCnt)" -ForegroundColor $col
         if ($mCnt -gt 0) { Write-Host "    改动文件: $($modItems -join ', ')" -ForegroundColor Magenta }
     }
-    if ($doc.user_note) {
-        Write-Host "  玩家备注 : $($doc.user_note)" -ForegroundColor Yellow
+    $noteVal = if ($doc.ticket -and $doc.ticket.note) { $doc.ticket.note } elseif ($doc.note) { $doc.note } else { $doc.user_note }
+    if ($noteVal) {
+        Write-Host "  玩家备注 : $noteVal" -ForegroundColor Yellow
     }
     Write-Host "  触发原因 : $($doc.reason) | 创建时间: $($doc.created_at)" -ForegroundColor White
 
@@ -134,8 +152,8 @@ if (-not $Code) {
     if ($ServerHttp) {
         try {
             $url = "$($ServerHttp.TrimEnd('/'))/reports?limit=$Limit"
-            $resp = Invoke-RestMethod -Uri $url -Headers (Get-HttpHeaders) -TimeoutSec 5
-            Write-Host "=== 公网中继服报错工单列表 ($url · 共 $($resp.count) 份) ===" -ForegroundColor Cyan
+            $resp = Invoke-RestMethod -Uri $url -Headers (Get-HttpHeaders) -TimeoutSec 10
+            Write-Host "=== 云端报错工单列表 ($url · 共 $($resp.count) 份) ===" -ForegroundColor Cyan
             if (-not $resp.reports -or $resp.reports.Count -eq 0) {
                 Write-Host "  (暂无报错工单)" -ForegroundColor Gray
             } else {
@@ -143,10 +161,12 @@ if (-not $Code) {
                     $flags = @()
                     if ($r.has_crash) { $flags += "CRASH" }
                     if ($r.desync_tick -gt 0) { $flags += "DESYNC@$($r.desync_tick)" }
+                    if ($r.desync_first_sub) { $flags += "sub=$($r.desync_first_sub)" }
                     if ($flags.Count -eq 0) { $flags += $r.reason }
                     $lvlStr = if ($r.level_idx -gt 0) { "L$($r.level_idx) $($r.level_name)" } else { "大厅" }
+                    $fpStr = if ($r.fingerprint) { " [$($r.fingerprint)]" } else { "" }
                     $noteStr = if ($r.note) { " | 备注: $($r.note)" } else { "" }
-                    Write-Host ("  #{0}  [{1}]  v{2}  {3}  ({4:N1} KB)  {5}{6}" -f $r.code, ($flags -join ","), $r.mod_ver, $lvlStr, ($r.bytes / 1024.0), $r.received_at, $noteStr) -ForegroundColor White
+                    Write-Host ("  #{0}  [{1}]{2}  v{3}  {4}  ({5:N1} KB)  {6}{7}" -f $r.code, ($flags -join ","), $fpStr, $r.mod_ver, $lvlStr, ($r.bytes / 1024.0), $r.received_at, $noteStr) -ForegroundColor White
                 }
             }
             $listed = $true

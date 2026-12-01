@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KR-MP 云端报错收集服务</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #1b1510;
+      color: #f3e6c8;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      max-width: 520px;
+      margin: 24px;
+      padding: 28px 32px;
+      border-radius: 12px;
+      background: #2a2017;
+      border: 1px solid #8a6a38;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    h1 { margin: 0 0 10px; font-size: 20px; color: #ffd97d; }
+    p { margin: 8px 0; line-height: 1.65; color: #ddd0b3; font-size: 14px; }
+    code { background: #1a140e; padding: 2px 6px; border-radius: 4px; color: #9cd4ff; }
+    .ok { color: #7ee787; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>KR-MP 云端报错收集服务</h1>
+    <p class="ok">服务运行中（EdgeOne Pages Edge Functions + KV）</p>
+    <p>本节点仅用于接收《王国保卫战 FL 8.2.0 联机 MOD》玩家主动点击上传的脱敏报错黑匣子，并生成 6 位反馈码（<code>#R-XXXX</code>）。</p>
+    <p>健康检查：<code>GET /health</code> · 玩家上传：<code>POST /report</code></p>
+    <p>所有报错工单默认严格鉴权保护，未授权无法浏览或下载。</p>
+  </div>
+</body>
+</html>

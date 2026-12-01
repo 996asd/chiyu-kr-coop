@@ -671,6 +671,9 @@ function diagnostics:build_clipboard_summary(report, saved_path)
         lines[#lines + 1] = string.format("队友环境：v%s (%s)",
             tostring(net.peer_mod_ver or "?"), tostring(net.peer_os or "?"))
     end
+    if report.note and #tostring(report.note) > 0 then
+        lines[#lines + 1] = "现象备注：" .. tostring(report.note)
+    end
     local sum = report._summary
     if type(sum) == "table" then
         local tag_str = (type(sum.tags) == "table" and #sum.tags > 0) and table.concat(sum.tags, ",") or "NONE"
@@ -769,6 +772,26 @@ function diagnostics:export_user_report(reason)
 
     if not reused_prev then
         report = self:build_report(reason_tag)
+        local raw_note = self.upload and type(self.upload.note) == "string" and self.upload.note or ""
+        if #raw_note > 0 then
+            local clean_n = diagnostics.sanitize_text(raw_note, self:_collect_secrets())
+                :gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+            if #clean_n > 200 then
+                local cut = 200
+                while cut > 0 do
+                    local b = clean_n:byte(cut)
+                    if b < 0x80 or b >= 0xC0 then break end
+                    cut = cut - 1
+                end
+                if cut > 0 then
+                    local b = clean_n:byte(cut)
+                    local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+                    cut = ((cut + need - 1) > 200) and (cut - 1) or (cut + need - 1)
+                end
+                clean_n = clean_n:sub(1, cut)
+            end
+            if #clean_n > 0 then report.note = clean_n end
+        end
         local m = report.match
         lvl_tag = (m and tonumber(m.level_idx) and m.level_idx > 0) and ("L" .. tostring(m.level_idx)) or "Lobby"
         tick_tag = (m and m.desync and m.desync.tick) and ("T" .. tostring(m.desync.tick))
