@@ -1007,6 +1007,283 @@ do
     coop_draw.reset_visuals()
 end
 
+-- =============================================================================
+-- GROUP 7: #R-WWBC Regression (Side-Channel PROBE while 2P Connected, Banner Cleanup, Manual 2/2 Selftest)
+-- =============================================================================
+do
+    -- 7a. net_lan answers PROBE via side-channel even while 2P is seated, calls shutdown("send") before close(),
+    --     and preserves real HOT_RESUME_REQ waiters without disturbing self.peer!
+    local function make_spy_sock(chunks, peer_ip)
+        local base = make_mock_sock(chunks, peer_ip, false)
+        local events_order = {}
+        local orig_close = base.close
+        base._ops = events_order
+        base.push_chunk = function(_, c)
+            -- Wrap receive via custom queue if needed; helper uses dynamic chunks table below
+            events_order[#events_order + 1] = "push:" .. tostring(c)
+        end
+        base.shutdown = function(_, mode)
+            events_order[#events_order + 1] = "shutdown:" .. tostring(mode)
+            return 1
+        end
+        base.close = function(...)
+            events_order[#events_order + 1] = "close"
+            return orig_close(...)
+        end
+        return base
+    end
+
+    local mock_boot = { log = function() end }
+    local host = net_lan.new(mock_boot)
+    local ok_h = host:start_host(17777, { name = "RWWBC" })
+    check("g7_host_started", ok_h == true, "start_host failed")
+
+    -- Real 2P guest connects and occupies host.peer
+    local guest = make_spy_sock({ proto.encode({ t = "HELLO", proto = proto.PROTOCOL_VER, name = "Android2P" }) }, "127.0.0.1")
+    pending_accepts[#pending_accepts + 1] = guest
+    local evs_g = host:poll()
+    check("g7_guest_seated", host.peer == guest and host.ever_received_app_msg == true and #evs_g >= 2,
+        "peer=" .. tostring(host.peer == guest))
+
+    -- While 2P is seated, a Hop-1 PROBE hits 127.0.0.1:17777 -> must reply PROBE_OK(ready=false, busy=true)
+    -- with shutdown("send") before close(), leaving 2P untouched and emitting ZERO lobby events!
+    local probe_busy = make_spy_sock({ '{"t":"PROBE"}\n' }, "127.0.0.1")
+    pending_accepts[#pending_accepts + 1] = probe_busy
+    local evs_p = host:poll()
+    local reply_str = probe_busy._sent[1] or ""
+    check("g7_side_probe_while_2p_seated_zero_events",
+        #evs_p == 0 and host.peer == guest and host.state == "connected",
+        "evs=" .. tostring(#evs_p))
+    check("g7_side_probe_replies_probe_ok_busy_newline",
+        reply_str:find('"PROBE_OK"', 1, true) ~= nil
+        and reply_str:find('"ready":false', 1, true) ~= nil
+        and reply_str:find('"busy":true', 1, true) ~= nil
+        and reply_str:sub(-1) == "\n",
+        tostring(reply_str))
+    check("g7_side_probe_shutdown_before_close",
+        probe_busy._ops[1] == "shutdown:send" and probe_busy._ops[2] == "close" and probe_busy.is_closed(),
+        table.concat(probe_busy._ops, ","))
+
+    -- Delayed 2-frame PROBE while 2P is seated (accepted frame 1 empty, data arrives frame 2)
+    local delayed_chunks = {}
+    local delayed_probe = make_spy_sock(delayed_chunks, "127.0.0.1")
+    local orig_dp_recv = delayed_probe.receive
+    delayed_probe.receive = function(self, mode)
+        if #delayed_chunks > 0 then
+            local c = table.remove(delayed_chunks, 1)
+            return nil, "timeout", c
+        end
+        return orig_dp_recv(self, mode)
+    end
+    pending_accepts[#pending_accepts + 1] = delayed_probe
+    host:poll()
+    check("g7_delayed_probe_queued_frame1", not delayed_probe.is_closed() and #(host._side_probes or {}) == 1, "not queued")
+    delayed_chunks[1] = '{"t":"PROBE"}\n'
+    host:poll()
+    check("g7_delayed_probe_answered_frame2",
+        delayed_probe.is_closed() and delayed_probe._sent[1] and delayed_probe._sent[1]:find('"PROBE_OK"', 1, true) ~= nil,
+        tostring(delayed_probe._sent[1]))
+
+    -- Real HOT_RESUME_REQ arriving while old 2P socket still occupied is kept as waiter & promoted when old 2P drops
+    local hot_sock = make_spy_sock({ proto.encode({ t = "HOT_RESUME_REQ", match_id = "m1", pid = 2 }) }, "127.0.0.1")
+    pending_accepts[#pending_accepts + 1] = hot_sock
+    local evs_hr1 = host:poll()
+    check("g7_hot_resume_waiter_held_not_closed",
+        #evs_hr1 == 0 and (not hot_sock.is_closed()) and host.peer == guest,
+        "closed=" .. tostring(hot_sock.is_closed()))
+    host:drop_peer_socket("simulated_drop", true)
+    local evs_hr2 = host:poll()
+    local saw_hr_conn, saw_hr_msg = false, false
+    for _, ev in ipairs(evs_hr2) do
+        if ev.type == "peer_connected" then saw_hr_conn = true end
+        if ev.type == "msg" and ev.msg and ev.msg.t == "HOT_RESUME_REQ" then saw_hr_msg = true end
+    end
+    check("g7_hot_resume_waiter_promoted_on_drop",
+        saw_hr_conn and saw_hr_msg and host.peer == hot_sock,
+        string.format("conn=%s msg=%s", tostring(saw_hr_conn), tostring(saw_hr_msg)))
+
+    -- Side probe while self.peer is an unauthenticated silent scanner -> replies ready=true (not busy)
+    host:drop_peer_socket("reset", true)
+    local scanner = make_spy_sock({}, "10.9.9.9")
+    pending_accepts[#pending_accepts + 1] = scanner
+    host:poll()
+    local probe_over_scan = make_spy_sock({ '{"t":"PROBE"}\n' }, "127.0.0.1")
+    pending_accepts[#pending_accepts + 1] = probe_over_scan
+    host:poll()
+    local scan_reply = probe_over_scan._sent[1] or ""
+    check("g7_side_probe_ready_true_over_silent_scanner",
+        scan_reply:find('"PROBE_OK"', 1, true) ~= nil and scan_reply:find('"ready":true', 1, true) ~= nil,
+        tostring(scan_reply))
+    host:close()
+
+    -- 7b. #R-WWBC Banner & In-Flight Selftest Cleanup when 2P connects / returns to lobby / late result arrives
+    local toasts_g7 = {}
+    local saved_ov = lobby.overlay
+    local saved_sk = lobby.sakura
+    local saved_tr = lobby.transport
+    local saved_bt = lobby.boot
+    local saved_cp = lobby.coop
+    local saved_ls = lobby.lockstep
+    local saved_sk_ov = sakura.overlay
+    local saved_sk_bt = sakura.boot
+
+    local mock_ov = {
+        show_toast = function(_, msg) toasts_g7[#toasts_g7 + 1] = tostring(msg) end,
+        clear_toast = function() end,
+        dismiss_toast_at = function() return false end,
+    }
+    lobby.overlay = mock_ov
+    sakura.overlay = mock_ov
+    lobby.boot = { log = function() end }
+    sakura.boot = lobby.boot
+    lobby.sakura = sakura
+    lobby.coop = { is_active = function() return false end, leave_match = function() end }
+    lobby.lockstep = nil
+    lobby.transport = {
+        is_online = function() return false end,
+        is_connected = function() return true end,
+        is_port_drifted = function() return false end,
+        get_port = function() return 17777 end,
+        get_requested_port = function() return 17777 end,
+        update_advert = function() end,
+        send = function() return true end,
+    }
+    lobby.open = true
+    lobby.view = "room"
+    lobby.role = "host"
+    lobby.peer_connected = false
+    lobby:set_banner("selftest_fail", "第 1 跳失败：本机 127.0.0.1:17777 未响应探针", {
+        { label = "重新自检", act = "host_selftest", style = "parchment" },
+    }, "error")
+    sakura.selftest_seq = 50
+    sakura.selftest_running = true
+
+    -- 2P connects via TRANSPORT_HANDLERS.peer_connected -> clears selftest_fail & invalidates seq
+    lobby_net.dispatch_transport_events(lobby, { { type = "peer_connected", ip = "127.0.0.1" } }, fake_now)
+    check("g7_peer_connected_clears_selftest_banner_and_seq",
+        lobby.peer_connected == true and lobby.last_banner == nil
+        and sakura.selftest_running == false and sakura.selftest_seq > 50,
+        string.format("banner=%s run=%s seq=%s", tostring(lobby.last_banner), tostring(sakura.selftest_running), tostring(sakura.selftest_seq)))
+
+    -- Late result pushed with old seq OR matching seq while peer_connected == true must NOT pop banner or Toast
+    local fake_ch_items = {
+        { seq = 50, ok = false, hop = 1, code = "local_not_listening", sub_err = "probe_timeout", ms = 1002 },
+        { seq = sakura.selftest_seq, ok = false, hop = 1, code = "local_not_listening", sub_err = "probe_timeout", ms = 1005 },
+    }
+    sakura._selftest_channel = { pop = function() return table.remove(fake_ch_items, 1) end }
+    toasts_g7 = {}
+    sakura_probe.drain(sakura, lobby)
+    check("g7_drain_ignores_selftest_fail_when_2p_online",
+        lobby.last_banner == nil and #toasts_g7 == 0,
+        string.format("banner=%s toasts=%d", tostring(lobby.last_banner and lobby.last_banner.kind), #toasts_g7))
+    sakura._selftest_channel = nil
+
+    -- Verify clear_selftest_ui preserves version_mismatch banner
+    lobby:set_banner("version_mismatch", "版本不一致提醒", {}, "warn")
+    lobby:clear_selftest_ui()
+    check("g7_clear_selftest_preserves_version_mismatch",
+        lobby.last_banner ~= nil and lobby.last_banner.kind == "version_mismatch",
+        tostring(lobby.last_banner and lobby.last_banner.kind))
+    lobby:clear_banner()
+
+    -- Verify on_return_lobby with peer=true clears stale selftest_fail banner
+    lobby:set_banner("selftest_fail", "旧错误横幅", {}, "error")
+    lobby_room.on_return_lobby(lobby, 1, nil, { peer_connected = true, peer_ready = true })
+    check("g7_return_lobby_with_peer_clears_selftest_fail",
+        lobby.peer_connected == true and lobby.last_banner == nil,
+        tostring(lobby.last_banner and lobby.last_banner.kind))
+
+    -- 7c. Manual click on "重新自检" while 2/2 connected -> no worker spawned, friendly Toast, clears stale banner
+    toasts_g7 = {}
+    lobby.peer_connected = true
+    lobby:set_banner("selftest_fail", "残留红条", { { label = "重新自检", act = "host_selftest" } }, "error")
+    lobby_input.handle_button(lobby, { id = "banner_action", act = "host_selftest" })
+    check("g7_manual_selftest_in_2p_friendly_toast",
+        lobby.last_banner == nil
+        and sakura.selftest_running == false
+        and sakura.selftest_result ~= nil and sakura.selftest_result.ok == true
+        and sakura.selftest_result.code == "peer_connected"
+        and #toasts_g7 >= 1 and toasts_g7[#toasts_g7]:find("2P 队友已在线连通 √", 1, true) ~= nil,
+        tostring(toasts_g7[#toasts_g7]))
+
+    -- 7d. Hop 2 ignores stale managed_last_error when official frpc is running; auto-trigger waits for unconfirmed frpc
+    local sk_h2 = {
+        managed_proc = nil,
+        managed_last_error = "当前节点无权使用或已满载",
+        official_frpc_running = true,
+        frpc_running = true,
+        tunnels = {},
+    }
+    check("g7_hop2_ignores_stale_managed_err_when_official_running",
+        sakura_probe.evaluate_hop2_config(sk_h2, 17777, false, 17777) == nil,
+        "should be nil")
+
+    -- Auto-trigger waits for freshly spawned unconfirmed managed_proc (< 4s)
+    local saved_th_g7 = love.thread
+    local thread_spawned = 0
+    love.thread = {
+        getChannel = function() return { pop = function() return nil end, push = function() end } end,
+        newThread = function()
+            thread_spawned = thread_spawned + 1
+            return { start = function() end }
+        end,
+    }
+    lobby.peer_connected = false
+    sakura:clear_host_selftest()
+    sakura.managed_proc = { local_port = 17777, addr = "frp-new.com:31234", confirmed = false, started_at = fake_now - 0.5 }
+    sakura.tunnels = {}
+    sakura.log_detected_addr = nil
+    sakura.managed_last_error = nil
+    sakura.frpc_running = true
+    sakura_probe.drain(sakura, lobby)
+    check("g7_auto_selftest_waits_for_unconfirmed_frpc",
+        thread_spawned == 0 and sakura.selftest_running == false,
+        "spawned=" .. tostring(thread_spawned))
+    sakura.managed_proc.confirmed = true
+    sakura_probe.drain(sakura, lobby)
+    check("g7_auto_selftest_runs_once_frpc_confirmed",
+        thread_spawned == 1 and sakura.selftest_running == true,
+        "spawned=" .. tostring(thread_spawned))
+    sakura:clear_host_selftest()
+    sakura.managed_proc = nil
+    love.thread = saved_th_g7
+
+    -- Hop 1 worker failure carries non-zero ms & sub_err
+    local fn_st2 = loadstring(sakura_probe.HOST_SELFTEST_WORKER_CODE)
+    local h1_raw = nil
+    local saved_sock_g7 = package.loaded["socket"]
+    love.thread = { getChannel = function() return { push = function(_, v) h1_raw = v end } end }
+    package.loaded["socket"] = {
+        gettime = function() return fake_now end,
+        dns = { toip = function() return "127.0.0.1" end },
+        tcp = function()
+            return {
+                settimeout = function() return 1 end,
+                setoption = function() return 1 end,
+                connect = function() fake_now = fake_now + 0.005; return nil, "connection refused" end,
+                close = function() end,
+            }
+        end,
+    }
+    fn_st2("ch_h1", 9, 17777, "frp-ok.com", 54321)
+    local h1_fmt = sakura_probe.format_selftest_result(h1_raw, 17777, "frp-ok.com:54321")
+    check("g7_hop1_fail_reports_ms_and_sub_err",
+        h1_raw ~= nil and h1_raw.ms >= 1 and h1_raw.sub_err == "refused"
+        and h1_fmt ~= nil and h1_fmt.ms >= 1 and h1_fmt.sub_err == "refused",
+        h1_raw and string.format("ms=%s sub=%s", tostring(h1_raw.ms), tostring(h1_raw.sub_err)) or "nil")
+
+    love.thread = saved_th_g7
+    package.loaded["socket"] = saved_sock_g7
+    lobby.overlay = saved_ov
+    sakura.overlay = saved_sk_ov
+    lobby.sakura = saved_sk
+    lobby.transport = saved_tr
+    lobby.boot = saved_bt
+    sakura.boot = saved_sk_bt
+    lobby.coop = saved_cp
+    lobby.lockstep = saved_ls
+end
+
 print(string.format("VERIFY_P1_SAKURA_AND_MOBILE_UX: PASS=%d FAIL=%d", pass_count, fail_count))
 if fail_count > 0 then
     os.exit(1)

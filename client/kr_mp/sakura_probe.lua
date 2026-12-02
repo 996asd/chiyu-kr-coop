@@ -137,7 +137,8 @@ function M.evaluate_hop2_config(sakura, host_port, is_port_drifted, req_port)
             detail = string.format("樱花日志显示隧道指向 %s，请改为 127.0.0.1 后重启隧道。", log_lip),
         }
     end
-    if type(sakura.managed_last_error) == "string" and #sakura.managed_last_error > 0 and not mp then
+    if type(sakura.managed_last_error) == "string" and #sakura.managed_last_error > 0
+        and (not mp) and (not has_matching_online) and (not sakura.official_frpc_running) then
         return {
             ok = false, hop = 2, code = "frpc_error",
             summary = "独立 frpc 异常退出",
@@ -184,6 +185,7 @@ local function probe_tcp_app(host, port, conn_to, read_to)
         pcall(s.close, s)
         return false, (cerr == "timeout") and "timeout" or "refused", ms, ""
     end
+    pcall(s.setoption, s, "tcp-nodelay", true)
     s:settimeout(read_to)
     local sent_ok = s:send('{"t":"PROBE"}\n')
     if not sent_ok then
@@ -207,9 +209,9 @@ local function probe_tcp_app(host, port, conn_to, read_to)
 end
 
 -- Hop 1: Verify local host TCP listener is alive and responding PROBE_OK
-local ok1, code1, ms1 = probe_tcp_app("127.0.0.1", tonumber(local_port) or 17777, 1.0, 1.0)
+local ok1, code1, ms1 = probe_tcp_app("127.0.0.1", tonumber(local_port) or 17777, 1.0, 2.0)
 if not ok1 then
-    ch:push({ seq = seq, ok = false, hop = 1, code = "local_not_listening", sub_err = code1, local_ms = ms1 })
+    ch:push({ seq = seq, ok = false, hop = 1, code = "local_not_listening", sub_err = code1, ms = ms1, local_ms = ms1 })
     return
 end
 
@@ -273,7 +275,8 @@ function M.format_selftest_result(raw_res, host_port, ext_addr)
     }
     return {
         ok = false, hop = tonumber(raw_res.hop) or 3, code = code,
-        ms = tonumber(raw_res.ms) or 0, addr = ext_addr, port = p,
+        sub_err = raw_res.sub_err,
+        ms = tonumber(raw_res.ms) or tonumber(raw_res.local_ms) or 0, addr = ext_addr, port = p,
         summary = info.summary, detail = info.detail,
     }
 end
@@ -292,9 +295,28 @@ function M.start_host_selftest(sakura, lobby, host_port, raw_ext_addr, opts)
         return false
     end
     local port = tonumber(host_port) or proto.DEFAULT_TCP_PORT
+    local silent = (type(opts) == "table" and opts.silent == true)
+    if lobby and lobby.peer_connected == true then
+        sakura.selftest_seq = (sakura.selftest_seq or 0) + 1
+        sakura.selftest_running = false
+        local ok_res = {
+            ok = true, hop = 3, code = "peer_connected", ms = 0, port = port,
+            summary = "2P 队友已在线连通 √（无需再测）",
+            detail = "2P 队友已在线连通 √（无需再测）",
+        }
+        sakura.selftest_result = ok_res
+        sakura._selftest_target_key = nil
+        if lobby.clear_banner then
+            lobby:clear_banner("selftest_fail")
+            lobby:clear_banner("selftest_ok")
+        end
+        if (not silent) and sakura.overlay and sakura.overlay.show_toast then
+            sakura.overlay:show_toast(ok_res.summary, 3.0)
+        end
+        return true, ok_res
+    end
     local is_drifted = (lobby and lobby.transport and lobby.transport.is_port_drifted and lobby.transport:is_port_drifted()) == true
     local req_port = (lobby and lobby.transport and lobby.transport.get_requested_port and lobby.transport:get_requested_port()) or proto.DEFAULT_TCP_PORT
-    local silent = (type(opts) == "table" and opts.silent == true)
 
     -- Hop 2 synchronous configuration & log health check
     local hop2_err = M.evaluate_hop2_config(sakura, port, is_drifted, req_port)
@@ -477,37 +499,52 @@ function M.drain(sakura, lobby)
     end
 
     -- 2. Drain 1P 3-hop host self-test
+    local peer_online = (lobby ~= nil and lobby.peer_connected == true)
+    if peer_online and lobby.clear_banner then
+        lobby:clear_banner("selftest_fail")
+        lobby:clear_banner("selftest_ok")
+    end
     if sakura._selftest_channel then
         while true do
             local raw = sakura._selftest_channel:pop()
             if not raw then break end
             if raw.seq == sakura.selftest_seq then
                 sakura.selftest_running = false
-                local formatted = M.format_selftest_result(raw, sakura._selftest_port, sakura._selftest_ext_addr)
-                sakura.selftest_result = formatted
-                if formatted then
+                if peer_online then
                     if sakura.boot and sakura.boot.log then
-                        sakura.boot:log("[SAKURA] 3-hop host selftest: ok=%s hop=%d code=%s ms=%d",
-                            tostring(formatted.ok), formatted.hop, tostring(formatted.code), formatted.ms or 0)
+                        sakura.boot:log("[SAKURA] Ignoring late 3-hop host selftest result (2P peer already connected)")
                     end
-                    if formatted.ok then
-                        if lobby and lobby.clear_banner then lobby:clear_banner("selftest_fail") end
-                        if lobby and lobby.set_banner and lobby.view == "room" and lobby.role == "host" and not lobby.peer_connected then
-                            lobby:set_banner("selftest_ok", formatted.summary .. " · 点右侧一键复制地址发给 2P 队友！", {
-                                { label = "复制樱花地址", act = "copy_net_info", style = "battle" },
-                            }, "ok")
+                else
+                    local formatted = M.format_selftest_result(raw, sakura._selftest_port, sakura._selftest_ext_addr)
+                    sakura.selftest_result = formatted
+                    if formatted then
+                        if sakura.boot and sakura.boot.log then
+                            sakura.boot:log("[SAKURA] 3-hop host selftest: ok=%s hop=%d code=%s sub=%s ms=%d",
+                                tostring(formatted.ok), formatted.hop, tostring(formatted.code),
+                                tostring(formatted.sub_err or "-"), formatted.ms or 0)
                         end
-                        if (not sakura._selftest_silent) and sakura.overlay then
-                            sakura.overlay:show_toast(formatted.summary, 3.6)
+                        local host_waiting = (lobby ~= nil and lobby.view == "room" and lobby.role == "host" and not lobby.peer_connected)
+                        if formatted.ok then
+                            if lobby and lobby.clear_banner then lobby:clear_banner("selftest_fail") end
+                            if host_waiting and lobby.set_banner then
+                                lobby:set_banner("selftest_ok", formatted.summary .. " · 点右侧一键复制地址发给 2P 队友！", {
+                                    { label = "复制樱花地址", act = "copy_net_info", style = "battle" },
+                                }, "ok")
+                            end
+                            if (not sakura._selftest_silent) and sakura.overlay then
+                                sakura.overlay:show_toast(formatted.summary, 3.6)
+                            end
+                        else
+                            if host_waiting and lobby.set_banner then
+                                lobby:set_banner("selftest_fail", formatted.detail, {
+                                    { label = "打开樱花助手", act = "open_sakura", style = "azure" },
+                                    { label = "重新自检", act = "host_selftest", style = "parchment" },
+                                }, "error")
+                            end
+                            if (lobby == nil or host_waiting) and sakura.overlay then
+                                sakura.overlay:show_toast(formatted.detail, 6.0)
+                            end
                         end
-                    else
-                        if lobby and lobby.set_banner and lobby.view == "room" and lobby.role == "host" then
-                            lobby:set_banner("selftest_fail", formatted.detail, {
-                                { label = "打开樱花助手", act = "open_sakura", style = "azure" },
-                                { label = "重新自检", act = "host_selftest", style = "parchment" },
-                            }, "error")
-                        end
-                        if sakura.overlay then sakura.overlay:show_toast(formatted.detail, 6.0) end
                     end
                 end
             end
@@ -518,6 +555,14 @@ function M.drain(sakura, lobby)
     if lobby and lobby.open and lobby.view == "room" and lobby.role == "host"
         and lobby.transport and (not lobby.transport:is_online()) and (not lobby.peer_connected)
         and (not sakura.selftest_running) then
+        -- Wait briefly for freshly spawned standalone frpc to finish remote registration before auto-probing Hop 3
+        local mp = sakura.managed_proc
+        if mp and mp.confirmed ~= true and (tonumber(mp.started_at) or 0) > 0 then
+            local now_t = (love and love.timer and love.timer.getTime and love.timer.getTime()) or os.clock()
+            if (now_t - mp.started_at) < 4.0 then
+                return
+            end
+        end
         local port = (lobby.transport.get_port and lobby.transport:get_port()) or proto.DEFAULT_TCP_PORT
         local disp, copy = sakura:get_host_share_addr(port)
         local key = nil

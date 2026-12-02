@@ -657,6 +657,7 @@ local TRANSPORT_HANDLERS = {}
 function TRANSPORT_HANDLERS.peer_connected(self, ev)
     self.peer_connected = true
     self.peer_name = "正在握手 (" .. tostring(ev.ip) .. ")..."
+    if self.clear_selftest_ui then self:clear_selftest_ui() end
 end
 
 function TRANSPORT_HANDLERS.lan_connected(self, ev)

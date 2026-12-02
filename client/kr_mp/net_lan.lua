@@ -47,6 +47,7 @@ function net_lan.new(boot)
     self.pending_disconnect_reason = nil
     self.rtt_ms = 0
     self.accept_enabled = true
+    self._side_probes = {}
     -- Pre-allocated hot-path callbacks (zero per-frame closures/tables at 60Hz)
     self._on_send_err = function(err)
         self:log("TCP send error: %s", tostring(err))
@@ -109,6 +110,13 @@ function net_lan:close()
             pcall(self[k].close, self[k])
             self[k] = nil
         end
+    end
+    if self._side_probes then
+        for i = 1, #self._side_probes do
+            local sp = self._side_probes[i]
+            if sp and sp.sock then pcall(sp.sock.close, sp.sock) end
+        end
+        self._side_probes = {}
     end
     self.role = "none"
     self.state = "idle"
@@ -422,10 +430,25 @@ function net_lan:_poll_udp_discovery(now)
     end
 end
 
-function net_lan:_poll_host_accept(now)
-    if self.role ~= "host" or not self.server or self.peer then return false end
-    local client = self.server:accept()
-    if not client then return false end
+local function reply_and_close_probe(sock, port, ready, busy)
+    if not sock then return end
+    local reply = proto.encode({
+        t = "PROBE_OK",
+        ver = proto.MOD_VERSION,
+        proto = proto.PROTOCOL_VER,
+        port = port,
+        ready = (ready == true),
+        busy = (busy == true) or nil,
+    })
+    pcall(sock.send, sock, reply)
+    -- Half-close write side before close() so Windows loopback flushes PROBE_OK + FIN without RST
+    if type(sock.shutdown) == "function" then
+        pcall(sock.shutdown, sock, "send")
+    end
+    pcall(sock.close, sock)
+end
+
+function net_lan:_install_accepted_peer(client, now, pre_buf)
     if self.accept_enabled == false then
         pcall(client.close, client)
         return false
@@ -436,6 +459,9 @@ function net_lan:_poll_host_accept(now)
     self.peer_ip = cip
     self.state = "connected"
     tcp_stream.reset_io_buffers(self)
+    if type(pre_buf) == "string" and #pre_buf > 0 then
+        self.recv_buf = pre_buf
+    end
     self.connected_at_ts = now
     self.ever_received_app_msg = false
     self._peer_connected_emitted = false
@@ -443,6 +469,23 @@ function net_lan:_poll_host_accept(now)
     self.last_ping_ts = now
     self.last_recv_ts = now
     return true
+end
+
+function net_lan:_poll_host_accept(now)
+    if self.role ~= "host" or not self.server or self.peer then return false end
+    -- Promote any waiting real KR-MP peer queued while previous seat was occupied (e.g. fast Hot-Resume)
+    if self._side_probes and #self._side_probes > 0 then
+        for i = 1, #self._side_probes do
+            local sp = self._side_probes[i]
+            if sp and sp.is_waiter then
+                table.remove(self._side_probes, i)
+                return self:_install_accepted_peer(sp.sock, now, sp.buf)
+            end
+        end
+    end
+    local client = self.server:accept()
+    if not client then return false end
+    return self:_install_accepted_peer(client, now, nil)
 end
 
 function net_lan:_finish_host_probe(events)
@@ -454,15 +497,7 @@ function net_lan:_finish_host_probe(events)
         end
     end
     if self.peer then
-        local reply = proto.encode({
-            t = "PROBE_OK",
-            ver = proto.MOD_VERSION,
-            proto = proto.PROTOCOL_VER,
-            port = self.port,
-            ready = (self.accept_enabled ~= false),
-        })
-        pcall(self.peer.send, self.peer, reply)
-        pcall(self.peer.close, self.peer)
+        reply_and_close_probe(self.peer, self.port, self.accept_enabled ~= false, false)
         self.peer = nil
     end
     tcp_stream.reset_io_buffers(self)
@@ -473,6 +508,74 @@ function net_lan:_finish_host_probe(events)
     self._peer_connected_emitted = false
     self.pending_disconnect_reason = nil
     self.state = self.server and "listening" or "closed"
+end
+
+-- Service lightweight PROBE sockets even while self.peer is occupied (2P connected or unauthenticated socket),
+-- so 1P self-test / 2P 4-line carrier probes never hang in the OS listen backlog while preserving real waiters.
+function net_lan:_poll_side_probes(now)
+    local list = self._side_probes
+    if not list then
+        list = {}
+        self._side_probes = list
+    end
+    if self.peer and self.server then
+        for _ = 1, 4 do
+            if #list >= 8 then break end
+            local c = self.server:accept()
+            if not c then break end
+            tcp_stream.configure_socket(c)
+            list[#list + 1] = { sock = c, buf = "", accepted_at = now, is_waiter = false }
+        end
+    end
+    local has_waiter = false
+    for i = 1, #list do
+        if list[i].is_waiter then has_waiter = true; break end
+    end
+    for i = #list, 1, -1 do
+        local sp = list[i]
+        if sp.is_waiter then
+            if (now - (sp.accepted_at or now)) >= 15.0 then
+                pcall(sp.sock.close, sp.sock)
+                table.remove(list, i)
+            end
+        else
+            local data, err, partial = sp.sock:receive(1024)
+            local chunk = data or partial
+            if chunk and #chunk > 0 then
+                sp.buf = sp.buf .. chunk
+            end
+            if #sp.buf > 4096 then
+                pcall(sp.sock.close, sp.sock)
+                table.remove(list, i)
+            else
+                local nl = sp.buf:find("\n", 1, true)
+                if nl then
+                    local line = sp.buf:sub(1, nl - 1)
+                    if #line > 0 and line:byte(#line) == 13 then
+                        line = line:sub(1, #line - 1)
+                    end
+                    local msg = (#line > 0) and proto.decode(line) or nil
+                    if type(msg) == "table" and msg.t == "PROBE" then
+                        local seat_taken = (self.peer ~= nil and self.ever_received_app_msg == true)
+                        local ready = (self.accept_enabled ~= false) and (not seat_taken)
+                        reply_and_close_probe(sp.sock, self.port, ready, seat_taken)
+                        table.remove(list, i)
+                    elseif type(msg) == "table"
+                        and (msg.t == "HELLO" or msg.t == "HOT_RESUME_REQ" or msg.t == "COLD_RECONNECT")
+                        and not has_waiter then
+                        sp.is_waiter = true
+                        has_waiter = true
+                    else
+                        pcall(sp.sock.close, sp.sock)
+                        table.remove(list, i)
+                    end
+                elseif err == "closed" or (now - (sp.accepted_at or now)) >= 2.0 then
+                    pcall(sp.sock.close, sp.sock)
+                    table.remove(list, i)
+                end
+            end
+        end
+    end
 end
 
 function net_lan:poll()
@@ -556,6 +659,10 @@ function net_lan:poll()
             end
             break
         end
+    end
+
+    if self.role == "host" and self.server and (self.peer or (self._side_probes and #self._side_probes > 0)) then
+        self:_poll_side_probes(now)
     end
 
     return events

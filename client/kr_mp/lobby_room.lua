@@ -433,6 +433,7 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
         self.open = false
         self.sub_modal = nil
         self:save_prefs()
+        if peer_ok and self.clear_selftest_ui then self:clear_selftest_ui() end
         if peer_ok and self:is_room_link_alive() then
             self:broadcast_room_state()
             if self:host_start_match(true) then return end
@@ -463,6 +464,9 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
     self.peer_connected = peer_ok
     self.local_ready = true
     self.peer_ready = rdy_ok
+    if peer_ok and self.clear_selftest_ui then
+        self:clear_selftest_ui()
+    end
     if not peer_ok and self.room then
         self.room.guest_det_trig = nil
         self.room.det_trig = nil
@@ -601,6 +605,7 @@ function M.host_start_match(self, is_chain)
         return false
     end
     self:save_prefs()
+    if self.clear_selftest_ui then self:clear_selftest_ui() end
 
     if not self.transport:is_online() then
         if self.chat then self.chat:close_input(true) end

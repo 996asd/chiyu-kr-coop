@@ -215,6 +215,14 @@ function lobby:clear_banner(kind_filter)
     end
 end
 
+function lobby:clear_selftest_ui()
+    self:clear_banner("selftest_fail")
+    self:clear_banner("selftest_ok")
+    if self.sakura and self.sakura.clear_host_selftest then
+        self.sakura:clear_host_selftest()
+    end
+end
+
 -- Local read-only clipboard peek for Sakura / KRMP# invite links (STRICTLY NEVER LOGGED!)
 function lobby:check_clipboard_invite()
     if autotest:is_active() or os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA") then
@@ -535,6 +543,7 @@ function MSG_HANDLERS.PEER_JOINED(self, msg)
     self.peer_connected = true
     self.peer_ready = (msg.peer_ready ~= false)
     self.peer_name = tostring(msg.name or "2P 队友")
+    self:clear_selftest_ui()
     if self.room then ensure_room_defaults(self.room) end
     if had_stale_det and self.role == "host" and self:is_room_link_alive() then
         self:broadcast_room_state()
@@ -572,6 +581,7 @@ function MSG_HANDLERS.ROOM_REJOINED(self, msg)
     if self.role == "client" then self._det_trig_announced_key = nil end
     self.peer_connected = (msg.peer_connected == true)
     self.peer_ready = (msg.peer_ready == true)
+    if self.peer_connected then self:clear_selftest_ui() end
     if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
     if self.role == "host" and msg.guest_name then self.peer_name = msg.guest_name
     elseif self.role == "client" and msg.host_name then self.peer_name = msg.host_name end
@@ -674,6 +684,7 @@ local function accept_direct_guest_into_room(self, msg, fallback_from_reconnect)
     self.peer_connected = true
     self.peer_ready = true
     self.peer_name = tostring(msg.name or "2P 队友")
+    self:clear_selftest_ui()
     self.transport:send({
         t = "WELCOME",
         pid = 2,

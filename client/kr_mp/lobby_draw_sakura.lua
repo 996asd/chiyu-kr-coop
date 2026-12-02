@@ -416,8 +416,14 @@ function H.sakura_probe(lobby)
 end
 function H.sakura_host_selftest(lobby)
     if not lobby.sakura then return end
-    lobby.sakura:scan_local(true)
     local port = (lobby.role == "host" and lobby.transport and lobby.transport.get_port and lobby.transport:get_port()) or proto.DEFAULT_TCP_PORT
+    if lobby.peer_connected == true then
+        if lobby.sakura.start_host_selftest then
+            lobby.sakura:start_host_selftest(lobby, port, nil, { silent = false })
+        end
+        return
+    end
+    lobby.sakura:scan_local(true)
     local disp, copy = lobby.sakura:get_host_share_addr(port)
     if lobby.sakura.start_host_selftest then
         lobby.sakura:start_host_selftest(lobby, port, copy or disp, { silent = false })
