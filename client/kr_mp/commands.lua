@@ -3,6 +3,7 @@
 local signal = require("hump.signal")
 local GR = require("grid_db")
 local E = require("entity_db")
+local prng = require("kr_mp.prng")
 
 local commands = {
     pending_by_tick = {}, -- [tick] = { cmd1, cmd2, ... }
@@ -98,6 +99,50 @@ function commands.send_gold(arg1, arg2)
 end
 
 commands.enqueue_send_gold = commands.send_gold
+
+-- Single source of truth for one-way tower ownership cede (Red/Blue exclusive mode only; zero gold/refund touch).
+function commands.can_cede_tower(coop, store, pid, e)
+    if not (coop and coop:is_active()) then return false, "inactive" end
+    if coop.tower_mode ~= "owned" then return false, "not_owned_mode" end
+    if pid ~= 1 and pid ~= 2 then return false, "invalid_actor" end
+    if not (e and e.tower and not e._kr_mp_local and not e.pending_removal) then return false, "invalid_entity" end
+    if store and store.entities and store.entities[e.id] ~= e then return false, "not_in_store" end
+    if e.tower.type == "build_animation" then return false, "building" end
+    if e.tower.sell or e.tower.destroy or e.tower.upgrade_to or e.tower.slot_detached then
+        return false, "busy_or_detached"
+    end
+    if commands.is_tower_action_blocked(e, store) then return false, "blocked" end
+    if e._mp_owner ~= pid then return false, "not_owner" end
+    return true
+end
+
+-- Enqueue lightweight deterministic one-way tower ownership transfer (op="TW_CEDE", eid=<id>).
+function commands.cede_tower(arg1, arg2)
+    local target = (arg1 == commands) and arg2 or arg1
+    local ls, cp = commands.lockstep, commands.coop
+    if not (ls and ls:is_active() and cp and cp:is_active()) then return false, "inactive" end
+    local st = game and game.store
+    local e = nil
+    if type(target) == "table" then
+        e = target
+    elseif tonumber(target) and st and st.entities then
+        e = st.entities[tonumber(target)]
+    elseif target == nil and game and game.game_gui then
+        e = game.game_gui.selected_entity
+    end
+    local ok_can, reason = commands.can_cede_tower(cp, st, cp.local_pid, e)
+    if not ok_can then return false, reason end
+    local queued = ls:queue_local_command({ op = "TW_CEDE", eid = e.id }) == true
+    if queued and not (ls.is_catching_up and ls:is_catching_up()) and e.pos then
+        local cd = get_coop_draw()
+        if cd and cd.push_local_feedback then
+            cd.push_local_feedback("build", e.pos.x, e.pos.y, "移交塔权")
+        end
+    end
+    return queued, queued and e.id or "queue_failed"
+end
+
+commands.enqueue_cede_tower = commands.cede_tower
 
 local function q2(v)
     if not v then return 0 end
@@ -506,6 +551,47 @@ function HANDLERS.TW_SWAP(ctx, cmd)
         return
     end
     ctx.game.simulation:insert_entity(controller)
+end
+
+-- P2-5: Red/Blue exclusive mode one-way tower ownership transfer (strictly zero gold/refund ledger mutation!)
+function HANDLERS.TW_CEDE(ctx, cmd)
+    if not (ctx.mp_on and ctx.coop) then return end
+    local eid = cmd.eid or cmd.id
+    local e = eid and ctx.store.entities[eid]
+    local actor = ctx.pid
+    if not commands.can_cede_tower(ctx.coop, ctx.store, actor, e) then return end
+    local new_owner = 3 - actor
+    e._mp_owner = new_owner
+    if e.tower._mp_actor == actor then
+        e.tower._mp_actor = new_owner
+    end
+    if not (ctx.cmds.lockstep and ctx.cmds.lockstep:is_catching_up()) then
+        if e.pos then
+            local cd = get_coop_draw()
+            if cd and cd.push_peer_intent then
+                cd.push_peer_intent(new_owner, "tower_cede", e.pos.x, e.pos.y, "已接管塔")
+            end
+        end
+        local ov = ctx.coop.overlay
+        if ov and ov.show_toast then
+            local msg = (ctx.coop.local_pid == actor)
+                and string.format("已将防御塔移交给 %dP 队友托管！", new_owner)
+                or string.format("%dP 队友将一座防御塔移交给你托管！", actor)
+            ov:show_toast(msg, 2.8)
+        end
+        if ctx.gui and ctx.gui.selected_entity == e and ctx.coop.local_pid == actor and ctx.gui.deselect_entity then
+            local hk = package.loaded["kr_mp.hooks"]
+            if hk and hk.local_entity_depth ~= nil then
+                hk.local_entity_depth = hk.local_entity_depth + 1
+            end
+            prng:enter_visual()
+            pcall(ctx.gui.deselect_entity, ctx.gui)
+            prng:exit_visual()
+            if hk and hk.local_entity_depth ~= nil then
+                hk.local_entity_depth = math.max(0, hk.local_entity_depth - 1)
+            end
+        end
+    end
 end
 
 function HANDLERS.TW_USER_SEL(ctx, cmd)

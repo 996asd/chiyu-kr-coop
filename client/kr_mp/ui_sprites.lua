@@ -218,12 +218,19 @@ function ui.cycle_seal_style()
     return ui.SEAL_STYLES[next_idx]
 end
 
--- Build native physical-pixel font map for the active UI scale & font theme (zero stretched/blurred glyphs!)
+-- Cached physical-pixel font map keyed by (theme, disp_scale, scale) -> zero per-frame table churn
+local _font_map_cache, _font_map_count = {}, 0
+local MAX_FONT_MAP_CACHE = 32
+
 function ui.make_font_map(scale)
-    local s = scale or 1
-    local tinfo = fonts.get_theme_info()
-    local ds = (tinfo and tinfo.disp_scale) or 1.0
-    return {
+    local s = tonumber(scale) or 1
+    local tinfo = (type(fonts.get_theme_info) == "function") and fonts.get_theme_info() or nil
+    local theme_id = tostring((tinfo and tinfo.id) or fonts.theme or "official")
+    local ds = (tinfo and tonumber(tinfo.disp_scale)) or 1.0
+    local ckey = string.format("%s:%d:%d", theme_id, math.floor(ds * 1000 + 0.5), math.floor(s * 1000 + 0.5))
+    local cached = _font_map_cache[ckey]
+    if cached then return cached end
+    local fm = {
         scale      = s,
         banner     = fonts.get(16.5 * ds * s, "display"),
         title      = fonts.get(16 * ds * s, "display"),
@@ -238,6 +245,73 @@ function ui.make_font_map(scale)
         seal_disp  = fonts.get(11.0 * ds * s, "display"),
         seal_small = fonts.get(9.6 * ds * s, "display"),
     }
+    if fm.main ~= nil or fm.tiny ~= nil then
+        if _font_map_count >= MAX_FONT_MAP_CACHE then _font_map_cache, _font_map_count = {}, 0 end
+        _font_map_cache[ckey] = fm
+        _font_map_count = _font_map_count + 1
+    end
+    return fm
+end
+
+-- Bounded O(1) LRU cache for font:getWrap (cap 256) — eliminates 60Hz wrap allocations & enforces UTF-8 safety
+local WRAP_CACHE_CAP = 256
+ui.WRAP_CACHE_CAP = WRAP_CACHE_CAP
+local _wrap_map, _wrap_head, _wrap_tail, _wrap_size = {}, nil, nil, 0
+local _wrap_hits, _wrap_misses = 0, 0
+local _font_id_map, _next_font_id = setmetatable({}, { __mode = "k" }), 0
+
+local function wrap_lru_detach(node)
+    if node.prev then node.prev.next = node.next else _wrap_head = node.next end
+    if node.next then node.next.prev = node.prev else _wrap_tail = node.prev end
+    node.prev, node.next = nil, nil
+end
+
+local function wrap_lru_push_head(node)
+    node.prev, node.next = nil, _wrap_head
+    if _wrap_head then _wrap_head.prev = node else _wrap_tail = node end
+    _wrap_head = node
+end
+
+function ui.wrap_lines_cached(font, text, max_w, scale)
+    local safe = ui.utf8_sanitize(text)
+    if not font or not font.getWrap then return { safe } end
+    local pw = math.max(40, math.floor((tonumber(max_w) or 200) * (tonumber(scale) or 1) + 0.5))
+    local fid = _font_id_map[font]
+    if not fid then _next_font_id = _next_font_id + 1; fid = _next_font_id; _font_id_map[font] = fid end
+    local key = tostring(fid) .. ":" .. tostring(pw) .. ":" .. safe
+    local node = _wrap_map[key]
+    if node then
+        _wrap_hits = _wrap_hits + 1
+        if node ~= _wrap_head then wrap_lru_detach(node); wrap_lru_push_head(node) end
+        return node.lines
+    end
+    _wrap_misses = _wrap_misses + 1
+    local _, lines = font:getWrap(safe, pw)
+    if type(lines) ~= "table" or #lines == 0 then lines = { safe } end
+    local entry = { key = key, lines = lines }
+    _wrap_map[key] = entry
+    wrap_lru_push_head(entry)
+    _wrap_size = _wrap_size + 1
+    if _wrap_size > WRAP_CACHE_CAP and _wrap_tail then
+        local old = _wrap_tail
+        wrap_lru_detach(old)
+        _wrap_map[old.key] = nil
+        _wrap_size = _wrap_size - 1
+    end
+    return lines
+end
+
+function ui.get_wrap_cache_stats()
+    return { size = _wrap_size, cap = WRAP_CACHE_CAP, hits = _wrap_hits, misses = _wrap_misses }
+end
+
+function ui.clear_wrap_cache()
+    _wrap_map, _wrap_head, _wrap_tail, _wrap_size, _wrap_hits, _wrap_misses = {}, nil, nil, 0, 0, 0
+end
+
+function ui.clear_render_caches()
+    _font_map_cache, _font_map_count = {}, 0
+    ui.clear_wrap_cache()
 end
 
 local function utf8_char_len(s, i, n)
@@ -839,13 +913,19 @@ function ui.draw_sprite_box(sp, x, y, w, h, opts)
             dy = y + (h - dh) * 0.5
         end
 
-        local prev_sx, prev_sy, prev_sw, prev_sh = G.getScissor()
-        if opts.clip ~= false and inner_w > 0 and inner_h > 0 then
+        local overflows = (dw > inner_w + 0.25) or (dh > inner_h + 0.25)
+            or (dx < x + pad - 0.25) or (dy < y + pad - 0.25)
+            or ((dx + dw) > (x + pad + inner_w) + 0.25) or ((dy + dh) > (y + pad + inner_h) + 0.25)
+        local need_clip = (opts.clip ~= false) and inner_w > 0 and inner_h > 0
+            and (opts.cover == true or opts.clip == true or overflows)
+        local prev_sx, prev_sy, prev_sw, prev_sh
+        if need_clip then
+            prev_sx, prev_sy, prev_sw, prev_sh = G.getScissor()
             ui.set_scissor_logical(x + pad, y + pad, inner_w, inner_h)
         end
         G.setColor(255, 255, 255, opts.alpha or 255)
         G.draw(sp.img, sp.quad, dx, dy, 0, sc, sc)
-        if opts.clip ~= false then
+        if need_clip then
             if prev_sx then G.setScissor(prev_sx, prev_sy, prev_sw, prev_sh)
             else G.setScissor() end
         end

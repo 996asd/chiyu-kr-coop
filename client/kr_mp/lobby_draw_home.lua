@@ -4,6 +4,7 @@ local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 local updater = require("kr_mp.updater")
 local lobby_prefs = require("kr_mp.lobby_prefs")
+local prefs_ui = require("kr_mp.lobby_prefs_ui")
 local ui = require("kr_mp.ui_assets")
 
 local M = {}
@@ -138,8 +139,9 @@ local function draw_sakura_host_guest_cards(ctx, y, compact, sk_disp, sk_p2p)
         border = T.p2_border, border_w = 2, thumbtack = true,
     })
     ui.draw_pill(rx + 14, y + 10, 148, 20, "2P 队友 · 樱花一键直连", T.p2_top, T.p2_border, { 255, 244, 244, 255 }, fm.tiny_bold)
-    add_btn("toggle_privacy", lobby.privacy_mask and "防窥:开" or "防窥:关", rx + card_w - 76, y + 9, 62, 22,
-        lobby.privacy_mask and "azure" or "parchment", { tiny = true })
+    if lobby.privacy_mask then
+        ui.draw_pill(rx + card_w - 86, y + 10, 72, 20, "防窥打码中", T.p1_top, T.p1_border, { 242, 250, 255, 255 }, fm.tiny_bold)
+    end
     ui.text("粘贴樱花地址加入战桌", rx + 14, y + 35, T.ink_text, fm.hero)
 
     local sk_raw_in = lobby.sakura_ip_input or ""
@@ -581,15 +583,21 @@ function M.draw_home(ctx)
         has_issue and "crimson" or "parchment", { tiny = true })
     local chat_on = (lobby.chat_enabled ~= false)
     if lobby.chat and lobby.chat.is_enabled then chat_on = lobby.chat:is_enabled() end
-    local chat_sw_w = 62
-    local chat_sw_x = rep_x - 6 - chat_sw_w
-    add_btn("toggle_chat_enabled", chat_on and "队聊:开" or "队聊:关", chat_sw_x, y + 1, chat_sw_w, 26,
-        chat_on and "parchment" or "crimson", {
-            tiny = true,
-            fg = (not chat_on) and { 255, 240, 234, 255 } or { 38, 102, 48, 255 },
+    local pref_lbl, pref_style = prefs_ui.get_prefs_btn_appearance(lobby)
+    local pref_w = 56
+    local pref_x = rep_x - 6 - pref_w
+    add_btn("toggle_prefs_panel", pref_lbl, pref_x, y + 1, pref_w, 26, pref_style, { tiny = true })
+    local left_edge = pref_x
+    if not chat_on then
+        local chat_sw_w = 58
+        local chat_sw_x = pref_x - 6 - chat_sw_w
+        add_btn("toggle_chat_enabled", "队聊:关", chat_sw_x, y + 1, chat_sw_w, 26, "crimson", {
+            tiny = true, fg = { 255, 240, 234, 255 },
         })
+        left_edge = chat_sw_x
+    end
     local ver_x = cx + 288
-    local ver_w = chat_sw_x - ver_x - 8
+    local ver_w = left_edge - ver_x - 8
     if ver_w >= 64 then
         local ver_txt = (ver_w >= 146)
             and string.format("FL %s · v%s · F10", tostring(KR_FL_VERSION), proto.MOD_VERSION)

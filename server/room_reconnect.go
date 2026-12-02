@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func (h *Hub) handleDisconnectLocked(c *Client, explicitLeave bool) {
+func (h *Hub) handleDisconnectLocked(c *Client, explicitLeave bool, out *outbox) {
 	code := c.roomCode
 	pid := c.pid
 	c.roomCode = ""
@@ -36,24 +36,24 @@ func (h *Hub) handleDisconnectLocked(c *Client, explicitLeave bool) {
 		if pid == 1 || r.Status != "lobby" {
 			log.Printf("[ROOM %s] P%d left (status=%s explicit=true) -> closing room", code, pid, r.Status)
 			if other != nil && other.Connected && other.Client != nil {
-				other.Client.Send(map[string]any{
+				out.send(other.Client, map[string]any{
 					"t":      "ROOM_CLOSED",
 					"reason": fmt.Sprintf("P%d left the room.", pid),
 				})
 				other.Client.roomCode = ""
 				other.Client.pid = 0
 			}
-			delete(h.rooms, code)
+			h.deleteRoomLocked(code)
 		} else {
 			// Guest explicitly left lobby -> keep Host room open
 			log.Printf("[ROOM %s] P2 explicitly left lobby; keeping room open for Host", code)
 			r.Seats[2] = nil
 			if other != nil && other.Connected && other.Client != nil {
-				other.Client.Send(map[string]any{
+				out.send(other.Client, map[string]any{
 					"t":   "PEER_LEFT",
 					"pid": 2,
 				})
-				h.broadcastRoomStateLocked(r)
+				h.broadcastRoomStateLocked(r, out)
 			}
 		}
 		return
@@ -67,7 +67,7 @@ func (h *Hub) handleDisconnectLocked(c *Client, explicitLeave bool) {
 			lobbyGrace = defaultLobbyReconnectGrace
 		}
 		log.Printf("[ROOM %s] P%d TCP dropped in lobby; holding seat for %v", code, pid, lobbyGrace)
-		h.broadcastRoomStateLocked(r)
+		h.broadcastRoomStateLocked(r, out)
 		return
 	}
 
@@ -77,7 +77,7 @@ func (h *Hub) handleDisconnectLocked(c *Client, explicitLeave bool) {
 		code, pid, r.HighestCompleteTurn, h.reconnectGrace)
 
 	if other != nil && other.Connected && other.Client != nil {
-		other.Client.Send(map[string]any{
+		out.send(other.Client, map[string]any{
 			"t":             "PEER_DISCONNECTED",
 			"pid":           pid,
 			"can_reconnect": true,
@@ -113,40 +113,40 @@ func collectExtraTurnsLocked(r *Room, minTurn int) []ExtraTurn {
 	return extra
 }
 
-func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode != "" {
-		h.handleDisconnectLocked(c, true)
+		h.handleDisconnectLocked(c, true, out)
 	}
 
 	code := strings.ToUpper(strings.TrimSpace(msg.Code))
 	r, ok := h.rooms[code]
 	if !ok {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: room " + code + " not found or expired."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: room " + code + " not found or expired."})
 		return
 	}
 	isLobbyReconnect := (r.Status == "lobby" && len(r.MatchCfgRaw) == 0)
 	if !isLobbyReconnect && len(r.MatchCfgRaw) == 0 {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: match has not started."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: match has not started."})
 		return
 	}
 	pid := msg.Pid
 	if pid != 1 && pid != 2 {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: invalid player slot."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: invalid player slot."})
 		return
 	}
 	seat := r.Seats[pid]
 	if seat == nil {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: player seat empty."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: player seat empty."})
 		return
 	}
 	if seat.Token != "" && msg.Token != seat.Token {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: invalid session token."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: invalid session token."})
 		return
 	}
 
 	// Version/script check
 	if r.ScriptHash != "" && msg.ScriptHash != "" && r.ScriptHash != msg.ScriptHash {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: FL script hash mismatch."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: FL script hash mismatch."})
 		return
 	}
 
@@ -166,15 +166,16 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 	}
 
 	if !isLobbyReconnect && !canHotResume && r.HistoryCapped {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
 		return
 	}
 
-	// If old zombie socket still attached, detach it cleanly
+	// If old zombie socket still attached, detach it cleanly and close AFTER Hub.mu.Unlock()
 	if seat.Client != nil && seat.Client != c {
-		seat.Client.roomCode = ""
-		seat.Client.pid = 0
-		seat.Client.Close()
+		oldClient := seat.Client
+		oldClient.roomCode = ""
+		oldClient.pid = 0
+		out.closeLater(oldClient)
 	}
 
 	seat.Client = c
@@ -204,7 +205,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 			guestName = r.Seats[2].Name
 		}
 		log.Printf("[ROOM %s] P%d lobby RECONNECT accepted! peer_connected=%v", code, pid, otherConn)
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":              "ROOM_REJOINED",
 			"code":           code,
 			"pid":            pid,
@@ -215,7 +216,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 			"peer_connected": otherConn,
 			"peer_ready":     otherReady,
 		})
-		h.broadcastRoomStateLocked(r)
+		h.broadcastRoomStateLocked(r, out)
 		return
 	}
 
@@ -225,7 +226,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 			if mt.Turn < 0 || mt.Turn > r.HighestCompleteTurn+maxTurnAheadWindow || len(mt.Cmds) > maxTurnCmdsBytes {
 				continue
 			}
-			h.ingestTurnLocked(r, pid, mt.Turn, mt.Cmds, nil, "", "", true)
+			h.ingestTurnLocked(r, pid, mt.Turn, mt.Cmds, nil, "", "", true, out)
 		}
 		if r.HistoryCapped && wantFrom <= r.HighestCompleteTurn {
 			seat.Client = nil
@@ -234,7 +235,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 			r.Status = "waiting_reconnect"
 			c.roomCode = ""
 			c.pid = 0
-			c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
+			out.send(c, map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
 			return
 		}
 
@@ -242,7 +243,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 		seat.Loaded = true
 		targetTurn := r.HighestCompleteTurn
 
-		// Joint scan 1: finalized sparse history filtered to turn_id >= want_from_turn
+		// Joint scan 1: finalized sparse history filtered to turn_id >= want_from_turn (copied for lock-free marshal)
 		hotTurns := make([]SparseTurn, 0, 16)
 		for _, st := range r.History {
 			if st.Turn >= wantFrom && st.Turn <= targetTurn {
@@ -266,10 +267,11 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 			r.Seats[1].Loaded && r.Seats[2].Loaded &&
 			!r.Seats[1].CatchingUp && !r.Seats[2].CatchingUp
 
+		h.metricHotResumes.Add(1)
 		log.Printf("[ROOM %s] P%d HOT_RESUME accepted! want_from=%d highest=%d sparse=%d extra=%d my_next_send=%d both_ready=%v",
 			code, pid, wantFrom, targetTurn, len(hotTurns), len(extra), myNextSendTurn, bothReady)
 
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":                     "RECONNECT_STATE",
 			"hot_resume":            true,
 			"code":                  code,
@@ -297,11 +299,13 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 				"paused":     r.Paused,
 				"game_speed": r.GameSpeed,
 			}
+			var targets []*Client
 			for p := 1; p <= 2; p++ {
 				if r.Seats[p] != nil && r.Seats[p].Client != nil {
-					r.Seats[p].Client.Send(pkt)
+					targets = append(targets, r.Seats[p].Client)
 				}
 			}
+			out.broadcast(pkt, targets...)
 		}
 		return
 	}
@@ -311,8 +315,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 
 	targetTurn := r.HighestCompleteTurn
 
-	// Bounded Sparse History: r.History already stores all non-empty finalized turns in [0..targetTurn].
-	// All omitted turns in [0..targetTurn] are deterministically empty ([], []).
+	// Bounded Sparse History: copy slice under Hub.mu; heavy JSON marshaling happens after Hub.mu.Unlock()!
 	history := make([]SparseTurn, len(r.History))
 	copy(history, r.History)
 
@@ -324,10 +327,11 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 		myNextSendTurn = r.InputDelayTurns
 	}
 
+	h.metricColdReconnects.Add(1)
 	log.Printf("[ROOM %s] P%d RECONNECT accepted! target_turn=%d non_empty_turns=%d extra=%d my_next_send=%d",
 		code, pid, targetTurn, len(history), len(extra), myNextSendTurn)
 
-	c.Send(map[string]any{
+	out.send(c, map[string]any{
 		"t":                 "RECONNECT_STATE",
 		"code":              code,
 		"pid":               pid,
@@ -344,7 +348,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 	// Inform teammate that reconnection & fast-forward is in progress
 	other := r.Seats[3-pid]
 	if other != nil && other.Connected && other.Client != nil {
-		other.Client.Send(map[string]any{
+		out.send(other.Client, map[string]any{
 			"t":           "PEER_RECONNECTING",
 			"pid":         pid,
 			"target_turn": targetTurn,
@@ -352,7 +356,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 	}
 }
 
-func (h *Hub) onReconnectDoneLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onReconnectDoneLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid < 1 || c.pid > 2 || r.Seats[c.pid] == nil {
 		return
@@ -375,10 +379,12 @@ func (h *Hub) onReconnectDoneLocked(c *Client, msg *IncomingMsg) {
 			"paused":     r.Paused,
 			"game_speed": r.GameSpeed,
 		}
+		var targets []*Client
 		for pid := 1; pid <= 2; pid++ {
 			if r.Seats[pid].Client != nil {
-				r.Seats[pid].Client.Send(pkt)
+				targets = append(targets, r.Seats[pid].Client)
 			}
 		}
+		out.broadcast(pkt, targets...)
 	}
 }

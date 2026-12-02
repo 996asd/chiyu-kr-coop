@@ -180,6 +180,21 @@ local function wrap_keyboard_callbacks(self)
     end
 end
 
+local function lazy_mod(self, field, mod_name)
+    if self[field] == nil then
+        local ok, m = pcall(require, mod_name)
+        self[field] = (ok and m) or false
+    end
+    return self[field] or nil
+end
+
+local function touch_to_px(x, y)
+    if x >= 0 and x <= 1 and y >= 0 and y <= 1 and love and love.graphics then
+        return x * (love.graphics.getWidth() or 1), y * (love.graphics.getHeight() or 1)
+    end
+    return x, y
+end
+
 local function wrap_pointer_callbacks(self)
     local orig_mousepressed = love.mousepressed
     love.mousepressed = function(x, y, button, istouch, ...)
@@ -187,19 +202,19 @@ local function wrap_pointer_callbacks(self)
         if self.lobby and self.lobby:mousepressed(x, y, button, istouch) then return end
         if overlay:mousepressed(x, y, button, istouch) then return end
         if self.stage_flow and self.stage_flow:mousepressed(x, y, button) then return end
+        local ch = (self.coop and self.coop:is_active()) and lazy_mod(self, "_coop_hud", "kr_mp.coop_hud") or nil
+        if ch and ch.mousepressed and ch.mousepressed(self.coop, x, y, button, istouch) then return end
         if self.ping_wheel and self.ping_wheel:mousepressed(x, y, button, istouch) then return end
-        if orig_mousepressed then
-            return orig_mousepressed(x, y, button, istouch, ...)
-        end
+        if orig_mousepressed then return orig_mousepressed(x, y, button, istouch, ...) end
     end
 
     local orig_mousemoved = love.mousemoved
     love.mousemoved = function(x, y, dx, dy, istouch, ...)
+        local li = (self.lobby and self.lobby.open) and lazy_mod(self, "_lobby_input", "kr_mp.lobby_input") or nil
+        if li and li.mousemoved and li.mousemoved(self.lobby, x, y, dx, dy) then return end
         if self.ping_wheel and self.ping_wheel:mousemoved(x, y) then return end
         if not (self.lobby and self.lobby.open) and overlay:mousemoved(x, y, dx, dy) then return end
-        if orig_mousemoved then
-            return orig_mousemoved(x, y, dx, dy, istouch, ...)
-        end
+        if orig_mousemoved then return orig_mousemoved(x, y, dx, dy, istouch, ...) end
     end
 
     local orig_mousereleased = love.mousereleased
@@ -208,54 +223,70 @@ local function wrap_pointer_callbacks(self)
         if self.lobby and self.lobby:mousereleased(x, y, button) then return end
         if overlay:mousereleased(x, y, button) then return end
         if self.stage_flow and self.stage_flow:mousereleased(x, y, button) then return end
+        local ch = (self.coop and self.coop:is_active()) and lazy_mod(self, "_coop_hud", "kr_mp.coop_hud") or nil
+        if ch and ch.mousereleased and ch.mousereleased(x, y, button) then return end
         if self.ping_wheel and self.ping_wheel:mousereleased(x, y, button, istouch) then return end
-        if orig_mousereleased then
-            return orig_mousereleased(x, y, button, istouch, ...)
-        end
+        if orig_mousereleased then return orig_mousereleased(x, y, button, istouch, ...) end
     end
 
-    -- Android touchscreen safety + Ping Wheel touch routing
+    local orig_wheelmoved = love.wheelmoved
+    love.wheelmoved = function(dx, dy, ...)
+        if self.chat and self.chat.wheelmoved and self.chat:wheelmoved(dx, dy) then return end
+        if self.lobby and self.lobby.open then
+            if self.lobby.wheelmoved then self.lobby:wheelmoved(dx, dy)
+            else
+                local li = lazy_mod(self, "_lobby_input", "kr_mp.lobby_input")
+                if li and li.wheelmoved then li.wheelmoved(self.lobby, dx, dy) end
+            end
+            return
+        end
+        if orig_wheelmoved then return orig_wheelmoved(dx, dy, ...) end
+    end
+
+    -- Android touchscreen safety + Ping Wheel / Slider / Cede touch routing
     local orig_touchpressed = love.touchpressed
     love.touchpressed = function(id, x, y, dx, dy, pressure, ...)
         if (self.chat and self.chat:is_typing()) or (self.lobby and self.lobby.open) then return end
         if overlay:is_point_over_hud(x, y) or (self.stage_flow and self.stage_flow:is_point_over(x, y)) then return end
+        local ch = (self.coop and self.coop:is_active()) and lazy_mod(self, "_coop_hud", "kr_mp.coop_hud") or nil
+        if ch and ch.is_point_over and ch.is_point_over(x, y) then return end
         if self.ping_wheel and self.ping_wheel.touchpressed and self.ping_wheel:touchpressed(id, x, y) then return end
-        if orig_touchpressed then
-            return orig_touchpressed(id, x, y, dx, dy, pressure, ...)
-        end
+        if orig_touchpressed then return orig_touchpressed(id, x, y, dx, dy, pressure, ...) end
     end
 
     local orig_touchmoved = love.touchmoved
     love.touchmoved = function(id, x, y, dx, dy, pressure, ...)
-        if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
+        if self.lobby and self.lobby.open then
+            if self.lobby._active_slider then
+                local li, px, py = lazy_mod(self, "_lobby_input", "kr_mp.lobby_input"), touch_to_px(x, y)
+                if li and li.mousemoved then li.mousemoved(self.lobby, px, py, dx or 0, dy or 0) end
+            end
             return
         end
+        if self.chat and (self.chat:is_typing() or self.chat._consumed_down) then return end
         if self.ping_wheel and self.ping_wheel.touchmoved and self.ping_wheel:touchmoved(id, x, y) then return end
         if overlay._mini_drag then
-            local px, py = x, y
-            if px >= 0 and px <= 1 and py >= 0 and py <= 1 and love and love.graphics then
-                px = px * (love.graphics.getWidth() or 1)
-                py = py * (love.graphics.getHeight() or 1)
-            end
+            local px, py = touch_to_px(x, y)
             overlay:mousemoved(px, py, dx or 0, dy or 0)
             return
         end
         if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then return end
-        if orig_touchmoved then
-            return orig_touchmoved(id, x, y, dx, dy, pressure, ...)
-        end
+        if orig_touchmoved then return orig_touchmoved(id, x, y, dx, dy, pressure, ...) end
     end
 
     local orig_touchreleased = love.touchreleased
     love.touchreleased = function(id, x, y, dx, dy, pressure, ...)
-        if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
+        if self.lobby and self.lobby.open then
+            if self.lobby._active_slider then
+                local px, py = touch_to_px(x, y)
+                self.lobby:mousereleased(px, py, 1)
+            end
             return
         end
+        if self.chat and (self.chat:is_typing() or self.chat._consumed_down) then return end
         if self.ping_wheel and self.ping_wheel.touchreleased and self.ping_wheel:touchreleased(id, x, y) then return end
         if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then return end
-        if orig_touchreleased then
-            return orig_touchreleased(id, x, y, dx, dy, pressure, ...)
-        end
+        if orig_touchreleased then return orig_touchreleased(id, x, y, dx, dy, pressure, ...) end
     end
 end
 

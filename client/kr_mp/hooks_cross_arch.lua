@@ -6,9 +6,26 @@
 --      atan2/cos/sin so Windows UCRT vs Android Bionic never drift enemy/unit coordinates.
 --   3. Canonical tie-breakers on path_db:nearest_nodes, U.find_foremost_enemy (including possession_skill),
 --      and utils_lh.sort_by_strongest_enemy / sort_by_backmost_enemy across differing LuaJIT versions.
---   4. Weak-keyed instance registries so modules orphaned by hero_enhance_mod:clear_hero_script_packages()
+--   4. Pure IEEE-754 deterministic trig (det_sin/det_cos/det_atan2 via det_math.lua) + hump.vector-light
+--      rebind, gated by optional room handshake capability `det_trig = 1` for 100% v2.5.13 backward compat.
+--   5. Weak-keyed instance registries so modules orphaned by hero_enhance_mod:clear_hero_script_packages()
 --      (e.g. U_0 captured by game_scripts-45h.lua across double E:load()) remain 100% guarded.
+local det_math = require("kr_mp.det_math")
+
 local M = {}
+
+local math_sqrt = math.sqrt
+local math_ceil = math.ceil
+local math_floor = math.floor
+local det_sin = det_math.det_sin
+local det_cos = det_math.det_cos
+local det_atan2 = det_math.det_atan2
+local orig_sin = det_math.orig_sin
+local orig_cos = det_math.orig_cos
+local orig_atan2 = det_math.orig_atan2
+local stable_sort = det_math.stable_sort
+
+local det_trig_active = false
 
 -- Single source of truth for FL 8.2.0 simulation utility module names (re-exported by hooks.lua).
 M.FL_UTILS_MODULES = {
@@ -23,13 +40,125 @@ function M.is_possession_context(st)
     return dom ~= nil and (dom._possession_skill_active == true or dom._possession_skill_effect == true)
 end
 
+function M.is_det_trig_active()
+    return det_trig_active
+end
+
+function M.should_use_det_trig(hooks)
+    if not hooks then return false end
+    if hooks._force_det_trig == true then return true end
+    if hooks._force_det_trig == false then return false end
+    if hooks.is_mp_active and hooks:is_mp_active() then
+        local cfg = hooks.coop and hooks.coop.cfg
+        return type(cfg) == "table" and (cfg.det_trig == 1 or cfg.det_trig == true)
+    end
+    if hooks.replay and hooks.replay.is_active and hooks.replay:is_active() then
+        if os.getenv("KR_MP_DET_TRIG") == "1" then return true end
+        local meta = hooks.replay.loaded_rep and hooks.replay.loaded_rep.meta
+        if type(meta) == "table" and (meta.det_trig == 1 or meta.det_trig == true) then return true end
+        if hooks.replay.det_trig == 1 or hooks.replay.det_trig == true then return true end
+    end
+    return false
+end
+
+function M.set_det_trig_active(enabled)
+    local want = (enabled == true)
+    if want == det_trig_active then
+        if want then
+            math.sin = det_sin
+            math.cos = det_cos
+            math.atan2 = det_atan2
+        end
+        return det_trig_active
+    end
+    det_trig_active = want
+    if want then
+        math.sin = det_sin
+        math.cos = det_cos
+        math.atan2 = det_atan2
+    else
+        math.sin = orig_sin
+        math.cos = orig_cos
+        math.atan2 = orig_atan2
+    end
+    return det_trig_active
+end
+
+function M.sync_det_trig(hooks)
+    local want = M.should_use_det_trig(hooks)
+    local prev = det_trig_active
+    M.set_det_trig_active(want)
+    if want ~= prev and hooks and hooks.boot and hooks.boot.log then
+        hooks.boot:log("[DET] Pure IEEE-754 deterministic trig %s (det_trig=%s)",
+            want and "ACTIVATED" or "RESTORED to native libm", tostring(want))
+    end
+    return want
+end
+
 local seen_path_dbs = setmetatable({}, { __mode = "k" })
 local seen_utils = setmetatable({}, { __mode = "k" })
 local seen_utils_lh = setmetatable({}, { __mode = "k" })
+local seen_vectors = setmetatable({}, { __mode = "k" })
+
+local function install_vector_xarch_guards(hooks, V)
+    if type(V) ~= "table" or not (hooks and hooks.wrap_once) then return end
+    if type(V.rotate) == "function" then
+        hooks.wrap_once(V, "rotate", "det_xarch_vec", function(orig_rot)
+            return function(phi, x, y)
+                if det_trig_active then
+                    local c, s = det_cos(phi), det_sin(phi)
+                    return c * x - s * y, s * x + c * y
+                end
+                return orig_rot(phi, x, y)
+            end
+        end)
+    end
+    if type(V.angleTo) == "function" then
+        hooks.wrap_once(V, "angleTo", "det_xarch_vec", function(orig_ang)
+            return function(x, y, u, v)
+                if det_trig_active then
+                    if u and v then
+                        return det_atan2(y, x) - det_atan2(v, u)
+                    end
+                    return det_atan2(y, x)
+                end
+                return orig_ang(x, y, u, v)
+            end
+        end)
+    end
+    if type(V.fromPolar) == "function" then
+        hooks.wrap_once(V, "fromPolar", "det_xarch_vec", function(orig_fp)
+            return function(angle, radius)
+                if det_trig_active then
+                    return det_cos(angle) * radius, det_sin(angle) * radius
+                end
+                return orig_fp(angle, radius)
+            end
+        end)
+    end
+    if type(V.toPolar) == "function" then
+        hooks.wrap_once(V, "toPolar", "det_xarch_vec", function(orig_tp)
+            return function(x, y)
+                if det_trig_active then
+                    return det_atan2(y, x), math_sqrt(x * x + y * y)
+                end
+                return orig_tp(x, y)
+            end
+        end)
+    end
+end
+
+local function cmp_nearest_node(a, b)
+    local da = math_floor((a[4] or 0) * 1e6 + 0.5)
+    local db = math_floor((b[4] or 0) * 1e6 + 0.5)
+    if da ~= db then return da < db end
+    if (a[1] or 0) ~= (b[1] or 0) then return (a[1] or 0) < (b[1] or 0) end
+    if (a[2] or 0) ~= (b[2] or 0) then return (a[2] or 0) < (b[2] or 0) end
+    return (a[3] or 0) < (b[3] or 0)
+end
 
 local function install_path_db_xarch_guards(hooks, P)
     if type(P) ~= "table" then return end
-    local math_sqrt, math_ceil, math_floor = math.sqrt, math.ceil, math.floor
 
     if type(P.predict_enemy_node_advance) == "function" then
         hooks.wrap_once(P, "predict_enemy_node_advance", "det_xarch_pna", function(orig_pna)
@@ -59,17 +188,10 @@ local function install_path_db_xarch_guards(hooks, P)
 
     if type(P.nearest_nodes) == "function" then
         hooks.wrap_once(P, "nearest_nodes", "det_xarch_nn", function(orig_nn)
-            return function(self_p, ...)
-                local nodes = orig_nn(self_p, ...)
+            return function(self_p, a1, a2, a3, a4, a5, a6)
+                local nodes = orig_nn(self_p, a1, a2, a3, a4, a5, a6)
                 if hooks:is_sync_active() and type(nodes) == "table" and #nodes > 1 then
-                    table.sort(nodes, function(a, b)
-                        local da = math_floor((a[4] or 0) * 1e6 + 0.5)
-                        local db = math_floor((b[4] or 0) * 1e6 + 0.5)
-                        if da ~= db then return da < db end
-                        if (a[1] or 0) ~= (b[1] or 0) then return (a[1] or 0) < (b[1] or 0) end
-                        if (a[2] or 0) ~= (b[2] or 0) then return (a[2] or 0) < (b[2] or 0) end
-                        return (a[3] or 0) < (b[3] or 0)
-                    end)
+                    stable_sort(nodes, cmp_nearest_node)
                 end
                 return nodes
             end
@@ -79,7 +201,21 @@ end
 
 local function install_utils_xarch_guards(hooks, U, P_fallback)
     if type(U) ~= "table" then return end
-    local math_sqrt, math_atan2 = math.sqrt, math.atan2
+
+    if type(U.is_inside_ellipse_old) == "function" then
+        hooks.wrap_once(U, "is_inside_ellipse_old", "det_xarch_ell", function(orig_ell)
+            return function(p, center, radius, aspect)
+                if not hooks:is_sync_active() then
+                    return orig_ell(p, center, radius, aspect)
+                end
+                aspect = aspect or 0.7
+                if radius == 0 or aspect == 0 then return false end
+                local rx = (p.x - center.x) / radius
+                local ry = (p.y - center.y) / (radius * aspect)
+                return rx * rx + ry * ry <= 1
+            end
+        end)
+    end
 
     if type(U.walk) == "function" then
         hooks.wrap_once(U, "walk", "det_xarch_walk", function(orig_walk)
@@ -118,7 +254,7 @@ local function install_utils_xarch_guards(hooks, U, P_fallback)
                     return true
                 end
                 if e.heading then
-                    e.heading.angle = math_atan2(vy, vx)
+                    e.heading.angle = det_trig_active and det_atan2(vy, vx) or orig_atan2(vy, vx)
                 end
                 local move = (step < v_len) and step or v_len
                 local sx, sy = move * nx, move * ny
@@ -139,13 +275,13 @@ local function install_utils_xarch_guards(hooks, U, P_fallback)
             return (e1.id or 0) < (e2.id or 0)
         end
         hooks.wrap_once(U, "find_foremost_enemy", "det_xarch_ffe", function(orig_ffe)
-            return function(entities, origin, ...)
-                local first, enemies, ppos = orig_ffe(entities, origin, ...)
+            return function(entities, origin, a3, a4, a5, a6, a7, a8, a9, a10)
+                local first, enemies, ppos = orig_ffe(entities, origin, a3, a4, a5, a6, a7, a8, a9, a10)
                 if hooks:is_sync_active() and type(enemies) == "table" and #enemies > 1 and enemies[1] then
                     if M.is_possession_context(hooks.active_store) then
                         if type(origin) == "table" and origin.x and origin.y then
                             local ox, oy = origin.x, origin.y
-                            table.sort(enemies, function(e1, e2)
+                            stable_sort(enemies, function(e1, e2)
                                 local p1, p2 = e1 and e1.pos, e2 and e2.pos
                                 local d1 = p1 and ((p1.x - ox) * (p1.x - ox) + (p1.y - oy) * (p1.y - oy)) or math.huge
                                 local d2 = p2 and ((p2.x - ox) * (p2.x - ox) + (p2.y - oy) * (p2.y - oy)) or math.huge
@@ -168,7 +304,7 @@ local function install_utils_xarch_guards(hooks, U, P_fallback)
                                 end
                             end
                         end
-                        table.sort(enemies, cmp_ffe_det)
+                        stable_sort(enemies, cmp_ffe_det)
                         first = enemies[1]
                         ppos = first and first.__ffe_pos or ppos
                     end
@@ -194,7 +330,7 @@ local function install_utils_lh_xarch_guards(hooks, ULH, P_fallback)
                 end
                 local ox = origin and origin.x or 0
                 local oy = origin and origin.y or 0
-                table.sort(out, function(e1, e2)
+                stable_sort(out, function(e1, e2)
                     local hp1 = (e1 and e1.health and e1.health.hp) or 0
                     local hp2 = (e2 and e2.health and e2.health.hp) or 0
                     if hp1 ~= hp2 then return hp1 > hp2 end
@@ -223,7 +359,7 @@ local function install_utils_lh_xarch_guards(hooks, ULH, P_fallback)
                 for i = 1, #valid_enemies do
                     out[i] = valid_enemies[i]
                 end
-                table.sort(out, function(e1, e2)
+                stable_sort(out, function(e1, e2)
                     local p1, p2 = e1 and e1.nav_path, e2 and e2.nav_path
                     local n1 = p1 and P:nodes_to_goal(p1.pi, p1.spi, p1.ni) or 0
                     local n2 = p2 and P:nodes_to_goal(p2.pi, p2.spi, p2.ni) or 0
@@ -271,6 +407,20 @@ function M.install(hooks)
     end
     for ULH_tbl in orig_pairs(seen_utils_lh) do
         install_utils_lh_xarch_guards(hooks, ULH_tbl, P_main)
+    end
+
+    for _, vmod in ipairs({ "hump.vector-light", "klua.vector" }) do
+        local V = package.loaded[vmod]
+        if type(V) ~= "table" then
+            local ok_v, loaded_v = pcall(require, vmod)
+            if ok_v and type(loaded_v) == "table" then V = loaded_v end
+        end
+        if type(V) == "table" then
+            seen_vectors[V] = true
+        end
+    end
+    for V_tbl in orig_pairs(seen_vectors) do
+        install_vector_xarch_guards(hooks, V_tbl)
     end
 end
 

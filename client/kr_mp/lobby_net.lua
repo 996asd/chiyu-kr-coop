@@ -2,6 +2,7 @@
 -- Extracted from lobby_ui.lua to keep LAN/Sakura/Online connection lifecycle & auto-reconnect cohesive.
 local proto = require("kr_mp.proto")
 local lobby_prefs = require("kr_mp.lobby_prefs")
+local lobby_room = require("kr_mp.lobby_room")
 local autotest = require("kr_mp.autotest")
 local stage_flow = require("kr_mp.stage_flow")
 
@@ -23,6 +24,11 @@ function M.exit_dead_online_room(self, reason_toast)
     self._pending_lobby_reconnect = false
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
+    self._det_trig_announced_key = nil
+    if self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     stage_flow:reset()
     if self.chat then self.chat:reset() end
     self:clear_saved_session()
@@ -70,6 +76,11 @@ function M.broadcast_room_state(self)
 end
 
 function M.host_lan_room(self)
+    if self.room then
+        self.room.host_det_trig = lobby_room.LOCAL_DET_TRIG
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     local port = tonumber(os.getenv("KR_MP_PORT")) or proto.DEFAULT_TCP_PORT
     local ok, res = self.transport:host_lan(port, {
         name = self.room.name,
@@ -84,9 +95,11 @@ function M.host_lan_room(self)
     self.local_pid = 1
     self.online_room_code = nil
     self.online_token = nil
+    self._det_trig_announced_key = nil
     self.peer_connected = false
     self.peer_ready = false
     self.local_ready = true
+    self.ensure_room_defaults(self.room)
     self.peer_name = "等待 2P 加入..."
     self.peer_mod_ver = nil
     self.peer_os = nil
@@ -152,6 +165,8 @@ function M.on_lan_connected(self, target_ip, target_port)
         self.transport:send(self.lockstep:build_hot_resume_req())
         return
     end
+
+    self._det_trig_announced_key = nil
 
     if info and info.cold_reconnect then
         local sess = info.cold_reconnect
@@ -357,6 +372,12 @@ function M.refresh_online_rooms(self)
 end
 
 function M.send_create_online_room(self, password, is_public)
+    if self.room then
+        self.room.host_det_trig = lobby_room.LOCAL_DET_TRIG
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
+    self._det_trig_announced_key = nil
     self.ensure_room_defaults(self.room)
     self.transport:send({
         t = "CREATE_ROOM",
@@ -476,6 +497,11 @@ function M.leave_room(self)
     self._pending_lobby_reconnect = false
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
+    self._det_trig_announced_key = nil
+    if self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     stage_flow:reset()
     if self.chat then self.chat:reset() end
     if self.transport:is_online() and self.transport:is_connected() then
@@ -669,6 +695,10 @@ function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
     self.peer_connected = false
     self.peer_ready = false
     self.peer_name = is_probe and "等待 2P 加入..." or "已断开"
+    if self.role == "host" and self.room and not (self.lockstep and self.lockstep:is_active()) then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     if self.lockstep and self.lockstep:is_active() then
         if is_probe and self.lockstep.phase == "WAIT_RECONNECT" then
             return

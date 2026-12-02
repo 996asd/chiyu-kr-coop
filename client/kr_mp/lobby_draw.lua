@@ -9,6 +9,7 @@ local lobby_prefs = require("kr_mp.lobby_prefs")
 local ime_win = require("kr_mp.ime_win")
 local ui = require("kr_mp.ui_assets")
 local home_view = require("kr_mp.lobby_draw_home")
+local prefs_ui = require("kr_mp.lobby_prefs_ui")
 local modals = require("kr_mp.lobby_draw_modals")
 local skills_modal = require("kr_mp.lobby_draw_skills")
 local sakura_modal = require("kr_mp.lobby_draw_sakura")
@@ -276,7 +277,7 @@ end
 
 local function draw_room_footer(ctx, y, is_host, link_ok)
     local lobby, cx, cw, add_btn = ctx.lobby, ctx.cx, ctx.cw, ctx.add_btn
-    local cta_h, close_w, rep_w, chat_w, sw_w = 42, 104, 88, 78, 76
+    local cta_h, close_w, rep_w, chat_w = 42, 104, 88, 78
     local diag = lobby.boot and lobby.boot.diagnostics
     local has_issue = (diag ~= nil and (diag.has_unread_issue == true or diag.prev_issue_fname ~= nil))
     local chat_on = (lobby.chat_enabled ~= false)
@@ -287,9 +288,10 @@ local function draw_room_footer(ctx, y, is_host, link_ok)
         or (chat_open and "收起聊天" or (chat_unread > 0 and string.format("聊天(%d)", chat_unread) or "聊天"))
     local chat_style = (not chat_on) and "parchment"
         or (chat_open and "azure" or (chat_unread > 0 and "battle" or "wood"))
-    local main_w = cw - close_w - rep_w - chat_w - sw_w - 32
+    local sw_w = (not chat_on) and 76 or 0
+    local main_w = cw - close_w - rep_w - chat_w - (sw_w > 0 and (sw_w + 32) or 24)
     local sw_x = cx + main_w + 8
-    local chat_x = sw_x + sw_w + 8
+    local chat_x = sw_w > 0 and (sw_x + sw_w + 8) or (cx + main_w + 8)
     local rep_x = chat_x + chat_w + 8
     local disc_lbl = lobby.transport:is_online() and "公网连接断开 · 重连中..." or "已与房主断开连接"
     if is_host then
@@ -319,11 +321,11 @@ local function draw_room_footer(ctx, y, is_host, link_ok)
         add_btn("toggle_ready", ready_lbl,
             cx, y, main_w, cta_h, "battle", { large = true, disabled = not link_ok, radius = 9 })
     end
-    add_btn("toggle_chat_enabled", chat_on and "队聊:开" or "队聊:关", sw_x, y, sw_w, cta_h,
-        chat_on and "parchment" or "crimson", {
-            small = true, radius = 9,
-            fg = (not chat_on) and { 255, 240, 234, 255 } or { 38, 102, 48, 255 },
+    if sw_w > 0 then
+        add_btn("toggle_chat_enabled", "队聊:关", sw_x, y, sw_w, cta_h, "crimson", {
+            small = true, radius = 9, fg = { 255, 240, 234, 255 },
         })
+    end
     add_btn("toggle_room_chat", chat_lbl, chat_x, y, chat_w, cta_h, chat_style, {
         small = true, radius = 9, disabled = not chat_on,
     })
@@ -385,17 +387,9 @@ local function draw_room(ctx)
         net_style = "parchment"
     end
     local info_w = is_host and 166 or 154
-    if is_host and not lobby.transport:is_online() then
-        add_btn("copy_net_info", net_info, cx + 136, y, 138, 24, net_style, {
-            tiny = true, fg = net_fg or T.ink_sub,
-        })
-        add_btn("toggle_privacy", lobby.privacy_mask and "隐" or "显", cx + 136 + 140, y, 26, 24,
-            lobby.privacy_mask and "azure" or "parchment", { tiny = true })
-    else
-        add_btn("copy_net_info", net_info, cx + 136, y, info_w, 24, net_style, {
-            tiny = true, fg = net_fg or T.ink_sub,
-        })
-    end
+    add_btn("copy_net_info", net_info, cx + 136, y, info_w, 24, net_style, {
+        tiny = true, fg = net_fg or T.ink_sub,
+    })
 
     if lobby.voice then
         local v_ok, v_mode, v_talk = lobby.voice.supported, lobby.voice.mode, lobby.voice.local_talking
@@ -423,9 +417,10 @@ local function draw_room(ctx)
     end
 
     local delay_style = (d_turns >= 9) and "azure" or "parchment"
-    add_btn("delay_cycle", delay_lbl, cx + cw - 216, y, 122, 24, delay_style, { tiny = true, active = (d_turns >= 4 and d_turns < 9) })
-    add_btn("toggle_tower_marks", marks_on and "塔底徽记:开" or "塔底徽记:关", cx + cw - 88, y, 88, 24,
-        marks_on and "wood" or "parchment", { tiny = true, fg = marks_on and { 226, 255, 218, 255 } or T.ink_sub })
+    local pref_lbl, pref_style = prefs_ui.get_prefs_btn_appearance(lobby)
+    local pref_w = 64
+    add_btn("delay_cycle", delay_lbl, cx + cw - pref_w - 6 - 130, y, 130, 24, delay_style, { tiny = true, active = (d_turns >= 4 and d_turns < 9) })
+    add_btn("toggle_prefs_panel", pref_lbl, cx + cw - pref_w, y, pref_w, 24, pref_style, { tiny = true })
 
     y = y + 29
     G.setColor(T.parchment_line[1], T.parchment_line[2], T.parchment_line[3], 145)
@@ -539,6 +534,9 @@ function M.draw(lobby)
         powers = modals.draw_powers,
     }
 
+    if lobby.sub_modal ~= nil then
+        lobby.prefs_panel_open = false
+    end
     local g_draw = global_drawers[lobby.sub_modal]
     if g_draw then
         g_draw(ctx)
@@ -554,10 +552,9 @@ function M.draw(lobby)
         draw_room(ctx)
     end
 
-    lobby.buttons = btns
     local focus_box_id = lobby.focused_field and (lobby.focused_field .. "_box") or nil
     local found_focus_rect = nil
-    local allow_hover = not proto.is_android()
+    local allow_hover = (not proto.is_android()) and (not lobby.prefs_panel_open)
     for _, b in ipairs(btns) do
         if focus_box_id and b.id == focus_box_id then
             found_focus_rect = { x = b.x, y = b.y, w = b.w, h = b.h }
@@ -567,17 +564,24 @@ function M.draw(lobby)
             ui.draw_button(b, hover, font_map)
         end
     end
-    if found_focus_rect then
-        lobby._focus_rect_logical = found_focus_rect
-        update_lobby_ime_rect(lobby, scale, ox, oy)
-        local fspec = lobby.focused_field and lobby_prefs.FIELD_SPECS[lobby.focused_field]
-        if (fspec and fspec.utf8 or (type(lobby.ime_text) == "string" and #lobby.ime_text > 0))
-            and lobby.ime_candidates then
-            ime_win.draw_candidate_bar(G, T, ui, font_map, lobby.ime_candidates,
-                found_focus_rect.x, found_focus_rect.y, 400, { input_h = found_focus_rect.h })
-        end
-    elseif not lobby.focused_field then
+    if lobby.prefs_panel_open == true and lobby.sub_modal == nil then
+        lobby.buttons = prefs_ui.draw_popover(ctx)
         lobby._focus_rect_logical = nil
+    else
+        lobby._prefs_panel_rect = nil
+        lobby.buttons = btns
+        if found_focus_rect then
+            lobby._focus_rect_logical = found_focus_rect
+            update_lobby_ime_rect(lobby, scale, ox, oy)
+            local fspec = lobby.focused_field and lobby_prefs.FIELD_SPECS[lobby.focused_field]
+            if (fspec and fspec.utf8 or (type(lobby.ime_text) == "string" and #lobby.ime_text > 0))
+                and lobby.ime_candidates then
+                ime_win.draw_candidate_bar(G, T, ui, font_map, lobby.ime_candidates,
+                    found_focus_rect.x, found_focus_rect.y, 400, { input_h = found_focus_rect.h })
+            end
+        elseif not lobby.focused_field then
+            lobby._focus_rect_logical = nil
+        end
     end
 
     ui.end_transform()

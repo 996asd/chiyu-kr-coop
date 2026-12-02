@@ -178,12 +178,12 @@ func TestHubBugReportProtocolAndHTTPAuth(t *testing.T) {
 	hub := NewHubWithLimits(50, 100, 10, 4, 60*time.Second)
 	hub.SetReportStore(store)
 
-	c := &Client{remoteIP: "198.51.100.77", hub: hub, sendCh: make(chan []byte, 16), done: make(chan struct{})}
+	c := &Client{remoteIP: "198.51.100.77", hub: hub, sendCh: make(chan outboundFrame, 16), done: make(chan struct{})}
 	hub.TryRegisterClient(c)
 
 	// 1. SERVER_HELLO advertises report_ok: true
 	hub.HandleMessage(c, &IncomingMsg{Type: "HELLO", Proto: ProtocolVer})
-	rawHello := <-c.sendCh
+	rawHello, _ := (<-c.sendCh).encode()
 	var hello map[string]any
 	_ = json.Unmarshal(rawHello, &hello)
 	if hello["t"] != "SERVER_HELLO" || hello["report_ok"] != true {
@@ -196,7 +196,7 @@ func TestHubBugReportProtocolAndHTTPAuth(t *testing.T) {
 		Note:   "第37关英雄开大不同步",
 		Report: sampleValidReport(37, "desync"),
 	})
-	rawResp := <-c.sendCh
+	rawResp, _ := (<-c.sendCh).encode()
 	var resp map[string]any
 	_ = json.Unmarshal(rawResp, &resp)
 	if resp["t"] != "BUG_REPORT_OK" {

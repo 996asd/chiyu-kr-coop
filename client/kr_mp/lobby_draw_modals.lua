@@ -426,39 +426,96 @@ function M.draw_towers(ctx)
     end
 end
 
+local function voice_status_palette(sev)
+    if sev == "error" then return { 176, 40, 34, 245 }, { 112, 22, 18, 255 }, { 168, 36, 30, 255 } end
+    if sev == "warn" then return { 184, 114, 22, 245 }, { 118, 68, 12, 255 }, { 164, 88, 16, 255 } end
+    if sev == "ok" then return { 38, 128, 62, 240 }, { 24, 84, 40, 255 }, { 32, 108, 48, 255 } end
+    return { 46, 98, 152, 240 }, { 26, 58, 98, 255 }, { 42, 86, 134, 255 }
+end
+
+local function trunc_dev(name, max_b)
+    local s = tostring(name or "")
+    if #s == 0 then return "系统默认" end
+    if ui and type(ui.utf8_trunc_head) == "function" then
+        return ui.utf8_trunc_head(s, max_b or 24, "..")
+    end
+    return (#s > (max_b or 24)) and (s:sub(1, (max_b or 24) - 2) .. "..") or s
+end
+
 function M.draw_voice(ctx)
     local lobby, G, T, cx, cw, py, fm, add_btn = ctx.lobby, ctx.G, ctx.T, ctx.cx, ctx.cw, ctx.py, ctx.font_map, ctx.add_btn
-    local y = py + 44
-    ui.text("在这里可以随时调整你的麦克风音量、队友声音大小，以及战斗中说话提示标的显示样式（对局顶部点「调音」也能随时改）。",
-        cx, y + 4, T.ink_sub, fm.tiny, cw - 98, "left")
-    add_btn("modal_back", "返回战桌", cx + cw - 88, y, 88, 28, "battle", { small = true })
-    y = y + 38
+    local y = py + 40
+    ui.text("可自由切换麦克风/扬声器、调节增益与队友音量，并对照黄线刻度校准自由麦门限（局内顶部「调音」同步生效）。",
+        cx, y + 5, T.ink_sub, fm.tiny, cw - 98, "left")
+    add_btn("modal_back", "返回战桌", cx + cw - 88, y, 88, 26, "battle", { small = true })
+    y = y + 32
 
     local v = lobby.voice
     local is_mob = proto.is_android()
+    local st_d = (v and v.get_status_detail) and v:get_status_detail()
+        or { code = "ok", label = "正常", hint = "音频设备就绪 √", severity = "ok" }
+    local st_bg, st_bd, st_txt = voice_status_palette(st_d.severity)
+    local vad_base_pos, vad_eff_pos = 0.09, 0.09
+    if v and v.get_vad_meter_pos then vad_base_pos, vad_eff_pos = v:get_vad_meter_pos() end
 
-    -- Card 1: Local Mic Gain + Live Input Meter + Self Test
-    ui.draw_parchment_card(cx, y, cw, 118, { border = T.p1_border, border_w = 1.8, radius = 9 })
-    ui.draw_pill(cx + 14, y + 12, 118, 21, "我的麦克风收音", T.p1_top, T.p1_border, { 242, 250, 255, 255 }, fm.tiny_bold)
+    -- Card 1: Local Mic Gain + Live Input Meter (with VAD threshold vertical tick) + Diagnostics + Self Test
+    ui.draw_parchment_card(cx, y, cw, 134, {
+        border = (st_d.severity == "error") and { 190, 48, 38, 245 } or T.p1_border, border_w = 1.8, radius = 9,
+    })
+    ui.draw_pill(cx + 12, y + 10, 108, 21, "我的麦克风收音", T.p1_top, T.p1_border, { 242, 250, 255, 255 }, fm.tiny_bold)
     local loc_lvl = math.max(0, math.min(1, tonumber(v.local_level) or 0))
-    ui.text("实时音量：", cx + 146, y + 16, T.ink_sub, fm.tiny)
-    local mtr_x, mtr_y, mtr_w, mtr_h = cx + 206, y + 17, 376, 11
+    ui.text("实时音量：", cx + 128, y + 14, T.ink_sub, fm.tiny)
+    local mtr_x, mtr_y, mtr_w, mtr_h = cx + 188, y + 14, 392, 12
     G.setColor(26, 15, 7, 225)
     G.rectangle("fill", mtr_x, mtr_y, mtr_w, mtr_h, 5, 5)
-    if loc_lvl > 0.02 then
-        ui.draw_vgrad_rect(mtr_x + 1, mtr_y + 1, math.max(3, math.floor((mtr_w - 2) * loc_lvl)), mtr_h - 2,
-            T.emerald_top, T.emerald_bot, 4)
+    if loc_lvl > 0.015 then
+        local over_vad = (v.mode ~= "vad") or (loc_lvl >= vad_base_pos)
+        local ft = over_vad and T.emerald_top or { 64, 156, 114, 235 }
+        local fb = over_vad and T.emerald_bot or { 40, 108, 78, 235 }
+        ui.draw_vgrad_rect(mtr_x + 1, mtr_y + 1, math.max(3, math.floor((mtr_w - 2) * loc_lvl)), mtr_h - 2, ft, fb, 4)
     end
     G.setColor(148, 108, 52, 210)
     G.setLineWidth(1.1)
     G.rectangle("line", mtr_x, mtr_y, mtr_w, mtr_h, 5, 5)
-    add_btn("voice_self_test", v.self_test and "关闭试麦监听" or "开启本机试麦", cx + cw - 124, y + 10, 110, 24,
+    -- Free-mic VAD threshold vertical tick line (click meter in VAD mode to tune directly)
+    local vad_x = mtr_x + 1 + math.floor((mtr_w - 2) * vad_base_pos)
+    if v.mode == "vad" then
+        G.setColor(255, 214, 66, 255)
+        G.setLineWidth(2.2)
+        G.line(vad_x, mtr_y - 3, vad_x, mtr_y + mtr_h + 3)
+        if (vad_eff_pos - vad_base_pos) >= 0.02 then
+            local ex = mtr_x + 1 + math.floor((mtr_w - 2) * vad_eff_pos)
+            G.setColor(255, 146, 56, 215)
+            G.setLineWidth(1.4)
+            G.line(ex, mtr_y - 2, ex, mtr_y + mtr_h + 2)
+        end
+        add_btn("voice_vad_set", "", mtr_x, mtr_y - 4, mtr_w, mtr_h + 8, "slider_hit", {
+            slider_min = 0.0, slider_max = 0.20, no_draw = true,
+        })
+    else
+        G.setColor(220, 178, 86, 145)
+        G.setLineWidth(1.3)
+        G.line(vad_x, mtr_y, vad_x, mtr_y + mtr_h)
+    end
+    add_btn("voice_self_test", v.self_test and "关闭试麦监听" or "开启本机试麦", cx + cw - 122, y + 8, 110, 24,
         v.self_test and "battle" or "wood", { tiny = true })
 
+    -- Status Diagnostics + Echo Suppression + Redetect Strip
+    ui.draw_pill(cx + 12, y + 37, 94, 20, tostring(st_d.label or "正常"), st_bg, st_bd, { 255, 252, 244, 255 }, fm.tiny_bold)
+    local diag_msg = (v.mode == "vad" and st_d.severity == "ok")
+        and (tostring(st_d.hint) .. " · 绿条越过黄竖线即触发自由麦（点绿条可调门限）")
+        or tostring(st_d.hint or "")
+    ui.text(diag_msg, cx + 112, y + 40, st_txt, fm.tiny, cw - 322, "left")
+    local echo_on = (v.echo_suppress ~= false)
+    add_btn("voice_toggle_echo", echo_on and "防回声:开" or "防回声:关", cx + cw - 204, y + 36, 94, 22,
+        echo_on and "azure" or "parchment", { tiny = true })
+    add_btn("voice_redetect_devs", "重检设备", cx + cw - 104, y + 36, 92, 22,
+        (st_d.severity == "error" or st_d.severity == "warn") and "battle" or "wood", { tiny = true })
+
     local mic_g = tonumber(v.mic_gain) or 1.0
-    ui.text("麦克风增益：", cx + 14, y + 48, T.ink_text, fm.small_bold)
-    add_btn("voice_mic_step", "-20%", cx + 96, y + 43, 48, 26, "wood", { tiny = true, delta = -0.2 })
-    local bar1_x, bar1_y, bar1_w, bar1_h = cx + 150, y + 45, 428, 22
+    ui.text("麦克风增益：", cx + 12, y + 68, T.ink_text, fm.small_bold)
+    add_btn("voice_mic_step", "-20%", cx + 96, y + 64, 48, 25, "wood", { tiny = true, delta = -0.2 })
+    local bar1_x, bar1_y, bar1_w, bar1_h = cx + 150, y + 66, 428, 21
     local f1 = math.max(0, math.min(1, (mic_g - 0.4) / 1.6))
     G.setColor(26, 15, 7, 232)
     G.rectangle("fill", bar1_x, bar1_y, bar1_w, bar1_h, 6, 6)
@@ -471,11 +528,11 @@ function M.draw_voice(ctx)
     G.rectangle("line", bar1_x, bar1_y, bar1_w, bar1_h, 6, 6)
     ui.print_shadow(string.format("%d%%（点击进度条可直调）", math.floor(mic_g * 100 + 0.5)),
         bar1_x, bar1_y + (bar1_h - ui.font_h(fm.tiny_bold)) * 0.5, { 255, 250, 234, 255 }, bar1_w, "center", nil, fm.tiny_bold)
-    add_btn("voice_mic_set", "", bar1_x, y + 43, bar1_w, 26, "slider_hit", { slider_min = 0.4, slider_max = 2.0, no_draw = true })
-    add_btn("voice_mic_step", "+20%", bar1_x + bar1_w + 6, y + 43, 48, 26, "wood", { tiny = true, delta = 0.2 })
-    add_btn("voice_mic_set", "默认100%", bar1_x + bar1_w + 60, y + 43, 78, 26, "parchment", { tiny = true, val = 1.0 })
+    add_btn("voice_mic_set", "", bar1_x, y + 64, bar1_w, 25, "slider_hit", { slider_min = 0.4, slider_max = 2.0, no_draw = true })
+    add_btn("voice_mic_step", "+20%", bar1_x + bar1_w + 6, y + 64, 48, 25, "wood", { tiny = true, delta = 0.2 })
+    add_btn("voice_mic_set", "默认100%", bar1_x + bar1_w + 60, y + 64, 78, 25, "parchment", { tiny = true, val = 1.0 })
 
-    ui.text("收音模式：", cx + 14, y + 83, T.ink_text, fm.small_bold)
+    ui.text("收音模式：", cx + 12, y + 101, T.ink_text, fm.small_bold)
     local modes = {
         { id = "ptt",  lbl = is_mob and "按住说话 (防杂音)" or "按键说话 (按住 V 键)" },
         { id = "vad",  lbl = "自由麦 (说话自动收音)" },
@@ -484,19 +541,45 @@ function M.draw_voice(ctx)
     for idx_m, mm in ipairs(modes) do
         local act = (v.mode == mm.id)
         local st_m = act and (mm.id == "mute" and "crimson" or "battle") or "parchment"
-        add_btn("voice_set_mode", mm.lbl, cx + 96 + (idx_m - 1) * (201 + 8), y + 78, 201, 27, st_m, { tiny = true, mode = mm.id })
+        add_btn("voice_set_mode", mm.lbl, cx + 96 + (idx_m - 1) * (201 + 8), y + 97, 201, 26, st_m, { tiny = true, mode = mm.id })
     end
-    y = y + 128
+    y = y + 141
 
-    -- Card 2: Peer Playback Volume + Mute
-    ui.draw_parchment_card(cx, y, cw, 82, { border = T.p2_border, border_w = 1.8, radius = 9 })
-    ui.draw_pill(cx + 14, y + 12, 118, 21, "队友语音音量", T.p2_top, T.p2_border, { 255, 244, 244, 255 }, fm.tiny_bold)
-    ui.text("觉得队友声音太小或太响，可直接点击下方音量条调节（最高可放大至 180%）。", cx + 144, y + 16, T.ink_sub, fm.tiny)
+    -- Card 2: Multi-Device Audio Switching (Mic & Speaker)
+    local devs = (v and v.get_devices) and v:get_devices() or nil
+    local in_cur = (devs and devs.selected_in ~= "" and devs.selected_in) or "系统默认"
+    local out_cur = (devs and devs.selected_out ~= "" and devs.selected_out) or "系统默认"
+    local in_n = (devs and tonumber(devs.in_count)) or (v and v.in_devs) or 0
+    local out_n = (devs and tonumber(devs.out_count)) or (v and v.out_devs) or 0
+    ui.draw_parchment_card(cx, y, cw, 64, { border = { 138, 94, 40, 235 }, border_w = 1.6, radius = 9 })
+    local half_w = math.floor((cw - 32) / 2)
+    ui.draw_pill(cx + 12, y + 10, 62, 20, "麦克风", T.p1_top, T.p1_border, { 242, 250, 255, 255 }, fm.tiny_bold)
+    local in_disp = trunc_dev(in_cur, 22) .. ((devs and devs.in_fallback) and "(已回退)" or "")
+    ui.text(in_disp, cx + 80, y + 13, T.ink_text, fm.tiny_bold, half_w - 156, "left")
+    add_btn("voice_cycle_in_dev", string.format("切换麦(%d)", in_n), cx + 12 + half_w - 76, y + 8, 76, 24, "wood", { tiny = true })
+
+    local rx2 = cx + 20 + half_w
+    ui.draw_pill(rx2, y + 10, 62, 20, "扬声器", T.p2_top, T.p2_border, { 255, 244, 244, 255 }, fm.tiny_bold)
+    local out_disp = is_mob and "安卓系统默认" or (trunc_dev(out_cur, 20) .. ((devs and devs.out_fallback) and "(已回退)" or ""))
+    ui.text(out_disp, rx2 + 68, y + 13, T.ink_text, fm.tiny_bold, half_w - 160, "left")
+    if not is_mob then
+        add_btn("voice_cycle_out_dev", string.format("切扬声器(%d)", out_n), rx2 + half_w - 86, y + 8, 86, 24, "wood", { tiny = true })
+    else
+        ui.draw_pill(rx2 + half_w - 80, y + 10, 80, 20, "系统路由", T.wood_mid, T.ink_dark, T.gold_bright, fm.tiny_bold)
+    end
+    ui.text("切换后自动记忆并即时热重启收放音；拔插耳机或找不到上次保存设备时，将自动回退系统默认设备（零哑火）。",
+        cx + 12, y + 39, T.ink_muted, fm.tiny, cw - 24, "left")
+    y = y + 71
+
+    -- Card 3: Peer Playback Volume + Mute
+    ui.draw_parchment_card(cx, y, cw, 74, { border = T.p2_border, border_w = 1.8, radius = 9 })
+    ui.draw_pill(cx + 12, y + 10, 112, 20, "队友语音音量", T.p2_top, T.p2_border, { 255, 244, 244, 255 }, fm.tiny_bold)
+    ui.text("觉得队友声音太小或太响，可直接点击下方音量条调节（最高可放大至 180%，已内置软限幅防破音）。", cx + 132, y + 13, T.ink_sub, fm.tiny)
 
     local peer_v = v.peer_muted and 0 or (tonumber(v.peer_volume) or 1.0)
-    ui.text("队友音量：", cx + 14, y + 47, T.ink_text, fm.small_bold)
-    add_btn("voice_peer_step", "-20%", cx + 96, y + 42, 48, 26, "wood", { tiny = true, delta = -0.2 })
-    local bar2_x, bar2_y, bar2_w, bar2_h = cx + 150, y + 44, 428, 22
+    ui.text("队友音量：", cx + 12, y + 43, T.ink_text, fm.small_bold)
+    add_btn("voice_peer_step", "-20%", cx + 96, y + 38, 48, 25, "wood", { tiny = true, delta = -0.2 })
+    local bar2_x, bar2_y, bar2_w, bar2_h = cx + 150, y + 40, 428, 21
     local f2 = math.max(0, math.min(1, peer_v / 1.8))
     G.setColor(26, 15, 7, 232)
     G.rectangle("fill", bar2_x, bar2_y, bar2_w, bar2_h, 6, 6)
@@ -509,27 +592,27 @@ function M.draw_voice(ctx)
     G.rectangle("line", bar2_x, bar2_y, bar2_w, bar2_h, 6, 6)
     ui.print_shadow(v.peer_muted and "已静音（点击恢复）" or string.format("%d%%", math.floor(peer_v * 100 + 0.5)),
         bar2_x, bar2_y + (bar2_h - ui.font_h(fm.tiny_bold)) * 0.5, { 255, 250, 234, 255 }, bar2_w, "center", nil, fm.tiny_bold)
-    add_btn("voice_peer_set", "", bar2_x, y + 42, bar2_w, 26, "slider_hit", { slider_min = 0.0, slider_max = 1.8, no_draw = true })
-    add_btn("voice_peer_step", "+20%", bar2_x + bar2_w + 6, y + 42, 48, 26, "wood", { tiny = true, delta = 0.2 })
-    add_btn("voice_peer_mute", v.peer_muted and "取消静音" or "静音队友", bar2_x + bar2_w + 60, y + 42, 78, 26,
+    add_btn("voice_peer_set", "", bar2_x, y + 38, bar2_w, 25, "slider_hit", { slider_min = 0.0, slider_max = 1.8, no_draw = true })
+    add_btn("voice_peer_step", "+20%", bar2_x + bar2_w + 6, y + 38, 48, 25, "wood", { tiny = true, delta = 0.2 })
+    add_btn("voice_peer_mute", v.peer_muted and "取消静音" or "静音队友", bar2_x + bar2_w + 60, y + 38, 78, 25,
         v.peer_muted and "crimson" or "parchment", { tiny = true })
-    y = y + 92
+    y = y + 81
 
-    -- Card 3: In-Battle Speaking Indicator Style
-    ui.draw_parchment_card(cx, y, cw, 92, { border = { 138, 94, 40, 245 }, border_w = 1.8, radius = 9 })
-    ui.draw_pill(cx + 14, y + 12, 152, 21, "战斗中说话图标显示", T.wood_mid, T.ink_dark, T.gold_bright, fm.tiny_bold)
-    ui.text("默认使用「极简微标」，仅在顶栏下方显示极小半透明音浪小标，绝不遮挡战场！", cx + 178, y + 16, T.ink_sub, fm.tiny)
+    -- Card 4: In-Battle Speaking Indicator Style
+    ui.draw_parchment_card(cx, y, cw, 74, { border = { 138, 94, 40, 245 }, border_w = 1.8, radius = 9 })
+    ui.draw_pill(cx + 12, y + 10, 146, 20, "战斗中说话图标显示", T.wood_mid, T.ink_dark, T.gold_bright, fm.tiny_bold)
+    ui.text("默认「极简微标」，仅在顶栏下方显示半透明音浪小标，绝不遮挡战场！", cx + 166, y + 13, T.ink_sub, fm.tiny)
 
     local styles = {
         { id = "compact", lbl = "极简微标 (默认 · 轻巧不遮屏)" },
         { id = "off",     lbl = "完全关闭 (最纯净 · 仅听声音)" },
         { id = "card",    lbl = "醒目大卡 (带头像 · 适合直播)" },
     }
-    local sw_s = math.floor((cw - 28 - 16) / 3)
+    local sw_s = math.floor((cw - 24 - 16) / 3)
     for idx_s, st_it in ipairs(styles) do
         local act = ((v.indicator_style or "compact") == st_it.id)
-        add_btn("voice_style_set", st_it.lbl, cx + 14 + (idx_s - 1) * (sw_s + 8), y + 46, sw_s, 32,
-            act and "azure" or "parchment", { small = true, style_id = st_it.id })
+        add_btn("voice_style_set", st_it.lbl, cx + 12 + (idx_s - 1) * (sw_s + 8), y + 38, sw_s, 28,
+            act and "azure" or "parchment", { tiny = true, style_id = st_it.id })
     end
 end
 
@@ -627,5 +710,51 @@ function M.draw_powers(ctx)
     ui.text("满级科技与成长仅在本局内存生效，绝不修改玩家本地单机存档。",
         tx, y + 77, T.ink_muted, fm.tiny, tw, "left")
 end
+
+-- Co-located Voice Device & Mixer Button Handlers (auto-registered via lobby_draw_server -> lobby_input)
+local VH = {}
+
+function VH.voice_cycle_in_dev(lobby)
+    if not lobby or not lobby.voice or not lobby.voice.cycle_input_device then return end
+    local _, lbl = lobby.voice:cycle_input_device()
+    if lobby.overlay then lobby.overlay:show_toast("麦克风已切换至：" .. tostring(lbl or "系统默认"), 2.4) end
+end
+
+function VH.voice_cycle_out_dev(lobby)
+    if not lobby or not lobby.voice or not lobby.voice.cycle_output_device then return end
+    local _, lbl = lobby.voice:cycle_output_device()
+    if lobby.overlay then lobby.overlay:show_toast("扬声器已切换至：" .. tostring(lbl or "系统默认"), 2.4) end
+end
+
+function VH.voice_redetect_devs(lobby)
+    if not lobby or not lobby.voice or not lobby.voice.redetect_devices then return end
+    local devs = lobby.voice:redetect_devices()
+    if lobby.overlay then
+        lobby.overlay:show_toast(string.format("已重新检测音频设备（麦克风:%d / 扬声器:%d）",
+            tonumber(devs and devs.in_count) or 0, tonumber(devs and devs.out_count) or 0), 2.6)
+    end
+end
+
+function VH.voice_toggle_echo(lobby)
+    if not lobby or not lobby.voice or not lobby.voice.toggle_echo_suppress then return end
+    local on = lobby.voice:toggle_echo_suppress()
+    if lobby.save_prefs then lobby:save_prefs() end
+    if lobby.overlay then
+        lobby.overlay:show_toast(on and "已开启【外放防回声】：外放语音时自动压制回音环路。"
+            or "已关闭【外放防回声】：戴耳机开黑时可更顺畅自由插话。", 2.6)
+    end
+end
+
+function VH.voice_vad_set(lobby, btn)
+    if not lobby or not lobby.voice or not lobby.voice.set_vad_threshold then return end
+    local val = btn and tonumber(btn.val)
+    if not val then return end
+    local th = lobby.voice:set_vad_threshold(val)
+    if lobby.overlay and not (btn and btn._dragging) then
+        lobby.overlay:show_toast(string.format("自由麦触发门限已调至 %.0f%%（绿条越过黄线即收音）", th * 500), 2.2)
+    end
+end
+
+M.BTN_HANDLERS = VH
 
 return M

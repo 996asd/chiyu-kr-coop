@@ -254,9 +254,11 @@ end
 
 function hooks:compact_entity_ids(entities)
     local ids = self.entity_ids
+    local set = self.entity_id_set
+    local pos = self.entity_pos
+    if not set then set = {}; self.entity_id_set = set end
+    if not pos then pos = {}; self.entity_pos = pos end
     local n = #ids
-    local set = {}
-    local pos = {}
     local j = 0
     local prev = nil
     for i = 1, n do
@@ -269,13 +271,14 @@ function hooks:compact_entity_ids(entities)
             set[id] = true
             pos[id] = j
             prev = id
+        elseif id ~= prev then
+            set[id] = nil
+            pos[id] = nil
         end
     end
     for i = j + 1, n do
         ids[i] = nil
     end
-    self.entity_id_set = set
-    self.entity_pos = pos
     self.entity_tombstones = 0
 end
 
@@ -397,6 +400,14 @@ function hooks:on_update(dt)
     end
     if self.replay and self.replay.on_frame_update then
         self.replay:on_frame_update()
+    end
+    if not self:is_sync_active() then
+        if cross_arch.is_det_trig_active() then
+            cross_arch.set_det_trig_active(false)
+        end
+        if hooks_sim.restore_combat_gc then
+            hooks_sim.restore_combat_gc()
+        end
     end
 end
 

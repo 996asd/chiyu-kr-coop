@@ -16,6 +16,23 @@ local clean_module_singletons = {
     balance_towers = nil,
 }
 local preserved_clean_utils = {}
+local fma_disabled = false
+
+function M.disable_jit_fma(hooks)
+    if fma_disabled then return true end
+    local ok = pcall(function()
+        if jit and jit.opt and type(jit.opt.start) == "function" then
+            jit.opt.start("-fma")
+        end
+    end)
+    if ok then
+        fma_disabled = true
+        if hooks and hooks.boot and hooks.boot.log then
+            hooks.boot:log("[DET] Disabled LuaJIT FMA fusion (-fma) for cross-architecture determinism.")
+        end
+    end
+    return ok
+end
 
 local function restore_table_in_place(dst, src, hooks)
     if type(dst) ~= "table" or type(src) ~= "table" then return end
@@ -59,6 +76,7 @@ end
 
 -- Enforce canonical 60Hz (TICK_LENGTH = 1/60) across globals, store, animation DBs, and FL 8.2.0 adaptive_fps.
 function M.enforce_canonical_60hz(hooks, store)
+    M.disable_jit_fma(hooks)
     local canon_tl = 1 / 60
     DRAW_FPS = 60
     TICK_LENGTH = canon_tl

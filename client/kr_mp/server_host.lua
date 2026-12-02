@@ -14,9 +14,9 @@ local server_host = {
     DEFAULT_PORT = proto.DEFAULT_ONLINE_PORT or 17780,
     DEFAULT_HTTP_PORT = 17781,
     VPS_DEPLOY_CMD = "curl -fsSL https://gitee.com/chiyu-studio/chiyu-kr-coop/raw/main/tools/deploy_server.sh | sudo bash",
-    BUILTIN_SERVER_VERSION = "2.5.13",
-    BUILTIN_WIN_SHA256 = "CC5C6BC537DBC32BB963A99804AF8AEEA26A926A0D6CC856A7B0C3E0D2C60506",
-    BUILTIN_WIN_SIZE = 7057408,
+    BUILTIN_SERVER_VERSION = "2.6.0",
+    BUILTIN_WIN_SHA256 = "874C05A560AA2B80E595AEB00C7A1A99EF6002B59D80D5C2483E624A62AB1DD8",
+    BUILTIN_WIN_SIZE = 7119360,
 
     boot = nil,
     overlay = nil,
@@ -26,13 +26,18 @@ local server_host = {
     local_binary_size = 0,
     running = false,
     external_running = false,   -- true if kr-mp-server.exe was already running outside this session
-    managed_proc = nil,         -- { hProcess, pid, port }
+    managed_proc = nil,         -- { hProcess, pid, port, started_at, log_path }
     keep_running_on_exit = true,
     lan_ip = nil,
     last_scan_ts = 0,
     auto_connect_at = nil,      -- scheduled timestamp to auto-connect 127.0.0.1:17780 after launch
     _pending_update_dl_at = nil,
     _auto_start_after_dl = false,
+    EARLY_EXIT_WINDOW_SEC = 3.0,
+    last_start_diag = nil,      -- { kind, title, hint, exit_code, raw_tail }
+    last_start_error = nil,
+    _startup_watch_until = 0,
+    _last_startup_poll_ts = 0,
 
     -- On-demand binary download state
     dl_busy = false,
@@ -283,13 +288,110 @@ local function scan_server_processes(self)
     return pids
 end
 
+local function read_file_tail(path, max_bytes)
+    if type(path) ~= "string" or #path == 0 then return "" end
+    local limit = tonumber(max_bytes) or 4096
+    local raw = win_util.read_file_utf8 and win_util.read_file_utf8(path, limit * 4) or nil
+    if type(raw) == "string" and #raw > 0 then
+        return (#raw > limit) and raw:sub(#raw - limit + 1) or raw
+    end
+    local f = io.open(path, "rb")
+    if not f then return "" end
+    f:seek("set", math.max(0, (f:seek("end") or 0) - limit))
+    local chunk = f:read("*a") or ""
+    f:close()
+    return chunk
+end
+
+local function has_any(hay, needles)
+    for i = 1, #needles do
+        if hay:find(needles[i], 1, true) then return true end
+    end
+    return false
+end
+
+local DIAG_PORT_PATS = { "address already in use", "only one usage of each socket address", "wsaeaddrinuse", "10048" }
+local DIAG_PERM_PATS = { "permission denied", "access is denied", "wsaeacces", "10013", "operation not permitted" }
+local DIAG_CORRUPT_PATS = { "binary_corrupt", "not a valid win32", "bad image", "exec format", "0xc000007b", "0xc000012f" }
+local DIAG_AV_PATS = { "createprocess_failed", "blocked", "defender", "virus" }
+
+-- Classify local kr-mp-server.exe early exit (<3s) or CreateProcess failure into actionable Chinese diagnostics.
+function server_host.diagnose_exit_log(log_text, exit_code, port)
+    local p = tonumber(port) or server_host.DEFAULT_PORT or 17780
+    local raw = tostring(log_text or "")
+    local low, ec, tail = raw:lower(), tonumber(exit_code), ""
+    for line in raw:gmatch("[^\r\n]+") do
+        local c = line:gsub("^%s+", ""):gsub("%s+$", "")
+        if #c > 0 then tail = c end
+    end
+    if #tail > 140 then tail = tail:sub(1, 137) .. "..." end
+
+    if has_any(low, DIAG_PORT_PATS) then
+        return {
+            kind = "port_in_use", exit_code = ec, raw_tail = tail,
+            title = string.format("端口 %d 已被占用", p),
+            hint = string.format("已有旧版服务端或其他程序占用了 TCP %d，请点「清理残留并重启」或关闭占用程序。", p),
+        }
+    elseif has_any(low, DIAG_PERM_PATS) or ec == 5 then
+        return {
+            kind = "permission_denied", exit_code = ec, raw_tail = tail,
+            title = "权限不足或被防火墙阻止监听",
+            hint = string.format("Windows 拒绝监听 TCP %d，请放行防火墙或将 kr-mp-server.exe 加入白名单后重试。", p),
+        }
+    elseif has_any(low, DIAG_CORRUPT_PATS) or ec == 193 or ec == 216 or ec == 0xC000007B or ec == 0xC000012F then
+        return {
+            kind = "binary_corrupt", exit_code = ec, raw_tail = tail,
+            title = "服务端程序文件损坏或不完整",
+            hint = "检测到 kr-mp-server.exe 头部异常或损坏，请点「重下官方服务端」重新校验下载。",
+        }
+    elseif has_any(low, DIAG_AV_PATS) or ec == 0xC0000005 or ec == 0xC0000022
+        or ec == 0xC0000135 or ec == 0xC0000142 or (#tail == 0 and ec ~= nil and ec ~= 0) then
+        return {
+            kind = "av_blocked", exit_code = ec, raw_tail = tail,
+            title = "疑似被安全软件拦截或强杀",
+            hint = "360 / 火绒 / Defender 可能拦截了本机服，请添加信任白名单后重试，或重下官方校验版。",
+        }
+    elseif low:find("bind:", 1, true) and low:find("failed to listen", 1, true) then
+        return {
+            kind = "port_in_use", exit_code = ec, raw_tail = tail,
+            title = string.format("无法监听端口 %d（可能被占用或拦截）", p),
+            hint = (#tail > 0) and ("底层日志：" .. tail) or "请检查端口占用或安全软件拦截。",
+        }
+    end
+    return {
+        kind = "early_exit", exit_code = ec, raw_tail = tail,
+        title = string.format("本机服启动后秒退 (退出码 %s)", tostring(ec or "?")),
+        hint = (#tail > 0) and ("末尾日志：" .. tail) or "未捕获到日志输出，请检查杀软拦截或重新下载服务端。",
+    }
+end
+
+function server_host:clear_start_diag()
+    self.last_start_diag, self.last_start_error = nil, nil
+end
+
 function server_host:poll_managed_proc()
     if not self.managed_proc or not self._k32 then return false end
+    local mp = self.managed_proc
     local code = self._ffi.new("uint32_t[1]", 0)
-    local ok = self._k32.GetExitCodeProcess(self.managed_proc.hProcess, code)
+    local ok = self._k32.GetExitCodeProcess(mp.hProcess, code)
     if ok == 0 or tonumber(code[0]) ~= 259 then -- 259 = STILL_ACTIVE
-        pcall(self._k32.CloseHandle, self.managed_proc.hProcess)
-        self.managed_proc = nil
+        local exit_code = (ok ~= 0) and (tonumber(code[0]) or 0) or nil
+        pcall(self._k32.CloseHandle, mp.hProcess)
+        self.managed_proc, self._startup_watch_until = nil, 0
+        local elapsed = now_sec() - (mp.started_at or 0)
+        if elapsed <= (self.EARLY_EXIT_WINDOW_SEC or 3.0) + 0.25 then
+            local diag = server_host.diagnose_exit_log(read_file_tail(mp.log_path, 4096), exit_code, mp.port)
+            self.last_start_diag = diag
+            self.last_start_error = diag.title .. "：" .. diag.hint
+            self.auto_connect_at, self.running = nil, false
+            if self.boot then
+                self.boot:log("[SERVER_HOST] Early exit (%.2fs, code=%s, kind=%s): %s | %s",
+                    elapsed, tostring(exit_code), tostring(diag.kind), tostring(diag.title), tostring(diag.raw_tail))
+            end
+            if self.overlay then
+                self.overlay:show_toast("本机服启动秒退：" .. diag.title .. "（" .. diag.hint .. "）", 6.0)
+            end
+        end
         return false
     end
     return true
@@ -623,34 +725,48 @@ function server_host:start_local_server(lobby)
         return true, "downloading"
     end
 
+    self:clear_start_diag()
+    local head_ok = false
+    if get_file_size(self.binary_path) >= 512 * 1024 then
+        local bf = io.open(self.binary_path, "rb")
+        if bf then head_ok = (bf:read(2) == "MZ"); bf:close() end
+    end
+    if not head_ok then
+        local diag = server_host.diagnose_exit_log("binary_corrupt", 193, self.DEFAULT_PORT)
+        self.last_start_diag, self.last_start_error = diag, diag.title .. "：" .. diag.hint
+        return false, self.last_start_error
+    end
+
     local ffi, k32 = self._ffi, self._k32
     local cmd = string.format('"%s" -addr :%d -http 127.0.0.1:%d -grace 300',
         self.binary_path, self.DEFAULT_PORT, self.DEFAULT_HTTP_PORT)
-    local cmd_buf = ffi.new("char[?]", #cmd + 1, cmd)
-    local si = ffi.new("KR_STARTUPINFOA")
+    local cmd_buf, si, pi = ffi.new("char[?]", #cmd + 1, cmd), ffi.new("KR_STARTUPINFOA"), ffi.new("KR_PROCESS_INFORMATION")
     si.cb = ffi.sizeof(si)
-    local pi = ffi.new("KR_PROCESS_INFORMATION")
-    local workdir = self.binary_path:match("^(.*)[/\\][^/\\]+$")
+    local workdir = self.binary_path:match("^(.*)[/\\][^/\\]+$") or self:get_download_target_dir()
+    local log_path = workdir .. "\\kr-mp-server.log"
 
-    local ok = k32.CreateProcessA(nil, cmd_buf, nil, nil, 0, 0x08000000, nil, workdir, si, pi) -- CREATE_NO_WINDOW
+    local sa = ffi.new("KR_SECURITY_ATTRIBUTES")
+    sa.nLength, sa.lpSecurityDescriptor, sa.bInheritHandle = ffi.sizeof(sa), nil, 1
+    local hLog = k32.CreateFileA(log_path, 0x40000000, 3, sa, 2, 0x80, nil)
+    local log_ok, inherit = (hLog ~= nil and tonumber(ffi.cast("intptr_t", hLog)) ~= -1), 0
+    if log_ok then
+        si.dwFlags, si.hStdOutput, si.hStdError, inherit = 0x00000100, hLog, hLog, 1 -- STARTF_USESTDHANDLES
+    end
+
+    local ok = k32.CreateProcessA(nil, cmd_buf, nil, nil, inherit, 0x08000000, nil, workdir, si, pi) -- CREATE_NO_WINDOW
+    if log_ok then pcall(k32.CloseHandle, hLog) end
     if ok == 0 then
-        return false, "启动 kr-mp-server.exe 失败（可能被安全软件拦截）"
+        local diag = server_host.diagnose_exit_log("createprocess_failed", nil, self.DEFAULT_PORT)
+        self.last_start_diag, self.last_start_error = diag, diag.title .. "：" .. diag.hint
+        return false, self.last_start_error
     end
     k32.CloseHandle(pi.hThread)
-    self.managed_proc = {
-        hProcess = pi.hProcess,
-        pid = tonumber(pi.dwProcessId) or 0,
-        port = self.DEFAULT_PORT,
-    }
-    self.running = true
-    self.external_running = false
-    self.auto_connect_at = now_sec() + 0.45
-    if self.boot then
-        self.boot:log("[SERVER_HOST] Started local kr-mp-server pid=%d port=%d", self.managed_proc.pid, self.DEFAULT_PORT)
-    end
-    if self.overlay then
-        self.overlay:show_toast("本机公网中继服已无黑框启动（TCP 17780），正在自动连接...", 3.0)
-    end
+    local now = now_sec()
+    self.managed_proc = { hProcess = pi.hProcess, pid = tonumber(pi.dwProcessId) or 0, port = self.DEFAULT_PORT, started_at = now, log_path = log_path }
+    self.running, self.external_running = true, false
+    self._startup_watch_until, self._last_startup_poll_ts, self.auto_connect_at = now + (self.EARLY_EXIT_WINDOW_SEC or 3.0), now, now + 0.55
+    if self.boot then self.boot:log("[SERVER_HOST] Started local kr-mp-server pid=%d port=%d log=%s", self.managed_proc.pid, self.DEFAULT_PORT, log_path) end
+    if self.overlay then self.overlay:show_toast("本机公网中继服已无黑框启动（TCP 17780），正在自检并自动连接...", 3.0) end
     return true
 end
 
@@ -679,6 +795,8 @@ function server_host:stop_local_server()
     self.running = false
     self.external_running = false
     self.auto_connect_at = nil
+    self._startup_watch_until = 0
+    self:clear_start_diag()
     if stopped and self.boot then
         self.boot:log("[SERVER_HOST] Stopped local kr-mp-server.")
     end
@@ -774,9 +892,27 @@ function server_host:update(dt, lobby)
         self:start_download(true, true)
     end
 
+    -- 1c. High-frequency early-exit probe during first 3s after spawn (catches port conflicts / AV kills before auto-connect)
+    local now = now_sec()
+    if self.managed_proc and (self._startup_watch_until or 0) > 0 then
+        if now <= self._startup_watch_until then
+            if (now - (self._last_startup_poll_ts or 0)) >= 0.10 then
+                self._last_startup_poll_ts = now
+                if not self:poll_managed_proc() then
+                    self.running = false
+                end
+            end
+        else
+            self._startup_watch_until = 0
+        end
+    end
+
     -- 2. Deferred auto-connect to 127.0.0.1:17780 once server finishes binding port
-    if self.auto_connect_at and now_sec() >= self.auto_connect_at then
+    if self.auto_connect_at and now >= self.auto_connect_at then
         self.auto_connect_at = nil
+        if self.managed_proc and not self:poll_managed_proc() then
+            self.running = false
+        end
         if lobby and self.running then
             local addr = "127.0.0.1:" .. tostring(self.DEFAULT_PORT)
             lobby.server_input = addr

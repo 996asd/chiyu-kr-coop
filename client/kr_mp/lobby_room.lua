@@ -10,6 +10,7 @@ local stage_flow = require("kr_mp.stage_flow")
 
 local M = {}
 
+M.LOCAL_DET_TRIG = 1
 M.DELAY_TIERS = { 2, 3, 4, 6, 9, 12 }
 
 M.DELAY_LABELS = {
@@ -124,6 +125,44 @@ function M.cycle_level_mode(target, maybe_lobby)
     return nxt.id, lbl
 end
 
+function M.resolve_room_det_trig(lobby, r)
+    if type(r) ~= "table" then return nil end
+    if lobby and lobby.role == "host" and lobby.peer_connected == false then
+        return nil
+    end
+    if r.det_trig == 1 or r.det_trig == true then
+        return 1
+    end
+    if (r.host_det_trig == 1 or r.host_det_trig == true)
+        and (r.guest_det_trig == 1 or r.guest_det_trig == true) then
+        return 1
+    end
+    return nil
+end
+
+function M.announce_guest_det_trig(lobby)
+    if type(lobby) ~= "table" or lobby.role ~= "client" or type(lobby.transport) ~= "table" then return false end
+    if lobby._in_det_trig_announce or lobby._in_send_guest_update then return false end
+    if type(lobby.transport.is_connected) ~= "function" then return false end
+    if lobby.is_room_link_alive and not lobby:is_room_link_alive() then return false end
+    if not lobby.transport:is_connected() then return false end
+    local key = tostring(lobby.online_room_code or lobby.last_direct_host or "lan") .. ":" .. tostring(lobby.transport)
+    if lobby._det_trig_announced_key == key then return false end
+    lobby._det_trig_announced_key = key
+    lobby._in_det_trig_announce = true
+    local sent = false
+    if type(lobby.transport.is_online) == "function" and lobby.transport:is_online() then
+        if lobby.server_voice_ok == true then
+            sent = transport.send_compat(lobby.transport, "patch", { det_trig = M.LOCAL_DET_TRIG }) == true
+        end
+    else
+        sent = M.send_guest_update(lobby, { room_patch = { det_trig = M.LOCAL_DET_TRIG } }) == true
+    end
+    lobby._in_det_trig_announce = false
+    if not sent then lobby._det_trig_announced_key = nil end
+    return sent
+end
+
 function M.ensure_room_defaults(r)
     if not r then return end
     if not r.heroes then r.heroes = { catalog.DEFAULT_HERO_1 or 53, catalog.DEFAULT_HERO_2 or 54 } end
@@ -142,6 +181,20 @@ function M.ensure_room_defaults(r)
     r.input_delay_turns = M.normalize_delay_turns(r.input_delay_turns)
     if r.auto_next_stage == nil then r.auto_next_stage = true end
     loadout.normalize_room_loadout(r)
+    local loaded_lb = package.loaded["kr_mp.lobby_ui"]
+    if type(loaded_lb) == "table" and loaded_lb.room == r then
+        if loaded_lb.role == "host" then
+            r.host_det_trig = M.LOCAL_DET_TRIG
+            if not loaded_lb.peer_connected then
+                r.guest_det_trig = nil
+                r.det_trig = nil
+            elseif r.guest_det_trig == 1 then
+                r.det_trig = 1
+            end
+        elseif loaded_lb.role == "client" and r.host_det_trig == 1 and r.guest_det_trig ~= 1 and r.det_trig ~= 1 then
+            M.announce_guest_det_trig(loaded_lb)
+        end
+    end
 end
 
 -- === Guest Configuration Sync (Native SET_GUEST + Legacy Online Compat Relay) ===
@@ -151,12 +204,15 @@ function M.send_guest_update(lobby, extra)
         if lobby.overlay then lobby.overlay:show_toast("与房间连接已断开，请等待自动重连或退出重进！", 3.5) end
         return false
     end
+    lobby._in_send_guest_update = true
     M.ensure_room_defaults(lobby.room)
+    lobby._in_send_guest_update = false
     local pkt = {
         t = "SET_GUEST",
         hero_idx = lobby.room and lobby.room.heroes and lobby.room.heroes[2] or (catalog.DEFAULT_HERO_2 or 54),
         reinf = lobby.room and lobby.room.reinforcements and lobby.room.reinforcements[2] or loadout.DEFAULT_REINF,
         ready = lobby.local_ready,
+        det_trig = M.LOCAL_DET_TRIG,
     }
     if extra and extra.level_idx then pkt.level_idx = extra.level_idx end
     if extra and extra.hero_skills_p2 then pkt.hero_skills_p2 = extra.hero_skills_p2 end
@@ -203,11 +259,20 @@ function M.apply_guest_patch(lobby, patch)
     if type(patch) ~= "table" or not lobby or not lobby.room then return false end
     M.ensure_room_defaults(lobby.room)
     local r = lobby.room
-    local changed, toast = false, nil
+    local changed, pref_changed, toast = false, false, nil
+
+    if patch.det_trig == 1 or patch.det_trig == true then
+        if r.guest_det_trig ~= 1 or r.det_trig ~= 1 then
+            r.host_det_trig = M.LOCAL_DET_TRIG
+            r.guest_det_trig = 1
+            r.det_trig = 1
+            changed = true
+        end
+    end
 
     if type(patch.hero_skills_p2) == "table" then
         r.hero_skills.p2 = hero_skills.normalize_seat_config(patch.hero_skills_p2, r.heroes[2])
-        changed = true
+        changed, pref_changed = true, true
         local b = hero_skills.get_summary_badge(r.hero_skills, 2, r.heroes[2])
         toast = "2P 队友已调整英雄技能：" .. (b or "默认自动成长")
     end
@@ -286,7 +351,9 @@ function M.apply_guest_patch(lobby, patch)
     end
 
     if changed then
-        lobby:save_prefs()
+        if (pref_changed or toast ~= nil) and lobby.save_prefs then
+            lobby:save_prefs()
+        end
         if toast and lobby.overlay then lobby.overlay:show_toast(toast, 2.4) end
     end
     return changed
@@ -396,6 +463,10 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
     self.peer_connected = peer_ok
     self.local_ready = true
     self.peer_ready = rdy_ok
+    if not peer_ok and self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     self.view = "room"
     self.sub_modal = nil
     self.open = true
@@ -496,6 +567,7 @@ function M.host_start_match(self, is_chain)
     if turn_ticks >= 6 and user_floor_delay < 9 then
         floor_match_delay = 2
     end
+    local det_trig_on = M.resolve_room_det_trig(self, self.room)
     local cfg = {
         match_id = match_id,
         level_idx = self.room.level_idx,
@@ -503,6 +575,7 @@ function M.host_start_match(self, is_chain)
         level_difficulty = self.room.level_difficulty or 2,
         seed = seed,
         tick_len = 1 / 60,
+        det_trig = det_trig_on,
         turn_ticks = turn_ticks,
         input_delay_turns = match_delay_turns,
         floor_delay_turns = floor_match_delay,
@@ -552,6 +625,7 @@ function M.toggle_ready(self, force_ready)
         ready = self.local_ready,
         hero_idx = self.room and self.room.heroes and self.room.heroes[2] or (catalog.DEFAULT_HERO_2 or 54),
         reinf = self.room and self.room.reinforcements and self.room.reinforcements[2] or loadout.DEFAULT_REINF,
+        det_trig = M.LOCAL_DET_TRIG,
     })
     if not sent_ok then
         self.local_ready = not next_state

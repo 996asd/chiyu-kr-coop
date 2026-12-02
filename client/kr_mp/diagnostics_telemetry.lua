@@ -430,11 +430,61 @@ end
 
 -- === Auto-Triage, Fingerprinting & Executive _summary Builder ===
 
+local WRAPPER_LUA_FILES = {
+    ["boot.lua"] = true,
+    ["hooks.lua"] = true,
+}
+
+local WRAPPER_FUNC_NAMES = {
+    xpcall = true,
+    pcall = true,
+    error = true,
+    assert = true,
+}
+
+local function normalize_arch(raw)
+    if type(raw) ~= "string" then return nil end
+    local low = raw:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if low == "" or low == "unknown" or low == "?" then return nil end
+    if low == "x86_64" or low == "x64" or low == "amd64" or low == "win64" then return "x86_64" end
+    if low == "arm64" or low == "aarch64" or low == "arm64-v8a" then return "arm64" end
+    if low == "x86" or low == "i386" or low == "i686" or low == "win32" then return "x86" end
+    if low == "arm" or low == "armeabi-v7a" or low == "armv7" then return "arm" end
+    return low
+end
+
+local function infer_arch(explicit_arch, os_name, is_android)
+    local norm = normalize_arch(explicit_arch)
+    if norm then return norm end
+    if is_android == true then return "arm64" end
+    if type(os_name) == "string" then
+        local low = os_name:lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if low == "android" or low == "ios" then return "arm64" end
+        if low == "windows" then return "x86_64" end
+    end
+    return nil
+end
+
+local function has_non_uh_modification(integ)
+    if type(integ) ~= "table" or integ.status ~= "modified" then return false end
+    local mods = (type(integ.modified) == "table") and integ.modified or {}
+    local miss = (type(integ.missing) == "table") and integ.missing or {}
+    if #miss > 0 then return true end
+    if #mods == 0 then return true end
+    for i = 1, #mods do
+        local rel = tostring(mods[i] or ""):gsub("%b()$", ""):gsub("\\", "/"):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+        if rel ~= "" and rel ~= "uh.lua" and not rel:match("/uh%.lua$") then
+            return true
+        end
+    end
+    return false
+end
+
 local function detect_hero_skill_mismatch(report)
     local cfg = report.blackbox and report.blackbox.cfg
     local rs = report.runtime_snapshot
     if type(cfg) ~= "table" or type(cfg.hero_skills) ~= "table" or type(rs) ~= "table" or type(rs.heroes) ~= "table" then
-        return nil
+        return nil, nil
     end
     for i = 1, #rs.heroes do
         local hs = rs.heroes[i]
@@ -444,27 +494,112 @@ local function detect_hero_skill_mismatch(report)
             for sk, want_lv in pairs(sc.levels) do
                 local live = hs.skills[sk]
                 if type(live) == "table" and tonumber(want_lv) then
-                    if want_lv == 0 and (tonumber(live.lv) or 0) > 0 then
-                        return string.format("P%d:%s.%s(want=0,live=%d)", hs.pid, tostring(hs.tpl), sk, tonumber(live.lv) or 0)
-                    elseif want_lv > 0 and (tonumber(live.lv) or 0) ~= want_lv then
-                        return string.format("P%d:%s.%s(want=%d,live=%d)", hs.pid, tostring(hs.tpl), sk, want_lv, tonumber(live.lv) or 0)
+                    local live_lv = tonumber(live.lv) or 0
+                    local tpl = tostring(hs.tpl or "unknown")
+                    local norm_fp = tpl:gsub("%s+", "_") .. "." .. tostring(sk):gsub("%b()", ""):gsub("%s+", "_")
+                    if want_lv == 0 and live_lv > 0 then
+                        return string.format("P%d:%s.%s(want=0,live=%d)", hs.pid, tpl, sk, live_lv), norm_fp
+                    elseif want_lv > 0 and live_lv ~= want_lv then
+                        return string.format("P%d:%s.%s(want=%d,live=%d)", hs.pid, tpl, sk, want_lv, live_lv), norm_fp
                     end
                 end
             end
         end
     end
-    return nil
+    return nil, nil
 end
 
-local function extract_crash_frame(tb)
-    if type(tb) ~= "string" or #tb == 0 then return "unknown" end
-    local first_line = tb:match("^([^\r\n]+)") or tb
-    local file, line = first_line:match("([%w_%-%.]+%.lua):(%d+)")
-    if file and line then return file .. ":" .. line end
-    for f, l in tb:gmatch("([%w_%-%.]+%.lua):(%d+)") do
-        if f ~= "boot.lua" then return f .. ":" .. l end
+local function normalize_err_kind(first_line)
+    if type(first_line) ~= "string" then return nil end
+    local msg = first_line:gsub("^%s*[Ee]rror:%s*", "")
+    msg = msg:gsub("^%[string \"[^\"]*\"%]:%d+:%s*", "")
+    msg = msg:gsub("^.-%.lua:%d+:%s*", "")
+    msg = msg:gsub("^%s+", ""):gsub("%s+$", "")
+    if #msg == 0 then return nil end
+
+    local idx_name = msg:match("attempt to index %w+ '([%w_]+)' %(a nil value%)")
+    if idx_name then return "nil_index:" .. idx_name end
+    if msg:find("attempt to index", 1, true) and msg:find("nil", 1, true) then
+        return "nil_index"
     end
-    return "lua_error"
+    local call_name = msg:match("attempt to call %w+ '([%w_]+)' %(a nil value%)")
+    if call_name then return "nil_call:" .. call_name end
+    if msg:find("attempt to call", 1, true) and msg:find("nil", 1, true) then
+        return "nil_call"
+    end
+    if msg:find("attempt to perform arithmetic", 1, true) then return "arith_err" end
+    if msg:find("attempt to compare", 1, true) then return "compare_err" end
+    if msg:find("attempt to concatenate", 1, true) then return "concat_err" end
+    local bad_fn = msg:match("bad argument #%d+ to '([%w_%.]+)'")
+    if bad_fn then return "bad_arg:" .. bad_fn end
+    if msg:find("stack overflow", 1, true) then return "stack_overflow" end
+
+    local norm = msg:lower()
+    norm = norm:gsub("0x%x+", "0x")
+    norm = norm:gsub("#%d+", "#n")
+    norm = norm:gsub(":%d+", "")
+    norm = norm:gsub("%d+", "n")
+    norm = norm:gsub("[^%w_]+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    if #norm > 28 then norm = norm:sub(1, 28):gsub("_+$", "") end
+    return (#norm > 0) and norm or nil
+end
+
+local function extract_crash_info(tb)
+    if type(tb) ~= "string" or #tb == 0 then return "unknown", nil end
+    local first_line = tb:match("^([^\r\n]+)") or tb
+    local err_kind = normalize_err_kind(first_line)
+    local head_file, head_line = first_line:match("([%w_%-%.]+%.lua):(%d+)")
+
+    local first_app = nil
+    local first_any = nil
+    local head_match = nil
+    local line_no = 0
+    for ln in tb:gmatch("[^\r\n]+") do
+        line_no = line_no + 1
+        if line_no > 1 then
+            local is_c = ln:match("^%s*%[C%]:") ~= nil
+            local raw_fn = ln:match("in function '([%w_%.:%-]+)'")
+            local is_wrap_fn = raw_fn ~= nil and WRAPPER_FUNC_NAMES[raw_fn:lower()] == true
+            if not is_c and not is_wrap_fn then
+                local f, l = ln:match("([%w_%-%.]+%.lua):(%d+)")
+                if f and l then
+                    local fn = (raw_fn and not WRAPPER_FUNC_NAMES[raw_fn:lower()]) and raw_fn or nil
+                    local frame = { file = f, line = l, fn = fn, is_wrap = (WRAPPER_LUA_FILES[f:lower()] == true) }
+                    if not first_any then first_any = frame end
+                    if not frame.is_wrap then
+                        if not first_app then first_app = frame end
+                        if head_file and head_line and f == head_file and l == head_line and not head_match then
+                            head_match = frame
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local chosen = nil
+    if head_file and head_line and not WRAPPER_LUA_FILES[head_file:lower()] then
+        chosen = head_match or { file = head_file, line = head_line, fn = nil }
+    elseif first_app then
+        chosen = first_app
+    elseif first_any then
+        chosen = first_any
+    elseif head_file and head_line then
+        chosen = { file = head_file, line = head_line, fn = nil }
+    end
+
+    local crash_loc = chosen and (chosen.file .. ":" .. chosen.line) or nil
+    local parts = {}
+    if chosen then
+        parts[#parts + 1] = chosen.file
+        if chosen.fn then parts[#parts + 1] = chosen.fn end
+    else
+        parts[#parts + 1] = "lua_error"
+    end
+    if err_kind then
+        parts[#parts + 1] = err_kind
+    end
+    return table.concat(parts, ":"), crash_loc
 end
 
 local function find_first_desync_sub(d)
@@ -491,6 +626,7 @@ function M.build_summary(report)
     local rs = report.runtime_snapshot or {}
     local tags = {}
     local hints = {}
+    local noise_reasons = {}
     local severity = "info"
 
     local function add_tag(t)
@@ -498,8 +634,18 @@ function M.build_summary(report)
         tags[#tags + 1] = t
     end
 
-    if net.peer_mod_ver and env.mod_version and net.peer_mod_ver ~= env.mod_version then
+    local my_arch = infer_arch(env.arch, env.os, env.is_android)
+    local peer_arch = infer_arch(net.peer_arch, net.peer_os, false)
+    local is_cross_arch = (my_arch ~= nil and peer_arch ~= nil and my_arch ~= peer_arch)
+
+    local has_ver_mismatch = (
+        type(net.peer_mod_ver) == "string" and #net.peer_mod_ver > 0
+        and type(env.mod_version) == "string" and #env.mod_version > 0
+        and net.peer_mod_ver ~= env.mod_version
+    )
+    if has_ver_mismatch then
         add_tag("PEER_VERSION_MISMATCH")
+        noise_reasons[#noise_reasons + 1] = "peer_version_mismatch"
         severity = "warn"
         hints[#hints + 1] = string.format("双方补丁版本不一致（本机 v%s vs 队友 v%s），请统一更新到最新版！",
             tostring(env.mod_version), tostring(net.peer_mod_ver))
@@ -508,10 +654,20 @@ function M.build_summary(report)
         add_tag("MODIFIED_CLIENT_FILES")
         severity = "warn"
         hints[#hints + 1] = "检测到本地补丁文件被改动或缺失，建议重新覆盖安装官方补丁。"
+        if has_non_uh_modification(integ) then
+            noise_reasons[#noise_reasons + 1] = "modified_client_files"
+        end
     end
-    if report.crash and type(report.crash.traceback) == "string" and #report.crash.traceback > 0 then
+    if is_cross_arch then
+        add_tag("CROSS_ARCH")
+    end
+
+    local has_crash = (report.crash and type(report.crash.traceback) == "string" and #report.crash.traceback > 0)
+    local crash_fp, crash_loc = nil, nil
+    if has_crash then
         add_tag("LUA_CRASH")
         severity = "critical"
+        crash_fp, crash_loc = extract_crash_info(report.crash.traceback)
     end
 
     local desync_first_sub, desync_diffs = nil, {}
@@ -524,7 +680,7 @@ function M.build_summary(report)
         end
     end
 
-    local skill_mm = detect_hero_skill_mismatch(report)
+    local skill_mm, skill_fp = detect_hero_skill_mismatch(report)
     if skill_mm then
         add_tag("HERO_SKILL_MISMATCH")
         if severity == "info" then severity = "warn" end
@@ -570,22 +726,29 @@ function M.build_summary(report)
         hints[#hints + 1] = string.format("检测到本机画面主线程多次卡顿（最长 %dms），请关闭高占用后台程序。", tonumber(lst.max_ms) or 0)
     end
 
-    -- Build deterministic Sentry-style grouping fingerprint
+    -- Build deterministic Sentry-style grouping fingerprint (stable across comment/line edits)
     local lvl_tag = (m and tonumber(m.level_idx) and m.level_idx > 0) and ("L" .. tostring(m.level_idx)) or "Lobby"
-    local fp_raw
-    if report.crash and report.crash.traceback then
-        fp_raw = "CRASH:" .. extract_crash_frame(report.crash.traceback)
+    local fp_core
+    if has_crash then
+        fp_core = "CRASH:" .. (crash_fp or "lua_error")
     elseif m and m.desync then
-        fp_raw = "DESYNC:" .. lvl_tag .. ":" .. (desync_first_sub or "unknown")
+        local desync_prefix = is_cross_arch and "DESYNC_XARCH:" or "DESYNC:"
+        fp_core = desync_prefix .. lvl_tag .. ":" .. (desync_first_sub or "unknown")
     elseif skill_mm then
-        fp_raw = "SKILL:" .. lvl_tag .. ":" .. skill_mm
+        fp_core = "SKILL:" .. (skill_fp or "unknown")
     elseif last_disc_code then
-        fp_raw = "NET:" .. last_disc_code
+        fp_core = "NET:" .. last_disc_code
     elseif #tags > 0 then
-        fp_raw = "DIAG:" .. tags[1] .. ":" .. lvl_tag
+        fp_core = "DIAG:" .. tags[1] .. ":" .. lvl_tag
     else
-        fp_raw = tostring(report.reason or "manual"):upper() .. ":" .. lvl_tag
+        fp_core = tostring(report.reason or "manual"):upper() .. ":" .. lvl_tag
     end
+
+    local env_noise = (#noise_reasons > 0)
+    if env_noise then
+        add_tag("ENV_NOISE")
+    end
+    local fp_raw = env_noise and ("ENV_NOISE:" .. fp_core) or fp_core
 
     local net_brief = string.format("mode=%s buf=%dms rtt=%d/%d/%dms(jit=%d,n=%d) nstall=%d(%dms) lstall=%d(%dms) disc=%d",
         tostring(net.mode or "?"), math.floor(delay_ms + 0.5),
@@ -600,6 +763,8 @@ function M.build_summary(report)
         peer_ver = net.peer_mod_ver,
         os = env.os,
         peer_os = net.peer_os,
+        arch = my_arch,
+        peer_arch = peer_arch,
         reason = report.reason,
         level = (m and m.level_name) or "大厅",
         level_idx = (m and m.level_idx) or 0,
@@ -607,6 +772,9 @@ function M.build_summary(report)
         severity = severity,
         fingerprint = fp_raw,
         fp_hash = fnv1a_hex(fp_raw),
+        crash_loc = crash_loc,
+        env_noise = env_noise,
+        env_noise_reason = env_noise and table.concat(noise_reasons, "+") or nil,
         tags = tags,
         player_hint = (#hints > 0) and hints[1] or nil,
         desync_first_sub = desync_first_sub,

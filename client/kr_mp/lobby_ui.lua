@@ -479,11 +479,17 @@ function MSG_HANDLERS.ROOM_CREATED(self, msg)
     self.local_pid = 1
     self.online_room_code = msg.code
     self.online_token = msg.token
-    if msg.room then self.room = msg.room end
-    ensure_room_defaults(self.room)
+    self._det_trig_announced_key = nil
     self.peer_connected = false
     self.peer_ready = false
     self.local_ready = true
+    if msg.room then self.room = msg.room end
+    if self.room then
+        self.room.host_det_trig = lobby_room.LOCAL_DET_TRIG
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
+    ensure_room_defaults(self.room)
     self.peer_name = "等待 2P 加入..."
     self.peer_mod_ver = nil
     self.peer_os = nil
@@ -501,6 +507,7 @@ function MSG_HANDLERS.ROOM_JOINED(self, msg)
     self.local_pid = tonumber(msg.pid) or 2
     self.online_room_code = msg.code
     self.online_token = msg.token
+    self._det_trig_announced_key = nil
     if msg.room then self.room = msg.room end
     ensure_room_defaults(self.room)
     self.peer_connected = true
@@ -519,10 +526,19 @@ function MSG_HANDLERS.ROOM_JOINED(self, msg)
 end
 
 function MSG_HANDLERS.PEER_JOINED(self, msg)
+    if msg.room then self.room = msg.room end
+    local had_stale_det = self.room ~= nil and (self.room.guest_det_trig ~= nil or self.room.det_trig ~= nil)
+    if self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     self.peer_connected = true
     self.peer_ready = (msg.peer_ready ~= false)
     self.peer_name = tostring(msg.name or "2P 队友")
-    if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
+    if self.room then ensure_room_defaults(self.room) end
+    if had_stale_det and self.role == "host" and self:is_room_link_alive() then
+        self:broadcast_room_state()
+    end
     if not record_peer_telemetry(self, msg, "online_guest") then
         self.overlay:show_toast("2P 队友已加入房间 #" .. tostring(self.online_room_code) .. "，可以开局了！", 2.2)
     end
@@ -534,6 +550,13 @@ function MSG_HANDLERS.PEER_LEFT(self)
     self.peer_name = "等待 2P 加入..."
     self.peer_mod_ver = nil
     self.peer_os = nil
+    if self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
+    if self.role == "host" and self.transport and self.transport:is_online() and self:is_room_link_alive() then
+        self:broadcast_room_state()
+    end
     self.overlay:show_toast("2P 队友离开了房间。", 3.5)
 end
 
@@ -546,9 +569,10 @@ function MSG_HANDLERS.ROOM_REJOINED(self, msg)
     self.role = (self.local_pid == 1) and "host" or "client"
     self.online_room_code = msg.code or self.online_room_code
     self.online_token = msg.token or self.online_token
-    if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
+    if self.role == "client" then self._det_trig_announced_key = nil end
     self.peer_connected = (msg.peer_connected == true)
     self.peer_ready = (msg.peer_ready == true)
+    if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
     if self.role == "host" and msg.guest_name then self.peer_name = msg.guest_name
     elseif self.role == "client" and msg.host_name then self.peer_name = msg.host_name end
     self.view = "room"
@@ -564,6 +588,11 @@ function MSG_HANDLERS.ROOM_CLOSED(self, msg)
     self._pending_lobby_reconnect = false
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
+    self._det_trig_announced_key = nil
+    if self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
     stage_flow:reset()
     if self.chat then self.chat:reset() end
     self:clear_saved_session()
@@ -636,6 +665,12 @@ local function validate_direct_guest_compat(self, msg, require_version_fields)
 end
 
 local function accept_direct_guest_into_room(self, msg, fallback_from_reconnect)
+    if self.room then
+        self.room.guest_det_trig = nil
+        self.room.det_trig = nil
+    end
+    self.peer_connected = false
+    ensure_room_defaults(self.room)
     self.peer_connected = true
     self.peer_ready = true
     self.peer_name = tostring(msg.name or "2P 队友")
@@ -740,6 +775,7 @@ function MSG_HANDLERS.WELCOME(self, msg)
     if not self.transport:is_online() then
         self:clear_saved_session()
     end
+    self._det_trig_announced_key = nil
     if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
     self.peer_connected = true
     self.local_ready = true
@@ -795,6 +831,9 @@ function MSG_HANDLERS.SET_GUEST(self, msg)
         lobby_input.apply_guest_patch(self, msg.room_patch)
     elseif type(msg.hero_skills_p2) == "table" then
         lobby_input.apply_guest_patch(self, { hero_skills_p2 = msg.hero_skills_p2 })
+    end
+    if msg.det_trig == 1 or msg.det_trig == true then
+        lobby_input.apply_guest_patch(self, { det_trig = 1 })
     end
     if type(msg.reinf) == "string" and #msg.reinf > 0 then
         self.room.reinforcements[2] = loadout.normalize_reinf(msg.reinf)

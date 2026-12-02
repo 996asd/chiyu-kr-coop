@@ -2,8 +2,10 @@
 // Runs under Node.js 22+ with a faithful mock of EdgeOne Blob / KV bindings.
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import vm from "node:vm";
 import { gzipSync } from "node:zlib";
 
 const root = path.resolve(import.meta.dirname, "..", "cloud_report", "functions");
@@ -602,6 +604,207 @@ await test("Handles EdgeOne raw ArrayBuffer stream chunks (plain, gzip, and prox
     env: envOk,
   });
   assert.equal(rPre.status, 200);
+});
+
+// 14. P1-8: GET /reports enriches crash_loc, env_noise, match_seed, level_idx, pid, mode, etc. + legacy fallback
+await test("GET /reports exposes full P1-8 triage metadata (crash_loc, env_noise, match_seed, mode, pid) with legacy fallback", async () => {
+  const p18Kv = createMockKV();
+  globalThis.__KR_TEST_BLOB_STORE = p18Kv;
+
+  // Upload a crash report with crash_loc + env_noise=true + sakura mode
+  const rCrash = await reportMod.onRequest({
+    request: new Request("https://test.edgeone.app/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "eo-connecting-ip": "198.51.100.201" },
+      body: JSON.stringify({
+        note: "崩溃测试备注",
+        report: {
+          format: "kr-mp-report-v1",
+          reason: "crash",
+          env: { mod_version: "2.5.13", os: "Windows", is_android: false },
+          integrity: { status: "modified", modified: ["kr_mp/coop.lua(ABCD123456)"], missing: [] },
+          network: { mode: "sakura", peer_mod_ver: "2.5.13", peer_os: "Windows" },
+          match: { pid: 1, seed: 882244, level_idx: 59, level_name: "L59", net_mode: "sakura" },
+          crash: { traceback: "kr_mp/coop.lua:519: attempt to index field 'gold' (a nil value)" },
+          _summary: {
+            fingerprint: "ENV_NOISE:CRASH:coop.lua:nil_index:gold",
+            fp_hash: "AABBCCDD",
+            crash_loc: "coop.lua:519",
+            env_noise: true,
+            env_noise_reason: "modified_client_files",
+            severity: "critical",
+          },
+        },
+      }),
+    }),
+    env: envOk,
+  });
+  assert.equal(rCrash.status, 200);
+  const crashBody = await rCrash.json();
+
+  // Upload matching 1P + 2P cross-arch DESYNC reports sharing match_seed + level_idx
+  const rP1 = await reportMod.onRequest({
+    request: new Request("https://test.edgeone.app/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "eo-connecting-ip": "198.51.100.202" },
+      body: JSON.stringify({
+        note: "1P 电脑端",
+        report: {
+          format: "kr-mp-report-v1",
+          reason: "desync",
+          env: { mod_version: "2.5.13", os: "Windows", is_android: false },
+          network: { mode: "online", peer_mod_ver: "2.5.13", peer_os: "Android" },
+          match: { pid: 1, seed: 771133, level_idx: 101, level_name: "1代 第1关", desync: { tick: 1800 } },
+          _summary: {
+            fingerprint: "DESYNC_XARCH:L101:enemy",
+            desync_first_sub: "enemy",
+            env_noise: false,
+            severity: "critical",
+          },
+        },
+      }),
+    }),
+    env: envOk,
+  });
+  assert.equal(rP1.status, 200);
+  const p1Body = await rP1.json();
+
+  // Seed sparse legacy report in index/list.json missing modern fields + a malformed traversal code
+  p18Kv._map.set("index/list.json", JSON.stringify([
+    { code: "R-LEG1", mod_ver: "2.4.0", reason: "old_manual", received_at: "2026-09-01 10:00:00 +08:00" },
+    { code: "../secret", mod_ver: "2.4.0", reason: "bad_code" },
+  ]));
+  let badKeyRequested = false;
+  const origGet = p18Kv.get.bind(p18Kv);
+  p18Kv.get = async (k) => {
+    if (String(k).includes("..")) badKeyRequested = true;
+    return origGet(k);
+  };
+
+  const listRes = await reportsListMod.onRequest({
+    request: new Request("https://test.edgeone.app/reports?limit=50", {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    }),
+    env: envOk,
+  });
+  assert.equal(listRes.status, 200);
+  assert.equal(badKeyRequested, false, "hydrateReportItems must validate item.code via normalizeCode() before store.get");
+  const listData = await listRes.json();
+
+  const crashItem = listData.reports.find((x) => x.code === crashBody.code);
+  assert.ok(crashItem);
+  assert.equal(crashItem.crash_loc, "coop.lua:519");
+  assert.equal(crashItem.env_noise, true);
+  assert.equal(crashItem.match_seed, 882244);
+  assert.equal(crashItem.level_idx, 59);
+  assert.equal(crashItem.pid, 1);
+  assert.equal(crashItem.mode, "sakura");
+  assert.equal(crashItem.fingerprint, "ENV_NOISE:CRASH:coop.lua:nil_index:gold");
+  assert.equal(crashItem.ver, "2.5.13");
+  assert.equal(crashItem.arch, "x86_64");
+  assert.equal(crashItem.note, "崩溃测试备注");
+  assert.ok(crashItem.received_at.length > 0);
+
+  const p1Item = listData.reports.find((x) => x.code === p1Body.code);
+  assert.ok(p1Item);
+  assert.equal(p1Item.env_noise, false);
+  assert.equal(p1Item.match_seed, 771133);
+  assert.equal(p1Item.level_idx, 101);
+  assert.equal(p1Item.pid, 1);
+  assert.equal(p1Item.mode, "online");
+  assert.equal(p1Item.desync_tick, 1800);
+  assert.equal(p1Item.desync_first_sub, "enemy");
+  assert.equal(p1Item.fingerprint, "DESYNC_XARCH:L101:enemy");
+
+  const legItem = listData.reports.find((x) => x.code === "R-LEG1");
+  assert.ok(legItem, "legacy item present with graceful fallback defaults");
+  assert.equal(legItem.crash_loc, "");
+  assert.equal(legItem.env_noise, false);
+  assert.equal(legItem.match_seed, 0);
+  assert.equal(legItem.level_idx, 0);
+  assert.equal(legItem.pid, 0);
+  assert.equal(legItem.mode, "");
+  assert.equal(legItem.desync_tick, 0);
+  assert.equal(legItem.desync_first_sub, "");
+  assert.equal(legItem.fingerprint, "");
+  assert.equal(legItem.ver, "2.4.0");
+  assert.equal(legItem.arch, "");
+  assert.equal(legItem.note, "");
+  assert.equal(legItem.received_at, "2026-09-01 10:00:00 +08:00");
+});
+
+// 15. P1-8: /reports strictly rejects write methods (no write endpoints added!)
+await test("GET /reports strictly rejects POST/PUT/DELETE with 405 (read-only contract)", async () => {
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    const res = await reportsListMod.onRequest({
+      request: new Request("https://test.edgeone.app/reports", {
+        method,
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      }),
+      env: envOk,
+    });
+    assert.equal(res.status, 405, `/reports must reject ${method} with 405`);
+  }
+});
+
+// 16. P1-8: Static security, zero-CDN, Modern Web Baseline & syntax verification of cloud_report/index.html
+await test("cloud_report/index.html passes strict XSS/CSP/zero-CDN/Modern Web Baseline & JS syntax checks", async () => {
+  const htmlPath = path.resolve(import.meta.dirname, "..", "cloud_report", "index.html");
+  const rawBytes = fs.readFileSync(htmlPath);
+  assert.equal(
+    rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf,
+    false,
+    "index.html must be UTF-8 without BOM"
+  );
+  const html = rawBytes.toString("utf8");
+
+  // Forbidden HarmonyOS-missing checkmark U+2713
+  assert.equal(html.includes("\u2713"), false, "index.html must not contain U+2713 checkmark (use U+221A)");
+
+  // Strict CSP meta tag
+  assert.match(html, /<meta\s+http-equiv="Content-Security-Policy"/i, "must define strict CSP meta tag");
+  assert.match(html, /default-src\s+'none'/i, "CSP must start with default-src 'none'");
+  assert.match(html, /connect-src\s+'self'/i, "CSP must restrict connect-src to 'self'");
+  assert.match(html, /object-src\s+'none'/i, "CSP must block object-src");
+  assert.match(html, /base-uri\s+'none'/i, "CSP must lock base-uri");
+
+  // Zero dangerous DOM/eval sinks & zero inline JS event attributes
+  assert.equal(/\binnerHTML\b/i.test(html), false, "must NOT use innerHTML anywhere");
+  assert.equal(/\bouterHTML\b/i.test(html), false, "must NOT use outerHTML anywhere");
+  assert.equal(/\binsertAdjacentHTML\b/i.test(html), false, "must NOT use insertAdjacentHTML anywhere");
+  assert.equal(/\bdocument\.write\b/i.test(html), false, "must NOT use document.write anywhere");
+  assert.equal(/\beval\s*\(/i.test(html), false, "must NOT call eval()");
+  assert.equal(/\bnew\s+Function\s*\(/i.test(html), false, "must NOT call new Function()");
+  assert.equal(/\son(?:click|change|input|submit|load|error)\s*=/i.test(html), false, "must NOT use inline DOM event handler attributes");
+
+  // Zero localStorage persistence & zero URL ?token= auth
+  assert.equal(/\blocalStorage\b/.test(html), false, "must NOT store tokens in localStorage");
+  assert.equal(/\?token=/.test(html), false, "must NOT pass token via URL query ?token=");
+  assert.match(html, /Authorization["']?\s*,\s*["']Bearer\s+/, "must authenticate via Authorization: Bearer header");
+
+  // Zero external CDN / third-party URLs
+  assert.equal(/https?:\/\//i.test(html), false, "must NOT load external CDN or remote URLs (zero-CDN domestic instant load)");
+
+  // Modern Web Baseline features required by P1-8 & Modern Web Guidance
+  assert.match(html, /<dialog\b[^>]*>/i, "must use native <dialog>");
+  assert.match(html, /closedby="any"/i, "must use declarative closedby='any' on modal dialogs");
+  assert.match(html, /overscroll-behavior:\s*contain/i, "must contain dialog scroll chaining via overscroll-behavior: contain");
+  assert.match(html, /color-scheme:\s*light dark/i, "must declare color-scheme: light dark");
+  assert.match(html, /light-dark\s*\(/i, "must use native light-dark() color function");
+  assert.match(html, /container-type:\s*inline-size/i, "must declare container-type: inline-size");
+  assert.match(html, /@container\s*\(/i, "must use CSS @container queries");
+  assert.match(html, /content-visibility:\s*auto/i, "must use content-visibility: auto for list performance");
+  assert.match(html, /contain-intrinsic-size:/i, "must pair content-visibility: auto with contain-intrinsic-size");
+  assert.match(html, /prefers-reduced-motion/i, "must respect prefers-reduced-motion accessibility");
+  assert.match(html, /\.textContent\b/, "must render dynamic text safely via textContent");
+  assert.match(html, /document\.createElement\s*\(/, "must construct DOM safely via createElement");
+
+  // Validate inline <script> compiles cleanly with zero syntax errors
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scripts.length >= 1, "index.html must contain inline script");
+  for (let i = 0; i < scripts.length; i++) {
+    new vm.Script(scripts[i][1], { filename: `cloud_report/index.html#script-${i}` });
+  }
 });
 
 console.log(`ALL ${passed}/${passed} EDGEONE CLOUD REPORT TESTS PASSED!`);

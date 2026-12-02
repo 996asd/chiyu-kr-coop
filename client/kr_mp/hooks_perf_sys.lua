@@ -7,7 +7,6 @@ local math_ceil = math.ceil
 local math_floor = math.floor
 local math_min = math.min
 local math_max = math.max
-local math_cos = math.cos
 local math_pi = math.pi
 local math_huge = math.huge
 local str_format = string.format
@@ -43,7 +42,9 @@ function M.install_entity_db_clone_accel(hooks, perf, fast_deepclone)
                 if not comp then
                     return orig_clone_c(self_e, name)
                 end
-                if name == "tween" and perf and perf.mark_tween_scan_needed then
+                if perf and perf.mark_comp_scan_needed then
+                    perf.mark_comp_scan_needed(hooks.active_store, name)
+                elseif name == "tween" and perf and perf.mark_tween_scan_needed then
                     perf.mark_tween_scan_needed(hooks.active_store)
                 end
                 return fast_deepclone(comp)
@@ -65,7 +66,9 @@ function M.install_entity_db_clone_accel(hooks, perf, fast_deepclone)
                         return orig_add_comps(self_e, entity, select(i, ...))
                     end
                     entity[cname] = fast_deepclone(comp)
-                    if cname == "tween" and perf and perf.mark_tween_scan_needed then
+                    if perf and perf.on_add_comp then
+                        perf.on_add_comp(hooks.active_store, entity, cname)
+                    elseif cname == "tween" and perf and perf.mark_tween_scan_needed then
                         perf.mark_tween_scan_needed(hooks.active_store)
                     end
                 end
@@ -269,7 +272,7 @@ local function tween_interp_val(fn, s)
     elseif fn == "quad" then
         return s * s
     elseif fn == "sine" then
-        return 0.5 * (1 - math_cos(s * math_pi))
+        return 0.5 * (1 - math.cos(s * math_pi))
     elseif fn == "step" then
         return 0
     end
@@ -756,57 +759,68 @@ function M.install_table_filter_fastpath(hooks)
     end)
 end
 
-function M.filter_entities(hooks, perf, entities, ...)
+function M.filter_entities(hooks, perf, entities, c1, c2, c3, c4, c5)
     local st = hooks.active_store
-    local ncomp = select("#", ...)
-    local c1, c2, c3 = ...
     local bucket = perf.pick_smallest_bucket(st, c1, c2, c3, hooks.entity_ids)
     local result = {}
     local r = 0
     if bucket then
-        local comps = ncomp > 3 and { ... } or nil
         for i = 1, #bucket do
             local e = bucket[i]
             if e and entities[e.id] == e
-                and (not c1 or e[c1]) and (not c2 or e[c2]) and (not c3 or e[c3]) then
-                local ok = true
-                if comps then
-                    for c = 4, ncomp do
-                        if not e[comps[c]] then ok = false; break end
-                    end
-                end
-                if ok then
-                    r = r + 1
-                    result[r] = e
-                end
+                and (not c1 or e[c1]) and (not c2 or e[c2]) and (not c3 or e[c3])
+                and (not c4 or e[c4]) and (not c5 or e[c5]) then
+                r = r + 1
+                result[r] = e
             end
         end
         return result
     end
-    local comps = { ... }
     local ids = hooks.entity_ids
     for i = 1, #ids do
         local e = entities[ids[i]]
-        if e then
-            local ok = true
-            for c = 1, ncomp do
-                if not e[comps[c]] then ok = false; break end
-            end
-            if ok then
-                r = r + 1
-                result[r] = e
-            end
+        if e and (not c1 or e[c1]) and (not c2 or e[c2]) and (not c3 or e[c3])
+            and (not c4 or e[c4]) and (not c5 or e[c5]) then
+            r = r + 1
+            result[r] = e
         end
     end
     return result
 end
 
--- Keep E:filter_iter as one clean LuaJIT-friendly ascending entity_ids iterator (hot systems
--- sys.render / sys.tween / sys.sso bypass E:filter_iter and iterate compact buckets directly).
+-- Bucket-accelerated E:filter_iter:
+-- 1) Single-component hit on health/timed/nav_path/tower/particle_system/render/tween -> zero-closure stateless iterator!
+-- 2) Multi-component hit -> scans only the smallest matching compact bucket in ascending e.id order.
+-- 3) Unbucketed fallback -> ascending hooks.entity_ids scan.
 function M.filter_entities_iter(hooks, perf, entities, c1, c2, c3)
+    local st = hooks.active_store
+    if st and entities == st.entities and st._kr_mp_perf_ready then
+        if c1 ~= nil and c2 == nil and c3 == nil and perf.get_single_bucket_iter then
+            local it, state, init = perf.get_single_bucket_iter(st, c1, hooks.entity_ids)
+            if it then
+                return it, state, init
+            end
+        else
+            local bucket = perf.pick_smallest_bucket(st, c1, c2, c3, hooks.entity_ids)
+            if bucket then
+                local idx, n = 0, #bucket
+                local function next_b()
+                    while idx < n do
+                        idx = idx + 1
+                        local e = bucket[idx]
+                        if e and entities[e.id] == e
+                            and (not c1 or e[c1]) and (not c2 or e[c2]) and (not c3 or e[c3]) then
+                            return e.id, e
+                        end
+                    end
+                    return nil
+                end
+                return next_b, entities, nil
+            end
+        end
+    end
     local ids = hooks.entity_ids
-    local idx = 0
-    local n = #ids
+    local idx, n = 0, #ids
     local function next_e()
         while idx < n do
             idx = idx + 1
@@ -828,7 +842,7 @@ function M.wrap_entities_aabb_swap(hooks, tbl, fn_names, tag, getter, has_predic
         local fn_name = fn_names[i]
         if type(tbl[fn_name]) == "function" then
             hooks.wrap_once(tbl, fn_name, tag, function(orig_fn)
-                return function(entities, origin, min_range, max_range, a5, ...)
+                return function(entities, origin, min_range, max_range, a5, a6, a7, a8, a9, a10)
                     local st = hooks.active_store
                     if st and entities == st.entities and st._kr_mp_perf_ready
                         and not (is_enemy_swap and hooks.is_possession_context and hooks.is_possession_context(st)) then
@@ -860,19 +874,19 @@ function M.wrap_entities_aabb_swap(hooks, tbl, fn_names, tag, getter, has_predic
                                         end
                                     end
                                     if w == 0 then
-                                        return orig_fn(st._kr_mp_aabb_empty, origin, min_range, max_range, a5, ...)
+                                        return orig_fn(st._kr_mp_aabb_empty, origin, min_range, max_range, a5, a6, a7, a8, a9, a10)
                                     end
                                     st._kr_mp_aabb_depth = depth
-                                    local r1, r2, r3 = orig_fn(buf, origin, min_range, max_range, a5, ...)
+                                    local r1, r2, r3 = orig_fn(buf, origin, min_range, max_range, a5, a6, a7, a8, a9, a10)
                                     for j = 1, w do buf[j] = nil end
                                     st._kr_mp_aabb_depth = depth - 1
                                     return r1, r2, r3
                                 end
                             end
-                            return orig_fn(compact, origin, min_range, max_range, a5, ...)
+                            return orig_fn(compact, origin, min_range, max_range, a5, a6, a7, a8, a9, a10)
                         end
                     end
-                    return orig_fn(entities, origin, min_range, max_range, a5, ...)
+                    return orig_fn(entities, origin, min_range, max_range, a5, a6, a7, a8, a9, a10)
                 end
             end)
         end

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -41,9 +43,9 @@ func TestPerIPLimitsAndSakuraLoopbackExemption(t *testing.T) {
 	hub := NewHubWithLimits(50, 100, 2, 2, 60*time.Second)
 
 	// Non-loopback IP capped at maxPerIP=2
-	c1 := &Client{remoteIP: "203.0.113.10", hub: hub, sendCh: make(chan []byte, 8), done: make(chan struct{})}
-	c2 := &Client{remoteIP: "203.0.113.10", hub: hub, sendCh: make(chan []byte, 8), done: make(chan struct{})}
-	c3 := &Client{remoteIP: "203.0.113.10", hub: hub, sendCh: make(chan []byte, 8), done: make(chan struct{})}
+	c1 := &Client{remoteIP: "203.0.113.10", hub: hub, sendCh: make(chan outboundFrame, 8), done: make(chan struct{})}
+	c2 := &Client{remoteIP: "203.0.113.10", hub: hub, sendCh: make(chan outboundFrame, 8), done: make(chan struct{})}
+	c3 := &Client{remoteIP: "203.0.113.10", hub: hub, sendCh: make(chan outboundFrame, 8), done: make(chan struct{})}
 	if _, reason := hub.TryRegisterClient(c1); reason != "" {
 		t.Fatalf("c1 unexpected reject: %s", reason)
 	}
@@ -60,7 +62,7 @@ func TestPerIPLimitsAndSakuraLoopbackExemption(t *testing.T) {
 
 	// Loopback (SakuraFrp 17780 local reverse proxy) must NOT be blocked by maxPerIP=2
 	for i := 0; i < 6; i++ {
-		lc := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 8), done: make(chan struct{})}
+		lc := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 8), done: make(chan struct{})}
 		if _, reason := hub.TryRegisterClient(lc); reason != "" {
 			t.Fatalf("loopback client %d should be exempt from per-IP cap, got: %s", i, reason)
 		}
@@ -77,7 +79,7 @@ func TestCreateRoomCooldownPerIPCapAndSanitize(t *testing.T) {
 
 	hub := NewHubWithLimits(50, 100, 10, 2, 60*time.Second)
 	mkClient := func(ip string) *Client {
-		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan []byte, 16), done: make(chan struct{})}
+		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan outboundFrame, 16), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -110,7 +112,7 @@ func TestCreateRoomCooldownPerIPCapAndSanitize(t *testing.T) {
 func TestSetGuestReinfPatch(t *testing.T) {
 	hub := NewHubWithLimits(50, 100, 10, 4, 60*time.Second)
 	mkClient := func(ip string) *Client {
-		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan []byte, 16), done: make(chan struct{})}
+		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan outboundFrame, 16), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -154,7 +156,7 @@ func TestLobbyReconnectAndExplicitLeave(t *testing.T) {
 	hub := NewHubWithLimits(50, 100, 10, 4, 60*time.Second)
 	hub.lobbyReconnectGrace = 2 * time.Second
 	mkClient := func(ip string) *Client {
-		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan []byte, 32), done: make(chan struct{})}
+		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan outboundFrame, 32), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -162,8 +164,8 @@ func TestLobbyReconnectAndExplicitLeave(t *testing.T) {
 		var last []byte
 		for {
 			select {
-			case b := <-c.sendCh:
-				last = b
+			case f := <-c.sendCh:
+				last, _ = f.encode()
 			default:
 				if len(last) == 0 {
 					return nil
@@ -208,7 +210,8 @@ func TestLobbyReconnectAndExplicitLeave(t *testing.T) {
 	var sawRejoined bool
 	for {
 		select {
-		case b := <-host2.sendCh:
+		case f := <-host2.sendCh:
+			b, _ := f.encode()
 			var m map[string]any
 			_ = json.Unmarshal(b, &m)
 			if m["t"] == "ROOM_REJOINED" && m["peer_connected"] == true {
@@ -239,7 +242,7 @@ doneRead:
 func TestDirectChainNextStageAndMatchFlow(t *testing.T) {
 	hub := NewHubWithLimits(50, 100, 10, 4, 60*time.Second)
 	mkClient := func() *Client {
-		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 32), done: make(chan struct{})}
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 32), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -247,7 +250,8 @@ func TestDirectChainNextStageAndMatchFlow(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -352,7 +356,7 @@ func TestRoomChatRelaySanitizeAndRateLimit(t *testing.T) {
 			id:       hub.nextClientID + 1,
 			remoteIP: "127.0.0.1",
 			hub:      hub,
-			sendCh:   make(chan []byte, 64),
+			sendCh:   make(chan outboundFrame, 64),
 			done:     make(chan struct{}),
 		}
 		hub.nextClientID++
@@ -362,7 +366,8 @@ func TestRoomChatRelaySanitizeAndRateLimit(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -437,7 +442,7 @@ func TestGuestRoomPatchWhitelistAndCataclysmGuard(t *testing.T) {
 			id:       hub.nextClientID + 1,
 			remoteIP: "127.0.0.1",
 			hub:      hub,
-			sendCh:   make(chan []byte, 64),
+			sendCh:   make(chan outboundFrame, 64),
 			done:     make(chan struct{}),
 		}
 		hub.nextClientID++
@@ -447,7 +452,8 @@ func TestGuestRoomPatchWhitelistAndCataclysmGuard(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -528,8 +534,8 @@ func TestGuestRoomPatchWhitelistAndCataclysmGuard(t *testing.T) {
 }
 
 func TestGuestWeakNetDelayTierWhitelist500And600ms(t *testing.T) {
-	if ServerVersion != "2.5.13" || ProtocolVer != 3 {
-		t.Fatalf("expected ServerVersion=2.5.13 ProtocolVer=3, got %s/%d", ServerVersion, ProtocolVer)
+	if ServerVersion != "2.6.0" || ProtocolVer != 3 {
+		t.Fatalf("expected ServerVersion=2.6.0 ProtocolVer=3, got %s/%d", ServerVersion, ProtocolVer)
 	}
 
 	roomMap := map[string]any{"input_delay_turns": 2}
@@ -558,7 +564,7 @@ func TestGuestWeakNetDelayTierWhitelist500And600ms(t *testing.T) {
 func TestBoundedSparseHistoryConvergenceAndReconnect(t *testing.T) {
 	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
 	mkClient := func() *Client {
-		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 256), done: make(chan struct{})}
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 256), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -566,7 +572,8 @@ func TestBoundedSparseHistoryConvergenceAndReconnect(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -689,7 +696,7 @@ func TestBoundedSparseHistoryConvergenceAndReconnect(t *testing.T) {
 func TestTurnBoundsPayloadLimitsAndHistoryCap(t *testing.T) {
 	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
 	mkClient := func() *Client {
-		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 256), done: make(chan struct{})}
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 256), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -697,7 +704,8 @@ func TestTurnBoundsPayloadLimitsAndHistoryCap(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -820,7 +828,7 @@ func TestOnlineHotResumeSparseHistoryAndInFlight(t *testing.T) {
 
 	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
 	mkClient := func() *Client {
-		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 256), done: make(chan struct{})}
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 256), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -828,7 +836,8 @@ func TestOnlineHotResumeSparseHistoryAndInFlight(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -1062,7 +1071,7 @@ func TestOnlineHotResumeSparseHistoryAndInFlight(t *testing.T) {
 func TestGuestLevelModePatchAndMatchFlowRelay(t *testing.T) {
 	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
 	mkClient := func() *Client {
-		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 64), done: make(chan struct{})}
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 64), done: make(chan struct{})}
 		hub.TryRegisterClient(c)
 		return c
 	}
@@ -1070,7 +1079,8 @@ func TestGuestLevelModePatchAndMatchFlowRelay(t *testing.T) {
 		var out []map[string]any
 		for {
 			select {
-			case b := <-c.sendCh:
+			case f := <-c.sendCh:
+				b, _ := f.encode()
 				var m map[string]any
 				_ = json.Unmarshal(b, &m)
 				out = append(out, m)
@@ -1187,7 +1197,7 @@ func TestWriteLoopCoalescing16KB(t *testing.T) {
 	rec := &recordingConn{Conn: srvConn}
 	c := &Client{
 		conn:   rec,
-		sendCh: make(chan []byte, 64),
+		sendCh: make(chan outboundFrame, 64),
 		done:   make(chan struct{}),
 	}
 
@@ -1196,13 +1206,13 @@ func TestWriteLoopCoalescing16KB(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		line := []byte(`{"t":"TURN","turn":1,"pid":1,"cmds":[]}` + "\n")
 		expected.Write(line)
-		c.sendCh <- line
+		c.sendCh <- outboundFrame{raw: line}
 	}
 	med := []byte(`{"t":"PAD","d":"` + strings.Repeat("A", 10*1024) + `"}` + "\n")
 	expected.Write(med)
-	c.sendCh <- med
+	c.sendCh <- outboundFrame{raw: med}
 	expected.Write(med)
-	c.sendCh <- med
+	c.sendCh <- outboundFrame{raw: med}
 
 	readDone := make(chan []byte, 1)
 	go func() {
@@ -1239,5 +1249,366 @@ func TestWriteLoopCoalescing16KB(t *testing.T) {
 	}
 	if maxSingle > maxWriteCoalesce {
 		t.Fatalf("coalesced Write exceeded 16KB cap: %d > %d", maxSingle, maxWriteCoalesce)
+	}
+}
+
+func TestPreHelloIdleConnectionTimeoutKick(t *testing.T) {
+	if defaultPreHelloTimeout != 10*time.Second {
+		t.Fatalf("expected defaultPreHelloTimeout=10s, got %v", defaultPreHelloTimeout)
+	}
+
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	hub.preHelloTimeout = 120 * time.Millisecond
+
+	// Case 1: Idle socket that never sends HELLO must be kicked after preHelloTimeout
+	srvConn1, cliConn1 := net.Pipe()
+	defer cliConn1.Close()
+	c1 := NewClient(srvConn1, hub)
+	hub.TryRegisterClient(c1)
+
+	done1 := make(chan struct{})
+	go func() {
+		c1.readLoop()
+		close(done1)
+	}()
+
+	select {
+	case <-done1:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("idle pre-HELLO connection was not kicked within timeout")
+	}
+	if hub.metricPreHelloTimeouts.Load() != 1 {
+		t.Fatalf("expected metricPreHelloTimeouts=1, got %d", hub.metricPreHelloTimeouts.Load())
+	}
+	if hub.metricActiveConns.Load() != 0 {
+		t.Fatalf("expected active_conns=0 after pre-HELLO kick, got %d", hub.metricActiveConns.Load())
+	}
+
+	// Case 2: Client that completes HELLO survives well past preHelloTimeout
+	srvConn2, cliConn2 := net.Pipe()
+	defer cliConn2.Close()
+	c2 := NewClient(srvConn2, hub)
+	hub.TryRegisterClient(c2)
+
+	done2 := make(chan struct{})
+	go c2.writeLoop()
+	go func() {
+		c2.readLoop()
+		close(done2)
+	}()
+
+	_, err := cliConn2.Write([]byte(`{"t":"HELLO","proto":3,"name":"GoodPeer"}` + "\n"))
+	if err != nil {
+		t.Fatalf("write HELLO failed: %v", err)
+	}
+	_ = cliConn2.SetReadDeadline(time.Now().Add(time.Second))
+	br := bufio.NewReader(cliConn2)
+	resp, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(resp, "SERVER_HELLO") {
+		t.Fatalf("expected SERVER_HELLO response, got %q err=%v", resp, err)
+	}
+
+	select {
+	case <-done2:
+		t.Fatalf("authenticated client should not be kicked after preHelloTimeout")
+	case <-time.After(220 * time.Millisecond):
+	}
+	if !c2.helloDone.Load() {
+		t.Fatalf("expected c2.helloDone=true after HELLO")
+	}
+	c2.Close()
+	<-done2
+}
+
+func TestPrivateRoomPasswordBruteForceLockout(t *testing.T) {
+	if pwMaxFailures != 5 || defaultPwLockDuration != 60*time.Second {
+		t.Fatalf("expected pwMaxFailures=5 and defaultPwLockDuration=60s, got %d / %v", pwMaxFailures, defaultPwLockDuration)
+	}
+
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	hub.pwLockDuration = 180 * time.Millisecond
+
+	mkClient := func(ip string) *Client {
+		c := &Client{remoteIP: ip, hub: hub, sendCh: make(chan outboundFrame, 32), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case f := <-c.sendCh:
+				b, _ := f.encode()
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient("127.0.0.1")
+	pub := false
+	hub.HandleMessage(host, &IncomingMsg{
+		Type:     "CREATE_ROOM",
+		Name:     "SecretRoom",
+		Password: "kr2026",
+		Public:   &pub,
+		Room:     json.RawMessage(`{"name":"SecretRoom","level_idx":101}`),
+	})
+	code := host.roomCode
+	drain(host)
+
+	attacker1 := mkClient("203.0.113.88")
+	for i := 1; i <= 4; i++ {
+		hub.HandleMessage(attacker1, &IncomingMsg{Type: "JOIN_ROOM", Code: code, Password: "wrong"})
+		msgs := drain(attacker1)
+		if len(msgs) != 1 || msgs[0]["t"] != "ERROR" || msgs[0]["msg"] != "Incorrect room password!" {
+			t.Fatalf("attempt %d expected standard wrong-password error, got %#v", i, msgs)
+		}
+	}
+	if hub.metricPwLockRejects.Load() != 0 {
+		t.Fatalf("should not lock before 5th failure, got pw_lock_rejects=%d", hub.metricPwLockRejects.Load())
+	}
+
+	// 5th consecutive wrong password triggers lockout
+	hub.HandleMessage(attacker1, &IncomingMsg{Type: "JOIN_ROOM", Code: code, Password: "wrong"})
+	msgs5 := drain(attacker1)
+	if len(msgs5) != 1 || msgs5[0]["t"] != "ERROR" || !strings.Contains(msgs5[0]["msg"].(string), "锁定") {
+		t.Fatalf("5th failure expected lockout ERROR, got %#v", msgs5)
+	}
+	if hub.metricPwLockRejects.Load() != 1 {
+		t.Fatalf("expected pw_lock_rejects=1 on 5th failure, got %d", hub.metricPwLockRejects.Load())
+	}
+
+	// Even a brand-new connection from the SAME IP with the CORRECT password is rejected while locked
+	attacker2 := mkClient("203.0.113.88")
+	hub.HandleMessage(attacker2, &IncomingMsg{Type: "JOIN_ROOM", Code: code, Password: "kr2026"})
+	if attacker2.roomCode != "" {
+		t.Fatalf("locked IP must be rejected even with correct password")
+	}
+	msgs6 := drain(attacker2)
+	if len(msgs6) != 1 || msgs6[0]["t"] != "ERROR" || !strings.Contains(msgs6[0]["msg"].(string), "密码错误次数过多") {
+		t.Fatalf("expected active lockout error, got %#v", msgs6)
+	}
+	if hub.metricPwLockRejects.Load() != 2 {
+		t.Fatalf("expected pw_lock_rejects=2 during lockout, got %d", hub.metricPwLockRejects.Load())
+	}
+
+	// Innocent player from a different IP can still join cleanly
+	goodGuest := mkClient("198.51.100.77")
+	hub.HandleMessage(goodGuest, &IncomingMsg{Type: "JOIN_ROOM", Code: code, Password: "kr2026"})
+	if goodGuest.roomCode != code {
+		t.Fatalf("different IP should not be affected by attacker IP lockout")
+	}
+	hub.HandleMessage(goodGuest, &IncomingMsg{Type: "LEAVE_ROOM"})
+	drain(host)
+
+	// After lockout duration expires, original IP can join cleanly with correct password
+	time.Sleep(210 * time.Millisecond)
+	hub.HandleMessage(attacker2, &IncomingMsg{Type: "JOIN_ROOM", Code: code, Password: "kr2026"})
+	if attacker2.roomCode != code {
+		t.Fatalf("IP should be able to join with correct password after lockout expires")
+	}
+}
+
+func TestHealthGoldenSignalsHTTPTimeoutsAndGracefulBroadcast(t *testing.T) {
+	hub := NewHubWithLimits(20, 100, 10, 4, 60*time.Second)
+	srv := newHTTPServer("127.0.0.1:0", hub, nil)
+	if srv.ReadHeaderTimeout != 5*time.Second {
+		t.Fatalf("expected ReadHeaderTimeout=5s, got %v", srv.ReadHeaderTimeout)
+	}
+	if srv.WriteTimeout != 15*time.Second {
+		t.Fatalf("expected WriteTimeout=15s, got %v", srv.WriteTimeout)
+	}
+	if srv.IdleTimeout != 60*time.Second {
+		t.Fatalf("expected IdleTimeout=60s, got %v", srv.IdleTimeout)
+	}
+
+	mkClient := func() *Client {
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 64), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) {
+		for {
+			select {
+			case <-c.sendCh:
+			default:
+				return
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+	hub.HandleMessage(host, &IncomingMsg{Type: "CREATE_ROOM", Name: "MetricsRoom", Room: json.RawMessage(`{"name":"MetricsRoom","level_idx":101}`)})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	r := hub.rooms[code]
+	guestToken := r.Seats[2].Token
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "START_MATCH",
+		Cfg:  json.RawMessage(`{"match_id":"met1","level_idx":101,"seed":42,"turn_ticks":3,"input_delay_turns":2}`),
+	})
+	hub.HandleMessage(host, &IncomingMsg{Type: "LOAD_DONE", Pid: 1, MatchID: "met1"})
+	hub.HandleMessage(guest, &IncomingMsg{Type: "LOAD_DONE", Pid: 2, MatchID: "met1"})
+	drain(host)
+	drain(guest)
+
+	// Relay 5 turns (10 peer relays total)
+	for turn := 2; turn <= 6; turn++ {
+		tid := turn
+		hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &tid, Cmds: json.RawMessage(`[]`)})
+		hub.HandleMessage(guest, &IncomingMsg{Type: "TURN", Pid: 2, Turn: &tid, Cmds: json.RawMessage(`[]`)})
+	}
+	drain(host)
+	drain(guest)
+
+	// Trigger 1 hot resume
+	hub.UnregisterClient(guest)
+	guestHot := mkClient()
+	wf := 5
+	hub.HandleMessage(guestHot, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken,
+		HotResume: true, MatchID: "met1", WantFromTurn: &wf,
+	})
+	drain(host)
+	drain(guestHot)
+
+	// Trigger 1 cold reconnect
+	hub.UnregisterClient(guestHot)
+	guestCold := mkClient()
+	hub.HandleMessage(guestCold, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken,
+	})
+	drain(host)
+	drain(guestCold)
+
+	// Query real HTTP /health handler and verify all atomic Golden Signals
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on /health, got %d", rec.Code)
+	}
+	var stats map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("failed to decode /health JSON: %v", err)
+	}
+
+	assertInt := func(key string, minVal int64, exact bool) {
+		v, ok := stats[key].(float64)
+		if !ok {
+			t.Fatalf("/health missing numeric key %q: %#v", key, stats)
+		}
+		got := int64(v)
+		if exact && got != minVal {
+			t.Fatalf("/health %q: got %d, want %d", key, got, minVal)
+		}
+		if !exact && got < minVal {
+			t.Fatalf("/health %q: got %d, want >= %d", key, got, minVal)
+		}
+	}
+	assertInt("active_rooms", 1, true)
+	assertInt("active_conns", 2, true)
+	assertInt("turns_relayed", 10, true)
+	assertInt("hot_resumes", 1, true)
+	assertInt("cold_reconnects", 1, true)
+	assertInt("uptime_sec", 0, false)
+	assertInt("goroutines", 1, false)
+
+	// Graceful shutdown broadcast delivers ERROR notice to connected clients
+	notified := hub.BroadcastShutdown("maintenance")
+	if len(notified) != 2 {
+		t.Fatalf("expected BroadcastShutdown to notify 2 active clients, got %d", len(notified))
+	}
+	select {
+	case f := <-host.sendCh:
+		raw, _ := f.encode()
+		if !strings.Contains(string(raw), "maintenance") {
+			t.Fatalf("expected shutdown notice in host sendCh, got %s", string(raw))
+		}
+	default:
+		t.Fatalf("expected shutdown notice queued for host")
+	}
+}
+
+func TestReconnectStateFIFOBeforeConcurrentTurns(t *testing.T) {
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	mkClient := func() *Client {
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan outboundFrame, 256), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case f := <-c.sendCh:
+				b, _ := f.encode()
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+	hub.HandleMessage(host, &IncomingMsg{Type: "CREATE_ROOM", Name: "FifoRoom", Room: json.RawMessage(`{"name":"FifoRoom","level_idx":101}`)})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	r := hub.rooms[code]
+	guestToken := r.Seats[2].Token
+
+	// Build a heavy ~250KB MatchCfgRaw + sparse history so encoding RECONNECT_STATE takes far longer than a tiny TURN
+	heavyCfg := json.RawMessage(`{"match_id":"fifo1","level_idx":101,"seed":123,"turn_ticks":3,"input_delay_turns":2,"pad":"` + strings.Repeat("X", 250*1024) + `"}`)
+	hub.HandleMessage(host, &IncomingMsg{Type: "START_MATCH", Cfg: heavyCfg})
+	hub.HandleMessage(host, &IncomingMsg{Type: "LOAD_DONE", Pid: 1, MatchID: "fifo1"})
+	hub.HandleMessage(guest, &IncomingMsg{Type: "LOAD_DONE", Pid: 2, MatchID: "fifo1"})
+	for turn := 2; turn <= 40; turn++ {
+		tid := turn
+		hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &tid, Cmds: json.RawMessage(`[{"op":"b"}]`)})
+		hub.HandleMessage(guest, &IncomingMsg{Type: "TURN", Pid: 2, Turn: &tid, Cmds: json.RawMessage(`[]`)})
+	}
+	drain(host)
+	drain(guest)
+
+	// Hammer 25 cold reconnects while P1 concurrently spams TURN frames across goroutines:
+	// RECONNECT_STATE MUST ALWAYS be index 0 in guest2.sendCh (never reordered behind a concurrent TURN!).
+	for iter := 0; iter < 25; iter++ {
+		hub.UnregisterClient(guest)
+		drain(host)
+
+		guest2 := mkClient()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			hub.HandleMessage(guest2, &IncomingMsg{Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken})
+		}()
+		go func(baseTurn int) {
+			defer wg.Done()
+			<-start
+			for k := 0; k < 5; k++ {
+				tid := baseTurn + k
+				hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &tid, Cmds: json.RawMessage(`[]`)})
+			}
+		}(41 + iter*5)
+		close(start)
+		wg.Wait()
+
+		msgs := drain(guest2)
+		if len(msgs) == 0 || msgs[0]["t"] != "RECONNECT_STATE" {
+			t.Fatalf("iter %d: FIFO violation! expected msgs[0]==RECONNECT_STATE, got %#v", iter, msgs)
+		}
+		guest = guest2
+		drain(host)
 	}
 }

@@ -9,22 +9,22 @@ import (
 	"unicode/utf8"
 )
 
-func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid != 1 {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Only host can start the match."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Only host can start the match."})
 		return
 	}
 	if r.Status != "lobby" && r.Status != "running" && r.Status != "loading" {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Match cannot start while waiting for reconnect."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Match cannot start while waiting for reconnect."})
 		return
 	}
 	if r.Seats[2] == nil || !r.Seats[2].Connected {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Wait for P2 to join first!"})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Wait for P2 to join first!"})
 		return
 	}
 	if len(msg.Cfg) == 0 {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Missing match cfg."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Missing match cfg."})
 		return
 	}
 
@@ -91,14 +91,16 @@ func (h *Hub) onStartMatchLocked(c *Client, msg *IncomingMsg) {
 		"cfg":             r.MatchCfgRaw,
 		"reconnect_grace": int(h.reconnectGrace.Seconds()),
 	}
+	var targets []*Client
 	for pid := 1; pid <= 2; pid++ {
 		if r.Seats[pid] != nil && r.Seats[pid].Client != nil {
-			r.Seats[pid].Client.Send(pkt)
+			targets = append(targets, r.Seats[pid].Client)
 		}
 	}
+	out.broadcast(pkt, targets...)
 }
 
-func (h *Hub) onLoadDoneLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onLoadDoneLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid < 1 || c.pid > 2 || r.Seats[c.pid] == nil {
 		return
@@ -117,18 +119,20 @@ func (h *Hub) onLoadDoneLocked(c *Client, msg *IncomingMsg) {
 		if r.MatchID != "" {
 			pkt["match_id"] = r.MatchID
 		}
+		var targets []*Client
 		for pid := 1; pid <= 2; pid++ {
 			if r.Seats[pid].Connected && r.Seats[pid].Client != nil {
-				r.Seats[pid].Client.Send(pkt)
+				targets = append(targets, r.Seats[pid].Client)
 			}
 		}
+		out.broadcast(pkt, targets...)
 	}
 }
 
 // ingestTurnLocked records a canonical turn for pid, advances HighestCompleteTurn into bounded r.History,
 // and optionally relays to the connected peer. When relayOnlyIfNew is true (hot-resume catch-up), duplicate
 // already-received turns are not re-relayed.
-func (h *Hub) ingestTurnLocked(r *Room, pid int, turnID int, rawInput json.RawMessage, ht *int, hh string, hs string, relayOnlyIfNew bool) {
+func (h *Hub) ingestTurnLocked(r *Room, pid int, turnID int, rawInput json.RawMessage, ht *int, hh string, hs string, relayOnlyIfNew bool, out *outbox) {
 	if turnID <= r.HighestCompleteTurn {
 		return
 	}
@@ -196,7 +200,7 @@ func (h *Hub) ingestTurnLocked(r *Room, pid int, turnID int, rawInput json.RawMe
 	if relayOnlyIfNew && !isNew {
 		return
 	}
-	// Immediately relay to the other peer if connected
+	// Immediately relay to the other peer if connected (marshaled outside Hub.mu via outbox)
 	otherPid := 3 - pid
 	other := r.Seats[otherPid]
 	if other != nil && other.Connected && other.Client != nil {
@@ -213,11 +217,12 @@ func (h *Hub) ingestTurnLocked(r *Room, pid int, turnID int, rawInput json.RawMe
 				relay["hs"] = hs
 			}
 		}
-		other.Client.Send(relay)
+		h.metricTurnsRelayed.Add(1)
+		out.send(other.Client, relay)
 	}
 }
 
-func (h *Hub) onTurnLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onTurnLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid < 1 || c.pid > 2 || msg.Turn == nil {
 		return
@@ -231,18 +236,18 @@ func (h *Hub) onTurnLocked(c *Client, msg *IncomingMsg) {
 	if turnID < 0 || turnID > r.HighestCompleteTurn+maxTurnAheadWindow {
 		log.Printf("[ROOM %s] Rejected out-of-window TURN from P%d: turn=%d highest=%d",
 			r.Code, pid, turnID, r.HighestCompleteTurn)
-		c.Send(map[string]any{"t": "ERROR", "msg": "TURN sequence out of valid window."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "TURN sequence out of valid window."})
 		return
 	}
 	if len(msg.Cmds) > maxTurnCmdsBytes {
 		log.Printf("[ROOM %s] Rejected oversized TURN cmds from P%d: %d bytes", r.Code, pid, len(msg.Cmds))
-		c.Send(map[string]any{"t": "ERROR", "msg": "TURN cmds exceeds 64 KB limit."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "TURN cmds exceeds 64 KB limit."})
 		return
 	}
-	h.ingestTurnLocked(r, pid, turnID, msg.Cmds, msg.HT, msg.HH, msg.HS, false)
+	h.ingestTurnLocked(r, pid, turnID, msg.Cmds, msg.HT, msg.HH, msg.HS, false, out)
 }
 
-func (h *Hub) onSyncResumeLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onSyncResumeLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid < 1 || c.pid > 2 {
 		return
@@ -250,14 +255,14 @@ func (h *Hub) onSyncResumeLocked(c *Client, msg *IncomingMsg) {
 	r.Paused = false
 	other := r.Seats[3-c.pid]
 	if other != nil && other.Connected && other.Client != nil {
-		other.Client.Send(map[string]any{
+		out.send(other.Client, map[string]any{
 			"t":   "SYNC_RESUME",
 			"pid": c.pid,
 		})
 	}
 }
 
-func (h *Hub) onSyncSpeedLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onSyncSpeedLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid < 1 || c.pid > 2 {
 		return
@@ -272,15 +277,17 @@ func (h *Hub) onSyncSpeedLocked(c *Client, msg *IncomingMsg) {
 		"pid":   c.pid,
 		"speed": spd,
 	}
+	var targets []*Client
 	for pid := 1; pid <= 2; pid++ {
 		if r.Seats[pid] != nil && r.Seats[pid].Connected && r.Seats[pid].Client != nil {
-			r.Seats[pid].Client.Send(pkt)
+			targets = append(targets, r.Seats[pid].Client)
 		}
 	}
+	out.broadcast(pkt, targets...)
 }
 
 
-func (h *Hub) onMatchFlowLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onMatchFlowLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
 		return
 	}
@@ -309,10 +316,10 @@ func (h *Hub) onMatchFlowLocked(c *Client, msg *IncomingMsg) {
 	if msg.Auto != nil {
 		pkt["auto"] = *msg.Auto
 	}
-	other.Client.Send(pkt)
+	out.send(other.Client, pkt)
 }
 
-func (h *Hub) onVoiceLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onVoiceLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
 		return
 	}
@@ -327,7 +334,7 @@ func (h *Hub) onVoiceLocked(c *Client, msg *IncomingMsg) {
 	if other == nil || !other.Connected || other.Client == nil {
 		return
 	}
-	other.Client.SendDropIfBusy(map[string]any{
+	out.sendDropIfBusy(other.Client, map[string]any{
 		"t":   "VOICE",
 		"pid": c.pid,
 		"d":   msg.VoiceData,
@@ -361,7 +368,7 @@ func sanitizeChatText(raw string, maxBytes int) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (h *Hub) onChatLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onChatLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
 		return
 	}
@@ -387,14 +394,14 @@ func (h *Hub) onChatLocked(c *Client, msg *IncomingMsg) {
 	}
 	c.chatWindowCount++
 	r.UpdatedAt = now
-	other.Client.Send(map[string]any{
+	out.send(other.Client, map[string]any{
 		"t":    "CHAT",
 		"pid":  c.pid,
 		"text": clean,
 	})
 }
 
-func (h *Hub) onDesyncDiagLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onDesyncDiagLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
 		return
 	}
@@ -406,7 +413,7 @@ func (h *Hub) onDesyncDiagLocked(c *Client, msg *IncomingMsg) {
 	if other == nil || !other.Connected || other.Client == nil {
 		return
 	}
-	other.Client.Send(map[string]any{
+	out.send(other.Client, map[string]any{
 		"t":    "DESYNC_DIAG",
 		"pid":  c.pid,
 		"tick": msg.Tick,

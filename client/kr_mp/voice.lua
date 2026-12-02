@@ -34,14 +34,21 @@ local voice = {
     peer_volume = 1.0,     -- 0.0 .. 1.8
     indicator_style = "compact", -- "compact" (极简微标) | "off" (关闭) | "card" (醒目大卡)
     vad_threshold = 0.018, -- pre-gain normalized RMS base threshold for free-mic VAD
+    eff_vad_threshold = 0.018, -- live effective VAD threshold (with adaptive noise floor)
     echo_suppress = true,  -- far-end playback energy-aware half-duplex echo suppression
     self_test = false,
+    voice_in_dev = "",     -- persisted input device name ("" = system default / WAVE_MAPPER)
+    voice_out_dev = "",    -- persisted output device name ("" = system default / WAVE_MAPPER)
 
     -- Live runtime status
     _tx_pack_frames = {}, _tx_pack_lvl = 0, _tx_pack_ts = 0,
     active_room = false, peer_connected = false, online_server_ok = true,
     ptt_held = false, touch_ptt_held = false,
     in_devs = 0, out_devs = 0, mic_open = false, spk_open = false, last_err = nil,
+    in_dev_list = {}, out_dev_list = {},
+    active_in_dev = "", active_out_dev = "",
+    in_dev_fallback = false, out_dev_fallback = false,
+    _prefs_synced = false, _saving_prefs = false,
 
     -- Live visual telemetry for Lobby & Livestream Battle Overlay (never touches sim!)
     local_level = 0, local_talking = false, local_talk_until = 0,
@@ -143,6 +150,69 @@ local function la_open_spk(self)
     return true
 end
 
+local function sanitize_dev_name(v)
+    if type(v) ~= "string" then return "" end
+    return (v:gsub("[%z\1-\31]", ""):gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 160)
+end
+
+local function get_lobby_prefs()
+    local ok, lp = pcall(require, "kr_mp.lobby_prefs")
+    return (ok and type(lp) == "table") and lp or nil
+end
+
+local function read_persisted_devices(self)
+    local lp = get_lobby_prefs()
+    if not lp then return end
+    local d = type(lp.data) == "table" and lp.data or nil
+    local in_v = (type(lp.get_pref) == "function") and lp.get_pref("voice_in_dev", "") or (d and d.voice_in_dev or "")
+    local out_v = (type(lp.get_pref) == "function") and lp.get_pref("voice_out_dev", "") or (d and d.voice_out_dev or "")
+    local ci, co = sanitize_dev_name(in_v), sanitize_dev_name(out_v)
+    if ci ~= self.voice_in_dev or co ~= self.voice_out_dev then
+        self.voice_in_dev, self.voice_out_dev = ci, co
+        self._last_cfg_sig = nil
+    end
+end
+
+local function persist_devices(self)
+    if self._saving_prefs then return end
+    local lp = get_lobby_prefs()
+    if not lp then return end
+    self._saving_prefs = true
+    if type(lp.data) ~= "table" then lp.data = {} end
+    lp.data.voice_in_dev = self.voice_in_dev or ""
+    lp.data.voice_out_dev = self.voice_out_dev or ""
+    if type(lp.save) == "function" then
+        pcall(lp.save)
+    elseif self.boot and self.boot.lobby and type(self.boot.lobby.save_prefs) == "function" then
+        pcall(self.boot.lobby.save_prefs, self.boot.lobby)
+    elseif lp._last_lobby and type(lp.save_prefs) == "function" then
+        pcall(lp.save_prefs, lp._last_lobby)
+    end
+    self._saving_prefs = false
+end
+
+local function scan_love_recording_devices(self)
+    if not love or not love.audio or not love.audio.getRecordingDevices then
+        self.in_devs, self.in_dev_list = 0, {}
+        return {}
+    end
+    local ok_d, devs = pcall(love.audio.getRecordingDevices)
+    if not ok_d or type(devs) ~= "table" then
+        self.in_devs, self.in_dev_list = 0, {}
+        return {}
+    end
+    local list = {}
+    for i = 1, #devs do
+        local dv = devs[i]
+        local ok_n, nm = dv and dv.getName and pcall(dv.getName, dv) or false, nil
+        local clean = sanitize_dev_name((ok_n and type(nm) == "string") and nm or "")
+        if #clean == 0 then clean = "系统麦克风 #" .. tostring(i) end
+        list[#list + 1] = { id = i - 1, name = clean }
+    end
+    self.in_devs, self.in_dev_list = #devs, list
+    return devs
+end
+
 local function la_open_mic(self, now)
     ensure_la_dsp(self)
     if self._rec_dev then
@@ -152,14 +222,24 @@ local function la_open_mic(self, now)
     end
     if now < (self._rec_retry_at or 0) then return false end
     self._rec_retry_at = now + 2.5
-    if not love or not love.audio or not love.audio.getRecordingDevices then return false end
-    local ok_d, devs = pcall(love.audio.getRecordingDevices)
-    if not ok_d or type(devs) ~= "table" or #devs == 0 then
-        self.in_devs, self.last_err = 0, "no_recording_devices"
+    local devs = scan_love_recording_devices(self)
+    if #devs == 0 then
+        self.last_err, self.active_in_dev, self.in_dev_fallback = "no_recording_devices", "", false
         return false
     end
-    self.in_devs = #devs
-    local dev = devs[1]
+    local want = sanitize_dev_name(self.voice_in_dev)
+    local dev, active_name, fell_back = devs[1], "", false
+    if #want > 0 then
+        local found = nil
+        for i = 1, #self.in_dev_list do
+            if self.in_dev_list[i].name == want then found = i; break end
+        end
+        if found and devs[found] then
+            dev, active_name, fell_back = devs[found], want, false
+        else
+            dev, active_name, fell_back = devs[1], "", true
+        end
+    end
     local started = false
     for _, cfg in ipairs({ { 3200, 16000 }, { 8192, 48000 }, { 8192, 44100 } }) do
         local ok_s, res = pcall(dev.start, dev, cfg[1], cfg[2], 16, 1)
@@ -181,6 +261,7 @@ local function la_open_mic(self, now)
     self._la_enc_state.hp_x, self._la_enc_state.hp_y, self._la_enc_state.step_idx = 0.0, 0.0, 0
     self._la_tx_gate:reset()
     self._rec_last_data_ts, self.mic_open, self.last_err = now, true, nil
+    self.active_in_dev, self.in_dev_fallback = active_name, fell_back
     self:log("LÖVE Audio mic opened: rate=%d ch=%d devs=%d", self._rec_rate, self._rec_ch, self.in_devs)
     return true
 end
@@ -243,9 +324,132 @@ end
 
 function voice:toggle_echo_suppress() return self:set_echo_suppress(not self.echo_suppress) end
 
+function voice:set_vad_threshold(val)
+    local v = math.max(0.006, math.min(0.16, tonumber(val) or 0.018))
+    self.vad_threshold = math.floor(v * 1000 + 0.5) / 1000
+    if (self.eff_vad_threshold or 0) < self.vad_threshold then self.eff_vad_threshold = self.vad_threshold end
+    if self._la_tx_gate then self._la_tx_gate:set_config({ vad_threshold = self.vad_threshold }) end
+    self._last_cfg_sig = nil
+    return self.vad_threshold
+end
+
+function voice:get_vad_meter_pos()
+    local base_p = math.max(0.02, math.min(0.98, (tonumber(self.vad_threshold) or 0.018) * 5.0))
+    local eff_t = tonumber(self.eff_vad_threshold) or tonumber(self.vad_threshold) or 0.018
+    local eff_p = math.max(base_p, math.min(0.98, eff_t * 5.0))
+    return base_p, eff_p
+end
+
+local function build_dev_entries(raw_list)
+    local out = { { id = -1, name = "", label = "系统默认" } }
+    for _, d in ipairs(raw_list or {}) do out[#out + 1] = { id = d.id, name = d.name, label = d.name } end
+    return out
+end
+
+function voice:get_devices()
+    if self.backend == "love_audio" and #(self.in_dev_list or {}) == 0 then scan_love_recording_devices(self) end
+    local inputs, outputs = build_dev_entries(self.in_dev_list), build_dev_entries(self.out_dev_list)
+    return {
+        inputs = inputs, outputs = outputs,
+        selected_in = self.voice_in_dev or "", selected_out = self.voice_out_dev or "",
+        active_in = self.active_in_dev or "", active_out = self.active_out_dev or "",
+        in_fallback = (self.in_dev_fallback == true), out_fallback = (self.out_dev_fallback == true),
+        in_count = self.in_devs or (#inputs - 1), out_count = self.out_devs or (#outputs - 1),
+        backend = self.backend,
+    }
+end
+
+function voice:set_input_device(name, opts)
+    local clean = sanitize_dev_name(name)
+    local changed = (clean ~= (self.voice_in_dev or ""))
+    self.voice_in_dev, self.in_dev_fallback, self._prefs_synced, self._last_cfg_sig = clean, false, true, nil
+    if changed and self.backend == "love_audio" then la_close_mic(self); self._rec_retry_at = 0 end
+    if not (opts and opts.no_save) then persist_devices(self) end
+    return clean
+end
+
+function voice:set_output_device(name, opts)
+    local clean = sanitize_dev_name(name)
+    self.voice_out_dev, self.out_dev_fallback, self._prefs_synced, self._last_cfg_sig = clean, false, true, nil
+    if not (opts and opts.no_save) then persist_devices(self) end
+    return clean
+end
+
+function voice:set_in_dev(name) return self:set_input_device(name, { no_save = true }) end
+function voice:set_out_dev(name) return self:set_output_device(name, { no_save = true }) end
+
+local function pick_next_dev(list, cur)
+    local idx = 1
+    for i = 1, #list do if list[i].name == cur then idx = i; break end end
+    return list[(idx % #list) + 1] or list[1]
+end
+
+function voice:cycle_input_device()
+    local nxt = pick_next_dev(self:get_devices().inputs, self.voice_in_dev or "")
+    self:set_input_device(nxt.name)
+    return nxt.name, nxt.label
+end
+
+function voice:cycle_output_device()
+    local nxt = pick_next_dev(self:get_devices().outputs, self.voice_out_dev or "")
+    self:set_output_device(nxt.name)
+    return nxt.name, nxt.label
+end
+
+function voice:redetect_devices()
+    self.last_err, self._logged_dev_err, self._last_cfg_sig = nil, nil, nil
+    if self.backend == "winmm" and self.ch_cmd then
+        self.ch_cmd:push({ kind = "redetect" })
+    elseif self.backend == "love_audio" then
+        la_close_mic(self)
+        self._rec_retry_at, self._rec_perm_warned = 0, false
+        scan_love_recording_devices(self)
+    end
+    return self:get_devices()
+end
+
+function voice:get_status_detail()
+    if not self.supported then
+        return { code = "unsupported", label = "不可用", hint = "当前环境未检测到可用语音接口", severity = "error" }
+    end
+    if self.mode == "mute" then
+        return { code = "muted", label = "已闭麦", hint = "当前已闭麦（仍可收听队友声音）", severity = "info" }
+    end
+    local err = tostring(self.last_err or "")
+    local low = err:lower()
+    if low:find("permission", 1, true) or low:find("denied", 1, true)
+        or (err == "waveInOpen_1" and (self.in_devs or 0) > 0) then
+        local h = proto.is_android()
+            and "麦克风权限被拒，请在系统应用权限中开启后点「重检」"
+            or "疑似被 Windows 麦克风隐私权限拦截，请开启权限或切换麦后点「重检」"
+        return { code = "permission_denied", label = "权限被拒", hint = h, severity = "error" }
+    end
+    if low:find("allocated", 1, true) or low:find("busy", 1, true)
+        or err == "waveInOpen_4" or err == "waveOutOpen_4" then
+        return { code = "device_busy", label = "设备被占用", hint = "音频设备正被其他程序独占，请切换设备或关闭独占模式后点「重检」", severity = "error" }
+    end
+    if (self.in_devs or 0) <= 0 or err == "no_mic" or err == "no_recording_devices" then
+        return { code = "no_mic", label = "未检测到麦克风", hint = "未发现可用麦克风（可继续听队友），插好耳麦后点「重检」", severity = "warn" }
+    end
+    if err == "no_spk" or err:find("waveOut", 1, true) or err == "spk_watchdog_timeout" then
+        return { code = "no_spk", label = "扬声器异常", hint = "输出设备未就绪或已断开，请检查耳机并点「重检」", severity = "warn" }
+    end
+    if #err > 0 then
+        return { code = "device_error", label = "设备重连中", hint = "音频设备波动(" .. err .. ")，正在自动恢复或点「重检」", severity = "warn" }
+    end
+    if self.in_dev_fallback or self.out_dev_fallback then
+        return { code = "fallback_default", label = "已回退默认设备", hint = "上次保存的设备未找到，已自动回退系统默认设备", severity = "info" }
+    end
+    if self.backend == "love_audio" then
+        return { code = "android_default", label = "安卓系统默认", hint = self.mic_open and "安卓系统默认麦收音正常 √" or "安卓系统默认设备就绪 √", severity = "ok" }
+    end
+    return { code = "ok", label = "正常", hint = self.mic_open and "麦克风与扬声器工作正常 √" or "音频设备已就绪 √", severity = "ok" }
+end
+
 function voice:init(boot, transport)
     self.boot, self.transport = boot, transport
     if proto.is_android() then self.mode = "vad" end
+    read_persisted_devices(self)
 
     if os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA") or os.getenv("KR_MP_SMOKE_TEST") == "1" then
         self.disabled_for_test, self.supported = true, false
@@ -275,11 +479,10 @@ function voice:init(boot, transport)
     if love and love.audio and love.audio.newQueueableSource and love.sound and love.sound.newSoundData then
         self.backend, self.supported = "love_audio", true
         ensure_la_dsp(self)
-        local ok_d, devs = pcall(love.audio.getRecordingDevices)
-        self.in_devs = (ok_d and type(devs) == "table") and #devs or 0
+        local ok_d = scan_love_recording_devices(self)
         self.out_devs = 1
         self:log("Voice chat initialized (LÖVE Audio 16kHz IMA-ADPCM + VoIP DSP, mic_devs=%d, mode=%s)",
-            self.in_devs, tostring(self.mode))
+            #ok_d, tostring(self.mode))
         return
     end
 
@@ -300,17 +503,13 @@ end
 function voice:set_mode(new_mode)
     if new_mode ~= "ptt" and new_mode ~= "vad" and new_mode ~= "mute" then new_mode = "ptt" end
     self.mode = new_mode
-    if new_mode == "mute" then
-        self.local_talking, self.local_level, self.self_test = false, 0, false
-    end
+    if new_mode == "mute" then self.local_talking, self.local_level, self.self_test = false, 0, false end
     self._last_cfg_sig = nil
     return self.mode
 end
 
 function voice:cycle_mode()
-    if self.mode == "ptt" then return self:set_mode("vad")
-    elseif self.mode == "vad" then return self:set_mode("mute")
-    else return self:set_mode("ptt") end
+    return self:set_mode((self.mode == "ptt") and "vad" or ((self.mode == "vad") and "mute" or "ptt"))
 end
 
 function voice:toggle_mute()
@@ -321,65 +520,48 @@ end
 
 function voice:toggle_peer_mute()
     self.peer_muted = not self.peer_muted
-    if self.peer_muted then
-        self.peer_talking, self.peer_level = false, 0
-    elseif (self.peer_volume or 0) <= 0.01 then
-        self.peer_volume = 1.0
-    end
+    if self.peer_muted then self.peer_talking, self.peer_level = false, 0
+    elseif (self.peer_volume or 0) <= 0.01 then self.peer_volume = 1.0 end
     self._last_cfg_sig = nil
     return self.peer_muted
 end
 
 function voice:set_mic_gain(val)
     local v = math.max(0.4, math.min(2.0, tonumber(val) or 1.0))
-    self.mic_gain = math.floor(v * 20 + 0.5) / 20
-    self._last_cfg_sig = nil
+    self.mic_gain, self._last_cfg_sig = math.floor(v * 20 + 0.5) / 20, nil
     return self.mic_gain
 end
 
-function voice:step_mic_gain(delta)
-    return self:set_mic_gain((self.mic_gain or 1.0) + (tonumber(delta) or 0))
-end
+function voice:step_mic_gain(delta) return self:set_mic_gain((self.mic_gain or 1.0) + (tonumber(delta) or 0)) end
 
 function voice:set_peer_volume(val)
     local v = math.max(0.0, math.min(1.8, tonumber(val) or 1.0))
-    self.peer_volume = math.floor(v * 20 + 0.5) / 20
-    if self.peer_volume <= 0.01 then
-        self.peer_volume, self.peer_muted, self.peer_talking, self.peer_level = 0.0, true, false, 0
-    else
-        self.peer_muted = false
-    end
-    self._last_cfg_sig = nil
+    self.peer_volume, self._last_cfg_sig = math.floor(v * 20 + 0.5) / 20, nil
+    if self.peer_volume <= 0.01 then self.peer_volume, self.peer_muted, self.peer_talking, self.peer_level = 0.0, true, false, 0
+    else self.peer_muted = false end
     return self.peer_volume
 end
 
 function voice:step_peer_volume(delta)
-    local base = self.peer_muted and 0.0 or (self.peer_volume or 1.0)
-    return self:set_peer_volume(base + (tonumber(delta) or 0))
+    return self:set_peer_volume((self.peer_muted and 0.0 or (self.peer_volume or 1.0)) + (tonumber(delta) or 0))
 end
 
 function voice:set_indicator_style(style)
-    if style ~= "compact" and style ~= "off" and style ~= "card" then style = "compact" end
-    self.indicator_style = style
+    self.indicator_style = (style == "compact" or style == "off" or style == "card") and style or "compact"
     return self.indicator_style
 end
 
 function voice:cycle_indicator_style()
-    if self.indicator_style == "compact" then return self:set_indicator_style("off")
-    elseif self.indicator_style == "off" then return self:set_indicator_style("card")
-    else return self:set_indicator_style("compact") end
+    return self:set_indicator_style((self.indicator_style == "compact") and "off" or ((self.indicator_style == "off") and "card" or "compact"))
 end
 
 function voice:get_indicator_style_label()
-    if self.indicator_style == "off" then return "关闭" end
-    if self.indicator_style == "card" then return "醒目" end
-    return "极简"
+    return (self.indicator_style == "off") and "关闭" or ((self.indicator_style == "card") and "醒目" or "极简")
 end
 
 function voice:toggle_self_test()
     if self.mode == "mute" then self:set_mode("vad") end
-    self.self_test = not self.self_test
-    self._last_cfg_sig = nil
+    self.self_test, self._last_cfg_sig = not self.self_test, nil
     return self.self_test
 end
 
@@ -588,8 +770,9 @@ function voice:_update_love_audio(now, peer_ok, srv_ok, want_mic, want_spk)
         while frames_done < 4 and self._la_ring:pop_frame(self._la_frame, LA_FRAME_SAMPLES) do
             frames_done = frames_done + 1
             local pre_rms, zcr, hpf = codec.preprocess_pcm_array(self._la_enc_state, self._la_frame)
-            local _, should_send, duck_gain, agc_gain = tx_gate:evaluate(
+            local _, should_send, duck_gain, agc_gain, eff_th = tx_gate:evaluate(
                 pre_rms, zcr, self.mode, self.ptt_held, self.self_test)
+            if tonumber(eff_th) then self.eff_vad_threshold = tonumber(eff_th) end
 
             local adpcm = nil
             if should_send or self.mode == "vad" then
@@ -641,16 +824,21 @@ function voice:update(dt, lobby, coop)
     local want_spk = (in_room or self.self_test) and (not self.peer_muted)
     if not in_room and self.self_test then self.self_test = false end
 
+    if not self._prefs_synced then
+        self._prefs_synced = true
+        read_persisted_devices(self)
+    end
+
     if self.backend == "love_audio" then
         self:_update_love_audio(now, peer_ok, srv_ok, want_mic, want_spk)
         return
     end
     if not self.ch_cmd or not self.ch_out then return end
-
-    local sig = string.format("%s|%s|%s|%s|%.2f|%s|%.2f|%.3f|%s|%s",
+    local sig = string.format("%s|%s|%s|%s|%.2f|%s|%.2f|%.3f|%s|%s|%s|%s",
         tostring(want_mic), tostring(want_spk), tostring(self.mode), tostring(self.ptt_held),
         self.mic_gain or 1.0, tostring(self.peer_muted), self.peer_volume or 1.0,
-        self.vad_threshold or 0.018, tostring(self.echo_suppress), tostring(self.self_test))
+        self.vad_threshold or 0.018, tostring(self.echo_suppress), tostring(self.self_test),
+        tostring(self.voice_in_dev or ""), tostring(self.voice_out_dev or ""))
     if sig ~= self._last_cfg_sig then
         self._last_cfg_sig = sig
         self.ch_cmd:push({
@@ -658,8 +846,20 @@ function voice:update(dt, lobby, coop)
             ptt_held = self.ptt_held, mic_gain = self.mic_gain or 1.0,
             peer_muted = self.peer_muted, peer_volume = self.peer_volume or 1.0,
             vad_threshold = self.vad_threshold, echo_suppress = self.echo_suppress,
+            in_dev_name = self.voice_in_dev or "", out_dev_name = self.voice_out_dev or "",
             self_test = self.self_test,
         })
+    end
+
+    local function apply_dev_meta(ev)
+        if ev.in_devs ~= nil then self.in_devs = tonumber(ev.in_devs) or self.in_devs end
+        if ev.out_devs ~= nil then self.out_devs = tonumber(ev.out_devs) or self.out_devs end
+        if type(ev.inputs) == "table" then self.in_dev_list = ev.inputs end
+        if type(ev.outputs) == "table" then self.out_dev_list = ev.outputs end
+        if ev.active_in ~= nil then self.active_in_dev = tostring(ev.active_in) end
+        if ev.active_out ~= nil then self.active_out_dev = tostring(ev.active_out) end
+        if ev.in_fallback ~= nil then self.in_dev_fallback = (ev.in_fallback == true) end
+        if ev.out_fallback ~= nil then self.out_dev_fallback = (ev.out_fallback == true) end
     end
 
     local sent_this_tick = 0
@@ -671,17 +871,18 @@ function voice:update(dt, lobby, coop)
                 self.supported, self.last_err = false, ev.err
                 self:log("Audio worker unavailable: %s", tostring(ev.err))
             else
-                self.in_devs, self.out_devs = tonumber(ev.in_devs) or 0, tonumber(ev.out_devs) or 0
+                apply_dev_meta(ev)
                 self:log("WinMM ready: mic_devs=%d spk_devs=%d", self.in_devs, self.out_devs)
             end
+        elseif ev.kind == "devices" then
+            apply_dev_meta(ev)
         elseif ev.kind == "log" and type(ev.msg) == "string" then
             self:log("%s", ev.msg)
         elseif ev.kind == "status" then
-            if ev.in_devs ~= nil then self.in_devs = tonumber(ev.in_devs) or self.in_devs end
-            if ev.out_devs ~= nil then self.out_devs = tonumber(ev.out_devs) or self.out_devs end
+            apply_dev_meta(ev)
             if ev.mic_open ~= nil then
                 self.mic_open = ev.mic_open
-                if ev.mic_open then self._logged_dev_err = nil end
+                if ev.mic_open then self._logged_dev_err, self.last_err = nil, nil end
             end
             if ev.spk_open ~= nil then
                 self.spk_open = ev.spk_open
@@ -695,11 +896,12 @@ function voice:update(dt, lobby, coop)
                 end
             end
         elseif ev.kind == "lvl" then
+            if tonumber(ev.eff_thresh) then self.eff_vad_threshold = tonumber(ev.eff_thresh) end
             self.local_level = self.local_level * 0.55 + math.min(1.0, (tonumber(ev.level) or 0) * 5.0) * 0.45
         elseif ev.kind == "tx" and type(ev.data) == "string" then
+            if tonumber(ev.eff_thresh) then self.eff_vad_threshold = tonumber(ev.eff_thresh) end
             local norm = math.min(1.0, (tonumber(ev.level) or 0) * 5.0)
-            self.local_level = math.max(self.local_level * 0.5, norm)
-            self.local_talking, self.local_talk_until = true, now + 0.35
+            self.local_level, self.local_talking, self.local_talk_until = math.max(self.local_level * 0.5, norm), true, now + 0.35
             if peer_ok and srv_ok and self.transport and self.transport:is_connected() and sent_this_tick < 4 then
                 if self:send_adpcm_frame(ev.data, norm, now) then sent_this_tick = sent_this_tick + 1 end
             end

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,16 +13,22 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const (
-	maxFrameBytes      = 4 * 1024 * 1024  // Hard 4 MB upper bound per JSON line (anti-OOM)
-	maxMsgsPerSec      = 200              // Per-client message rate limit (ample for 60Hz turns + voice + ping)
-	clientReadTimeout  = 30 * time.Second // Tightened from 60s to 30s (safely covers client 22s weak-net watchdog)
-	clientWriteTimeout = 15 * time.Second
-	maxWriteCoalesce   = 16 * 1024        // 16 KB application-layer TCP write coalescing cap
+	maxFrameBytes           = 4 * 1024 * 1024  // Hard 4 MB upper bound per JSON line (anti-OOM)
+	maxMsgsPerSec           = 200              // Per-client message rate limit (ample for 60Hz turns + voice + ping)
+	clientReadTimeout       = 30 * time.Second // Tightened from 60s to 30s (safely covers client 22s weak-net watchdog)
+	clientWriteTimeout      = 15 * time.Second
+	maxWriteCoalesce        = 16 * 1024        // 16 KB application-layer TCP write coalescing cap
+	httpReadHeaderTimeout   = 5 * time.Second
+	httpReadTimeout         = 10 * time.Second
+	httpWriteTimeout        = 15 * time.Second
+	httpIdleTimeout         = 60 * time.Second
+	gracefulShutdownTimeout = 5 * time.Second
 )
 
 var errFrameTooLarge = errors.New("frame exceeds maximum size")
@@ -70,22 +77,38 @@ func isLoopbackIP(ipStr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+type outboundFrame struct {
+	raw     []byte
+	payload any
+}
+
+func (f outboundFrame) encode() ([]byte, error) {
+	if len(f.raw) > 0 {
+		return f.raw, nil
+	}
+	if f.payload == nil {
+		return nil, nil
+	}
+	return encodeLine(f.payload)
+}
+
 type Client struct {
-	id             int64
-	remoteIP       string
-	conn           net.Conn
-	hub            *Hub
-	sendCh         chan []byte
-	done           chan struct{}
-	closeOnce      sync.Once
-	helloDone      bool
-	name           string
-	modVer         string
-	flVer          string
-	scriptHash     string
-	tickLen        float64
-	roomCode       string
-	pid            int
+	id              int64
+	remoteIP        string
+	conn            net.Conn
+	hub             *Hub
+	sendCh          chan outboundFrame
+	done            chan struct{}
+	closeOnce       sync.Once
+	connectedAt     time.Time
+	helloDone       atomic.Bool
+	name            string
+	modVer          string
+	flVer           string
+	scriptHash      string
+	tickLen         float64
+	roomCode        string
+	pid             int
 	msgWindowStart  time.Time
 	msgWindowCount  int
 	chatWindowStart time.Time
@@ -99,57 +122,108 @@ func NewClient(conn net.Conn, hub *Hub) *Client {
 		rip = extractRemoteIP(conn.RemoteAddr())
 	}
 	return &Client{
-		remoteIP: rip,
-		conn:     conn,
-		hub:      hub,
-		sendCh:   make(chan []byte, 256),
-		done:     make(chan struct{}),
+		remoteIP:    rip,
+		conn:        conn,
+		hub:         hub,
+		sendCh:      make(chan outboundFrame, 256),
+		done:        make(chan struct{}),
+		connectedAt: time.Now(),
 	}
 }
 
-func (c *Client) Send(v any) {
-	line, err := encodeLine(v)
-	if err != nil {
-		log.Printf("[CLIENT %d] encode error: %v", c.id, err)
-		return
+func (c *Client) tryEnqueue(f outboundFrame) bool {
+	if len(f.raw) == 0 && f.payload == nil {
+		return true
 	}
 	select {
 	case <-c.done:
-		return
+		return true
 	default:
 	}
 	select {
 	case <-c.done:
-		return
-	case c.sendCh <- line:
+		return true
+	case c.sendCh <- f:
+		return true
 	default:
+		if c.hub != nil {
+			c.hub.metricSlowDrops.Add(1)
+		}
 		log.Printf("[CLIENT %d] send buffer full; dropping slow client", c.id)
+		return false
+	}
+}
+
+func (c *Client) tryEnqueueDropIfBusy(f outboundFrame) {
+	if len(f.raw) == 0 && f.payload == nil {
+		return
+	}
+	if len(c.sendCh) >= cap(c.sendCh)/2 {
+		if c.hub != nil {
+			c.hub.metricVoiceDrops.Add(1)
+		}
+		return
+	}
+	select {
+	case <-c.done:
+		return
+	case c.sendCh <- f:
+	default:
+		if c.hub != nil {
+			c.hub.metricVoiceDrops.Add(1)
+		}
+	}
+}
+
+func (c *Client) SendRaw(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	if !c.tryEnqueue(outboundFrame{raw: line}) {
 		c.Close()
 	}
 }
 
-// SendDropIfBusy queues ephemeral traffic (such as live voice frames) only when plenty of buffer headroom exists,
+func (c *Client) Send(v any) {
+	if v == nil {
+		return
+	}
+	if !c.tryEnqueue(outboundFrame{payload: v}) {
+		c.Close()
+	}
+}
+
+// SendRawDropIfBusy queues pre-encoded ephemeral frames (such as live voice) only when buffer headroom exists,
 // guaranteeing voice traffic can NEVER congest or disconnect 60Hz lockstep match frames.
+func (c *Client) SendRawDropIfBusy(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	c.tryEnqueueDropIfBusy(outboundFrame{raw: line})
+}
+
 func (c *Client) SendDropIfBusy(v any) {
-	if len(c.sendCh) >= cap(c.sendCh)/2 {
+	if v == nil {
 		return
 	}
-	line, err := encodeLine(v)
+	c.tryEnqueueDropIfBusy(outboundFrame{payload: v})
+}
+
+func (c *Client) encodeFrame(f outboundFrame) []byte {
+	line, err := f.encode()
 	if err != nil {
-		return
+		log.Printf("[CLIENT %d] encode error: %v", c.id, err)
+		return nil
 	}
-	select {
-	case <-c.done:
-		return
-	case c.sendCh <- line:
-	default:
-	}
+	return line
 }
 
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
-		_ = c.conn.Close()
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
 	})
 }
 
@@ -170,7 +244,11 @@ func (c *Client) writeLoop() {
 			select {
 			case <-c.done:
 				return
-			case first = <-c.sendCh:
+			case f := <-c.sendCh:
+				first = c.encodeFrame(f)
+				if len(first) == 0 {
+					continue
+				}
 			}
 		}
 
@@ -184,17 +262,13 @@ func (c *Client) writeLoop() {
 			continue
 		}
 		var second []byte
-		select {
-		case second = <-c.sendCh:
-		default:
-		}
-		if second == nil {
-			_ = c.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
-			if _, err := c.conn.Write(first); err != nil {
-				c.Close()
-				return
+		for len(second) == 0 {
+			select {
+			case f := <-c.sendCh:
+				second = c.encodeFrame(f)
+			default:
+				goto writeFirstOnly
 			}
-			continue
 		}
 
 		// Coalesce multiple queued short frames into one <= 16 KB TCP Write syscall (TCP_NODELAY + Write Coalescing).
@@ -203,7 +277,11 @@ func (c *Client) writeLoop() {
 			batch = append(batch, second...)
 			for len(batch) < maxWriteCoalesce {
 				select {
-				case next := <-c.sendCh:
+				case f := <-c.sendCh:
+					next := c.encodeFrame(f)
+					if len(next) == 0 {
+						continue
+					}
 					if len(batch)+len(next) <= maxWriteCoalesce {
 						batch = append(batch, next...)
 					} else {
@@ -223,21 +301,60 @@ func (c *Client) writeLoop() {
 			c.Close()
 			return
 		}
+		continue
+	writeFirstOnly:
+		_ = c.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+		if _, err := c.conn.Write(first); err != nil {
+			c.Close()
+			return
+		}
 	}
 }
 
 func (c *Client) readLoop() {
 	defer func() {
-		c.hub.UnregisterClient(c)
+		if c.hub != nil {
+			c.hub.UnregisterClient(c)
+		}
 		c.Close()
 	}()
+
+	if c.connectedAt.IsZero() {
+		c.connectedAt = time.Now()
+	}
+	preHelloTimeout := defaultPreHelloTimeout
+	if c.hub != nil {
+		preHelloTimeout = c.hub.getPreHelloTimeout()
+	}
+	helloDeadline := c.connectedAt.Add(preHelloTimeout)
 
 	// Allow large START_MATCH / slot_snapshot / RECONNECT_STATE payloads up to 4 MB per line (strictly bounded)
 	reader := bufio.NewReaderSize(c.conn, 64*1024)
 	for {
-		_ = c.conn.SetReadDeadline(time.Now().Add(clientReadTimeout))
+		if !c.helloDone.Load() {
+			if !time.Now().Before(helloDeadline) {
+				if c.hub != nil {
+					c.hub.metricPreHelloTimeouts.Add(1)
+				}
+				log.Printf("[CLIENT %d] pre-HELLO handshake timeout (%v) from %s; disconnecting", c.id, preHelloTimeout, c.remoteIP)
+				return
+			}
+			_ = c.conn.SetReadDeadline(helloDeadline)
+		} else {
+			_ = c.conn.SetReadDeadline(time.Now().Add(clientReadTimeout))
+		}
 		line, err := readLineLimited(reader, maxFrameBytes)
 		if err != nil {
+			if !c.helloDone.Load() {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					if c.hub != nil {
+						c.hub.metricPreHelloTimeouts.Add(1)
+					}
+					log.Printf("[CLIENT %d] pre-HELLO handshake timeout (%v) from %s; disconnecting", c.id, preHelloTimeout, c.remoteIP)
+					return
+				}
+			}
 			if errors.Is(err, errFrameTooLarge) {
 				log.Printf("[CLIENT %d] oversized frame (>%d bytes) from %s; disconnecting", c.id, maxFrameBytes, c.remoteIP)
 			} else if err != io.EOF {
@@ -265,6 +382,25 @@ func (c *Client) readLoop() {
 			continue
 		}
 		c.hub.HandleMessage(c, &msg)
+	}
+}
+
+func newHTTPServer(addr string, hub *Hub, reportStore *ReportStore) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(hub.Stats())
+	})
+	if reportStore != nil && reportStore.Enabled() {
+		reportStore.RegisterHTTP(mux)
+	}
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
 	}
 }
 
@@ -300,18 +436,12 @@ func main() {
 	stopJanitor := make(chan struct{})
 	go hub.RunJanitor(stopJanitor)
 
+	var httpSrv *http.Server
 	if *httpAddr != "" {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(hub.Stats())
-		})
-		if reportStore != nil && reportStore.Enabled() {
-			reportStore.RegisterHTTP(mux)
-		}
+		httpSrv = newHTTPServer(*httpAddr, hub, reportStore)
 		go func() {
 			log.Printf("[KR-MP SERVER] HTTP status listening on %s (/health, /reports)", *httpAddr)
-			if err := http.ListenAndServe(*httpAddr, mux); err != nil {
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("[KR-MP SERVER] HTTP error: %v", err)
 			}
 		}()
@@ -327,26 +457,35 @@ func main() {
 	log.Printf("[KR-MP SERVER] Listening on TCP %s | Reconnect Grace: %ds | Max Rooms: %d | Reports: %v (dir=%s max=%d)",
 		*addr, *graceSec, *maxRooms, hub.ReportsEnabled(), *reportDir, *reportMaxFiles)
 
-	// Graceful shutdown on Ctrl+C / SIGTERM
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	// 5-second graceful shutdown via signal.NotifyContext (SIGINT / SIGTERM).
+	// Signal goroutine only stops the janitor and unblocks ln.Accept(); all client draining
+	// runs synchronously after the accept loop exits so TryRegisterClient / clientWG.Add never race with CloseAllClients / clientWG.Wait.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	var clientWG sync.WaitGroup
 	go func() {
-		<-sigCh
-		log.Printf("[KR-MP SERVER] Shutting down...")
+		<-ctx.Done()
+		log.Printf("[KR-MP SERVER] Graceful shutdown requested (timeout=%v)...", gracefulShutdownTimeout)
 		close(stopJanitor)
 		_ = ln.Close()
 	}()
 
+acceptLoop:
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
-			case <-stopJanitor:
-				return
+			case <-ctx.Done():
+				break acceptLoop
 			default:
 				log.Printf("[KR-MP SERVER] Accept error: %v", err)
 				continue
 			}
+		}
+		if ctx.Err() != nil {
+			_ = conn.Close()
+			break acceptLoop
 		}
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
@@ -361,7 +500,44 @@ func main() {
 			continue
 		}
 		log.Printf("[CLIENT %d] Connected from %s", id, conn.RemoteAddr())
-		go client.writeLoop()
-		go client.readLoop()
+		clientWG.Add(2)
+		go func() {
+			defer clientWG.Done()
+			client.writeLoop()
+		}()
+		go func() {
+			defer clientWG.Done()
+			client.readLoop()
+		}()
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), gracefulShutdownTimeout)
+	defer cancel()
+
+	// Broadcast gentle shutdown notice so clients display a clear maintenance message instead of sudden drop
+	if notified := hub.BroadcastShutdown("服务器正在维护重启，请稍后重新连接。"); len(notified) > 0 {
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-shutdownCtx.Done():
+		}
+	}
+	hub.CloseAllClients()
+
+	if httpSrv != nil {
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("[KR-MP SERVER] HTTP graceful shutdown error: %v", err)
+		}
+	}
+
+	allClosed := make(chan struct{})
+	go func() {
+		clientWG.Wait()
+		close(allClosed)
+	}()
+	select {
+	case <-allClosed:
+		log.Printf("[KR-MP SERVER] All client loops drained cleanly.")
+	case <-shutdownCtx.Done():
+		log.Printf("[KR-MP SERVER] Graceful shutdown timeout reached; forcing exit.")
 	}
 }

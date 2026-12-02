@@ -265,7 +265,7 @@ if win_util.is_windows() then
     local ok_bad, bad_err = updater_ota.commit_files({
         files_map = { ["kr_mp/sample_mod.lua"] = v2_code },
         expected_hashes = { ["kr_mp/sample_mod.lua"] = string.rep("0", 64) },
-        target_version = "2.5.99",
+        target_version = "2.6.99",
         prev_version = proto.MOD_VERSION,
         use_savedir = false,
         sha256_fn = updater.sha256_hex,
@@ -285,7 +285,7 @@ if win_util.is_windows() then
             ["kr_mp/sample_mod.lua"] = updater.sha256_hex(v2_code),
             ["kr_mp/added_mod.lua"] = updater.sha256_hex(added_code),
         },
-        target_version = "2.5.99",
+        target_version = "2.6.99",
         prev_version = proto.MOD_VERSION,
         use_savedir = false,
         sha256_fn = updater.sha256_hex,
@@ -297,7 +297,7 @@ if win_util.is_windows() then
     check("p02_pc_stage_cleaned", not win_util.dir_exists(tmp_root .. "\\kr_mp\\.ota_stage"))
     local pend0, loc0 = updater_ota.read_pending()
     check("p02_pc_pending_written",
-        pend0 and loc0 == "pc_gamedir" and pend0.version == "2.5.99" and pend0.attempts == 0,
+        pend0 and loc0 == "pc_gamedir" and pend0.version == "2.6.99" and pend0.attempts == 0,
         pend0 and tostring(pend0.version) or "nil")
 
     -- 9c. UH.lua immediate rollback when boot:is_healthy() reports core module failure
@@ -326,18 +326,18 @@ if win_util.is_windows() then
         and not win_util.file_exists(tmp_root .. "\\kr_mp\\kr_mp_ota_pending.json"),
         table.concat(boot_calls, ","))
     local bad_rec = updater_ota.read_bad_version()
-    check("p02_bad_ver_blacklisted", bad_rec and bad_rec.version == "2.5.99", bad_rec and tostring(bad_rec.version) or "nil")
+    check("p02_bad_ver_blacklisted", bad_rec and bad_rec.version == "2.6.99", bad_rec and tostring(bad_rec.version) or "nil")
     check("p02_rolled_back_global_notice",
-        type(_G.KR_MP_OTA_ROLLED_BACK) == "table" and _G.KR_MP_OTA_ROLLED_BACK.version == "2.5.99")
+        type(_G.KR_MP_OTA_ROLLED_BACK) == "table" and _G.KR_MP_OTA_ROLLED_BACK.version == "2.6.99")
 
-    -- 9d. updater:update() MUST skip blacklisted bad version v2.5.99 to prevent infinite update-crash loop
+    -- 9d. updater:update() MUST skip blacklisted bad version v2.6.99 to prevent infinite update-crash loop
     local bad_q = { {
         ok = true,
         url = "mock://version.json",
         backend = "mock",
-        body = proto.encode({ version = "2.5.99", protocol = proto.PROTOCOL_VER }),
+        body = proto.encode({ version = "2.6.99", protocol = proto.PROTOCOL_VER }),
         manifest_body = proto.encode({
-            version = "2.5.99",
+            version = "2.6.99",
             protocol = proto.PROTOCOL_VER,
             files = { ["kr_mp/sample_mod.lua"] = updater.sha256_hex(v2_code) },
         }),
@@ -354,7 +354,7 @@ if win_util.is_windows() then
     updater_ota.clear_bad_version()
     local ok_c2 = updater_ota.commit_files({
         files_map = { ["kr_mp/sample_mod.lua"] = v2_code },
-        target_version = "2.5.98",
+        target_version = "2.6.98",
         prev_version = proto.MOD_VERSION,
         use_savedir = false,
         sha256_fn = updater.sha256_hex,
@@ -383,13 +383,13 @@ if win_util.is_windows() then
         p1 and p1.attempts == 1 and p2 and p2.attempts == 2
         and boot_calls[3] == "UH_ROLLBACK"
         and win_util.read_file_utf8(tmp_root .. "\\kr_mp\\sample_mod.lua") == v1_code
-        and bad2 and bad2.version == "2.5.98",
+        and bad2 and bad2.version == "2.6.98",
         table.concat(boot_calls, ","))
 
     -- 9f. 30-frame survival confirms boot & cleans pending + backup + stale bad_ver
     local ok_c3 = updater_ota.commit_files({
         files_map = { ["kr_mp/sample_mod.lua"] = v2_code },
-        target_version = "2.6.0",
+        target_version = "2.6.96",
         prev_version = proto.MOD_VERSION,
         use_savedir = false,
         sha256_fn = updater.sha256_hex,
@@ -438,7 +438,7 @@ if win_util.is_windows() then
     }
     local ok_sd, sd_err = updater_ota.commit_files({
         files_map = { ["kr_mp/boot.lua"] = v2_code },
-        target_version = "2.5.97",
+        target_version = "2.6.97",
         prev_version = proto.MOD_VERSION,
         use_savedir = true,
         sha256_fn = updater.sha256_hex,

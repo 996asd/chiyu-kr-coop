@@ -3,40 +3,2634 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>KR-MP 云端报错收集服务</title>
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script';">
+  <title>KR-MP 报错体检与分诊台</title>
   <style>
+    :root {
+      /* Raw light/dark palette tokens (Kingdom Rush Royal War-Table inspired) */
+      --bg-light: #f6f2e9;
+      --bg-dark: #16120e;
+      --surface-light: #fffdf8;
+      --surface-dark: #221c16;
+      --surface-2-light: #efe8d8;
+      --surface-2-dark: #2d241c;
+      --border-light: #d7cab2;
+      --border-dark: #47392a;
+      --text-light: #241b12;
+      --text-dark: #f4ead5;
+      --muted-light: #635440;
+      --muted-dark: #bfb097;
+      --accent-light: #945206;
+      --accent-dark: #f0b748;
+      --accent-ink-light: #fffdf8;
+      --accent-ink-dark: #1c1409;
+      --ok-light: #166534;
+      --ok-dark: #4ade80;
+      --ok-bg-light: #e8f7ec;
+      --ok-bg-dark: #143220;
+      --warn-light: #9a4a06;
+      --warn-dark: #fbbf24;
+      --warn-bg-light: #fef3dc;
+      --warn-bg-dark: #3b2810;
+      --err-light: #b91c1c;
+      --err-dark: #f87171;
+      --err-bg-light: #fde8e8;
+      --err-bg-dark: #3d1818;
+      --info-light: #1d4ed8;
+      --info-dark: #60a5fa;
+      --info-bg-light: #e6effd;
+      --info-bg-dark: #162640;
+      --code-bg-light: #f1eadc;
+      --code-bg-dark: #120e0a;
+      --scroll-thumb-light: #b5a387;
+      --scroll-thumb-dark: #64523e;
+      --scroll-track-light: #ece4d3;
+      --scroll-track-dark: #1e1812;
+
+      /* Fallback semantic tokens for older browsers without light-dark() */
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-2: var(--surface-2-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --accent-ink: var(--accent-ink-light);
+      --ok: var(--ok-light);
+      --ok-bg: var(--ok-bg-light);
+      --warn: var(--warn-light);
+      --warn-bg: var(--warn-bg-light);
+      --err: var(--err-light);
+      --err-bg: var(--err-bg-light);
+      --info: var(--info-light);
+      --info-bg: var(--info-bg-light);
+      --code-bg: var(--code-bg-light);
+      --scroll-thumb: var(--scroll-thumb-light);
+      --scroll-track: var(--scroll-track-light);
+      --radius: 12px;
+      --radius-sm: 8px;
+      --shadow: 0 4px 18px rgba(0, 0, 0, 0.10);
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-2: var(--surface-2-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --accent-ink: var(--accent-ink-dark);
+        --ok: var(--ok-dark);
+        --ok-bg: var(--ok-bg-dark);
+        --warn: var(--warn-dark);
+        --warn-bg: var(--warn-bg-dark);
+        --err: var(--err-dark);
+        --err-bg: var(--err-bg-dark);
+        --info: var(--info-dark);
+        --info-bg: var(--info-bg-dark);
+        --code-bg: var(--code-bg-dark);
+        --scroll-thumb: var(--scroll-thumb-dark);
+        --scroll-track: var(--scroll-track-dark);
+        --shadow: 0 8px 28px rgba(0, 0, 0, 0.36);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
+        --err: light-dark(var(--err-light), var(--err-dark));
+        --err-bg: light-dark(var(--err-bg-light), var(--err-bg-dark));
+        --info: light-dark(var(--info-light), var(--info-dark));
+        --info-bg: light-dark(var(--info-bg-light), var(--info-bg-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+        --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+        --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+      }
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
     body {
       margin: 0;
-      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .skip-link:focus-visible {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 100;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 700;
+      text-decoration: none;
+    }
+
+    :where(a, button, input, select, summary, [tabindex]):focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .shell {
+      width: min(1160px, 100%);
+      margin-inline: auto;
+      padding-inline: clamp(12px, 2.5vw, 24px);
+    }
+
+    header.topbar {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      padding-block: 14px;
+    }
+
+    .topbar-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 18px;
+    }
+
+    .brand {
       display: flex;
       align-items: center;
-      justify-content: center;
-      background: #1b1510;
-      color: #f3e6c8;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      gap: 12px;
+      min-width: 0;
     }
+
+    .crest {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: 0.03em;
+      flex: none;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: clamp(17px, 2.2vw, 21px);
+      line-height: 1.25;
+      color: var(--text);
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .topbar-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .theme-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .theme-control select {
+      min-block-size: 32px;
+      padding: 4px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+    }
+
+    /* Tabs Navigation */
+    .tabs-bar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tablist {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-block: 10px;
+    }
+
+    [role="tab"] {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 8px 16px;
+      min-block-size: 38px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    [role="tab"][aria-selected="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+
+    main {
+      flex: 1 0 auto;
+      padding-block: 20px 44px;
+    }
+
+    /* Reusable surfaces & badges */
     .card {
-      max-width: 520px;
-      margin: 24px;
-      padding: 28px 32px;
-      border-radius: 12px;
-      background: #2a2017;
-      border: 1px solid #8a6a38;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: clamp(14px, 2.2vw, 22px);
+      box-shadow: var(--shadow);
     }
-    h1 { margin: 0 0 10px; font-size: 20px; color: #ffd97d; }
-    p { margin: 8px 0; line-height: 1.65; color: #ddd0b3; font-size: 14px; }
-    code { background: #1a140e; padding: 2px 6px; border-radius: 4px; color: #9cd4ff; }
-    .ok { color: #7ee787; font-weight: 600; }
+
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .row-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .pill-ok { background: var(--ok-bg); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
+    .pill-warn { background: var(--warn-bg); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, var(--border)); }
+    .pill-err { background: var(--err-bg); color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
+    .pill-info { background: var(--info-bg); color: var(--info); border-color: color-mix(in srgb, var(--info) 35%, var(--border)); }
+
+    .btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-block-size: 36px;
+      padding: 6px 13px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+
+    .btn-danger {
+      background: var(--err);
+      color: #ffffff;
+      border-color: var(--err);
+    }
+
+    .btn-danger-ghost {
+      background: var(--err-bg);
+      color: var(--err);
+      border-color: color-mix(in srgb, var(--err) 35%, var(--border));
+    }
+
+    .btn-sm {
+      min-block-size: 30px;
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+
+    .btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .btn, [role="tab"], .dropzone {
+        transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+      }
+      .btn:hover:not(:disabled) {
+        transform: translateY(-1px);
+      }
+    }
+
+    @media (pointer: coarse) {
+      .btn, [role="tab"], input, select {
+        min-block-size: 44px;
+      }
+      .btn-sm {
+        min-block-size: 38px;
+      }
+    }
+
+    code, pre {
+      font-family: var(--font-mono);
+    }
+
+    code {
+      background: var(--code-bg);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      word-break: break-all;
+    }
+
+    pre.log-box {
+      margin: 0;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow: auto;
+      max-height: 280px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Dropzone for Player Local Checkup */
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: var(--radius);
+      background: var(--surface-2);
+      padding: clamp(20px, 4vw, 34px) 18px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dropzone.is-dragover {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    }
+
+    .dropzone h2 {
+      margin: 0;
+      font-size: 18px;
+    }
+
+    .dropzone p {
+      margin: 0;
+      color: var(--muted);
+      max-width: 620px;
+    }
+
+    .file-label {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: 42px;
+      padding: 9px 20px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    /* Container Query Responsive Grids */
+    .cq-panel, .cq-checkup, .cq-cluster, .cq-diff {
+      container-type: inline-size;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+
+    @container (min-width: 440px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @container (min-width: 780px) {
+      .kpi-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    .kpi-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .kpi-val {
+      font-size: 20px;
+      font-weight: 800;
+      margin-top: 2px;
+      line-height: 1.2;
+    }
+
+    .kpi-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+    }
+
+    @container (min-width: 720px) {
+      .two-col {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    /* Verdict Banner */
+    .verdict {
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+    }
+    .verdict-ok { background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+    .verdict-warn { background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+    .verdict-err { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 40%, var(--border)); }
+
+    .verdict h3 {
+      margin: 0 0 6px;
+      font-size: 16px;
+    }
+
+    .verdict ul {
+      margin: 8px 0 0;
+      padding-left: 20px;
+    }
+
+    .verdict li {
+      margin-block: 4px;
+    }
+
+    /* 7-Bucket RTT Histogram */
+    .rtt-chart {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 8px;
+    }
+
+    .rtt-row {
+      display: grid;
+      grid-template-columns: 74px 1fr 94px;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+
+    .rtt-track {
+      height: 14px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .rtt-bar {
+      height: 100%;
+      border-radius: 999px;
+      min-width: 0;
+    }
+
+    .rtt-good { background: var(--ok); }
+    .rtt-mid { background: var(--warn); }
+    .rtt-bad { background: var(--err); }
+
+    .rtt-val {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    /* Semantic Data Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      background: var(--surface);
+    }
+
+    table.data-table caption {
+      text-align: left;
+      font-weight: 700;
+      padding: 8px 10px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    table.data-table th, table.data-table td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+      word-break: break-word;
+    }
+
+    table.data-table tr:last-child td, table.data-table tr:last-child th {
+      border-bottom: none;
+    }
+
+    table.data-table th[scope="col"] {
+      background: var(--surface-2);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    table.data-table th[scope="row"] {
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+      width: 120px;
+    }
+
+    tr.diff-row {
+      background: var(--warn-bg);
+    }
+
+    tr.diff-crit {
+      background: var(--err-bg);
+    }
+
+    /* Auth Form & Filter Toolbar */
+    .auth-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+
+    @container (min-width: 680px) {
+      .auth-grid {
+        grid-template-columns: 1fr auto auto;
+        align-items: end;
+      }
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .field input[type="password"],
+    .field input[type="search"],
+    .field input[type="text"],
+    .field select {
+      min-block-size: 36px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      width: 100%;
+    }
+
+    .check-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .filter-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+
+    @container (min-width: 620px) {
+      .filter-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @container (min-width: 920px) {
+      .filter-grid {
+        grid-template-columns: 140px 150px 150px 1fr;
+      }
+    }
+
+    /* Deferred Long Lists (content-visibility: auto + contain-intrinsic-size) */
+    .cluster-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .cluster-card {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 136px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      padding: 14px 16px;
+    }
+
+    .cluster-head {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    @container (min-width: 660px) {
+      .cluster-head {
+        flex-direction: row;
+        align-items: flex-start;
+        justify-content: space-between;
+      }
+    }
+
+    .cluster-fp {
+      margin: 4px 0 0;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      word-break: break-all;
+    }
+
+    .cluster-sub {
+      margin: 4px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .ticket-list {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .ticket-row {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 78px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    @container (min-width: 700px) {
+      .ticket-row {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+    }
+
+    .ticket-info {
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .ticket-note {
+      margin: 4px 0 0;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    .pair-card {
+      border: 1px solid color-mix(in srgb, var(--info) 40%, var(--border));
+      background: var(--info-bg);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+    }
+
+    details.section-fold {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      padding: 8px 12px;
+    }
+
+    details.section-fold > summary {
+      cursor: pointer;
+      font-weight: 700;
+      padding-block: 4px;
+      user-select: none;
+    }
+
+    .crumb-list {
+      margin: 8px 0 0;
+      padding: 0;
+      list-style: none;
+      max-height: 240px;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .crumb-row {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 24px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: var(--code-bg);
+      word-break: break-word;
+    }
+
+    /* Native Modal Dialogs (Modern Web Baseline) */
+    dialog {
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+      max-height: min(90dvh, 880px);
+      width: min(980px, calc(100vw - 24px));
+    }
+
+    dialog.modal-sm {
+      width: min(440px, calc(100vw - 24px));
+    }
+
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background-color: rgba(15, 10, 6, 0.62);
+      backdrop-filter: blur(3px);
+    }
+
+    .dialog-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+
+    .dialog-head h1 {
+      margin: 0;
+      font-size: 17px;
+      line-height: 1.3;
+      word-break: break-all;
+    }
+
+    .dialog-body {
+      padding: 16px 18px;
+      overflow: auto;
+      flex: 1 1 auto;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+
+    /* Live Toast */
+    .toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 90;
+      max-width: min(420px, calc(100vw - 32px));
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: var(--shadow);
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .toast:empty {
+      display: none;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      padding-block: 14px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 28px 16px;
+      color: var(--muted);
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>KR-MP 云端报错收集服务</h1>
-    <p class="ok">服务运行中（EdgeOne Pages Edge Functions + KV）</p>
-    <p>本节点仅用于接收《王国保卫战 FL 8.2.0 联机 MOD》玩家主动点击上传的脱敏报错黑匣子，并生成 6 位反馈码（<code>#R-XXXX</code>）。</p>
-    <p>健康检查：<code>GET /health</code> · 玩家上传：<code>POST /report</code></p>
-    <p>所有报错工单默认严格鉴权保护，未授权无法浏览或下载。</p>
-  </div>
+  <a href="#main-content" class="skip-link visually-hidden">跳到主内容</a>
+
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand">
+        <div class="crest" aria-hidden="true">KR</div>
+        <div>
+          <h1>KR-MP 报错体检与分诊台</h1>
+          <p>《王国保卫战 FL 8.2.0 联机 MOD》Diagnostics 2.0 · 零构建免梯子单页控制台</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span id="health-pill" class="pill">检测云端状态…</span>
+        <label class="theme-control" for="theme-select">
+          <span>主题</span>
+          <select id="theme-select">
+            <option value="light dark">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs-bar" aria-label="功能页签">
+    <div class="shell tablist" role="tablist" aria-label="报错处理模式">
+      <button type="button" role="tab" id="tab-player" aria-selected="true" aria-controls="panel-player" tabindex="0">
+        玩家本地体检（免密码 · 纯离线）
+      </button>
+      <button type="button" role="tab" id="tab-admin" aria-selected="false" aria-controls="panel-admin" tabindex="-1">
+        作者分诊台（需管理口令）
+      </button>
+    </div>
+  </nav>
+
+  <main id="main-content" class="shell" tabindex="-1">
+    <!-- Tab 1: Player Offline Self-Check -->
+    <section id="panel-player" class="stack cq-checkup" role="tabpanel" aria-labelledby="tab-player">
+      <div class="card stack">
+        <div id="player-dropzone" class="dropzone">
+          <h2>把报错黑匣子 <code>.json</code> 拖到这里，1 秒看懂哪里出问题</h2>
+          <p>支持游戏内「导出报错」生成的 <code>KR-MP报错_*.json</code> 或 <code>kr_mp_reports/*.json</code>。也可一次选中 1P 和 2P 两份文件直接做本地双端对比。</p>
+          <label class="file-label" for="local-file-input">选择本地 .json 文件（可多选 2 份对比）</label>
+          <input id="local-file-input" class="visually-hidden" type="file" accept=".json,application/json" multiple>
+          <span class="pill pill-ok">√ 100% 浏览器本地离线解析，绝不上传服务器</span>
+        </div>
+        <div id="player-actions" class="row-wrap" hidden>
+          <button type="button" id="btn-copy-player-summary" class="btn btn-primary">一键复制排障摘要发群里</button>
+          <button type="button" id="btn-local-diff" class="btn" hidden>并排对比已加载的 2 份文件</button>
+          <button type="button" id="btn-clear-player" class="btn">清空当前文件</button>
+          <span id="player-file-badge" class="pill"></span>
+        </div>
+      </div>
+
+      <div id="player-result" class="stack"></div>
+    </section>
+
+    <!-- Tab 2: Author Triage Console -->
+    <section id="panel-admin" class="stack cq-panel" role="tabpanel" aria-labelledby="tab-admin" hidden>
+      <div class="card stack">
+        <form id="admin-auth-form" class="stack" novalidate>
+          <div class="auth-grid">
+            <div class="field">
+              <label for="admin-token-input">管理员口令（EdgeOne 环境变量 <code>ADMIN_TOKEN</code>，仅经 <code>Authorization: Bearer</code> 请求头发送）</label>
+              <input id="admin-token-input" type="password" autocomplete="off" spellcheck="false" placeholder="请输入至少 16 位 ADMIN_TOKEN">
+            </div>
+            <button type="submit" id="btn-admin-connect" class="btn btn-primary">连接并拉取工单</button>
+            <button type="button" id="btn-admin-logout" class="btn btn-danger-ghost">一键退出 / 清空口令</button>
+          </div>
+          <div class="row-wrap">
+            <label class="check-inline" for="remember-session">
+              <input id="remember-session" type="checkbox">
+              <span>仅在当前标签页暂存口令（关闭标签页自动失效，绝不持久存盘或写入网址）</span>
+            </label>
+            <span id="admin-auth-status" class="pill">未连接</span>
+          </div>
+        </form>
+      </div>
+
+      <div id="triage-workspace" class="stack" hidden>
+        <div id="triage-kpis" class="kpi-grid"></div>
+
+        <div class="card stack">
+          <div class="row-wrap">
+            <label class="check-inline" for="toggle-hide-noise">
+              <input id="toggle-hide-noise" type="checkbox" checked>
+              <span id="noise-toggle-label">隐藏环境噪声（旧版 / 改文件）</span>
+            </label>
+            <button type="button" id="btn-view-cluster" class="btn btn-sm" aria-pressed="true">按指纹聚类</button>
+            <button type="button" id="btn-view-flat" class="btn btn-sm" aria-pressed="false">按时间平铺</button>
+            <button type="button" id="btn-admin-refresh" class="btn btn-sm">刷新工单</button>
+            <span id="triage-filter-stat" class="pill"></span>
+          </div>
+
+          <div class="filter-grid">
+            <div class="field">
+              <label for="filter-ver">版本筛选</label>
+              <select id="filter-ver"><option value="">全部版本</option></select>
+            </div>
+            <div class="field">
+              <label for="filter-reason">类型筛选</label>
+              <select id="filter-reason">
+                <option value="">全部类型</option>
+                <option value="desync">不同步 (DESYNC)</option>
+                <option value="crash">崩溃 (CRASH)</option>
+                <option value="skill">技能偏差 (SKILL)</option>
+                <option value="net">断线 / 网络 (NET)</option>
+                <option value="manual">玩家手动提交</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-arch">架构筛选</label>
+              <select id="filter-arch">
+                <option value="">全部架构</option>
+                <option value="x86_64">PC (x86_64)</option>
+                <option value="arm64">安卓 (arm64)</option>
+                <option value="xarch">跨端 (DESYNC_XARCH)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-query">关键词搜索</label>
+              <input id="filter-query" type="search" placeholder="反馈码 #R-XXXX / 指纹 / 报错位置 / 备注 / 关卡号">
+            </div>
+          </div>
+        </div>
+
+        <div id="pairs-section" class="card stack" hidden>
+          <div class="row-wrap">
+            <h2 style="margin:0;font-size:15px;">自动配对的同局 1P / 2P 报告</h2>
+            <span class="pill pill-info">按 match_seed + level_idx 自动识别</span>
+          </div>
+          <div id="pairs-list" class="stack"></div>
+        </div>
+
+        <div id="triage-list" class="cluster-list cq-cluster"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Modal 1: Single Report Detail -->
+  <dialog id="detail-dialog" closedby="any" aria-labelledby="detail-dialog-title">
+    <div class="dialog-head">
+      <h1 id="detail-dialog-title">工单详情</h1>
+      <div class="row-wrap">
+        <button type="button" id="btn-detail-copy-ai" class="btn btn-primary btn-sm">一键复制给 AI 修 Bug 提示词</button>
+        <button type="button" id="btn-detail-download" class="btn btn-sm">下载 JSON</button>
+        <button type="button" id="btn-detail-delete" class="btn btn-danger-ghost btn-sm" hidden>删除该单</button>
+        <form method="dialog">
+          <button type="submit" class="btn btn-sm">关闭</button>
+        </form>
+      </div>
+    </div>
+    <div id="detail-dialog-body" class="dialog-body stack cq-checkup"></div>
+  </dialog>
+
+  <!-- Native Modal 2: Side-by-Side 1P vs 2P Diff -->
+  <dialog id="diff-dialog" closedby="any" aria-labelledby="diff-dialog-title">
+    <div class="dialog-head">
+      <h1 id="diff-dialog-title">同局 1P / 2P 双端对比 Diff</h1>
+      <div class="row-wrap">
+        <button type="button" id="btn-diff-copy-ai" class="btn btn-primary btn-sm">复制双端 Diff 给 AI 修 Bug</button>
+        <form method="dialog">
+          <button type="submit" class="btn btn-sm">关闭</button>
+        </form>
+      </div>
+    </div>
+    <div id="diff-dialog-body" class="dialog-body stack cq-diff"></div>
+  </dialog>
+
+  <!-- Native Modal 3: Safe Delete Confirmation -->
+  <dialog id="confirm-dialog" class="modal-sm" closedby="closerequest" aria-labelledby="confirm-dialog-title">
+    <div class="dialog-head">
+      <h1 id="confirm-dialog-title">确认删除工单</h1>
+    </div>
+    <div class="dialog-body">
+      <p id="confirm-dialog-msg" style="margin:0;"></p>
+    </div>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn btn-danger">确认删除</button>
+    </form>
+  </dialog>
+
+  <div id="live-toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <footer>
+    <div class="shell row-wrap" style="justify-content:space-between;">
+      <span>KR-MP 云端报错服务（EdgeOne Pages Blob + 无锁前缀索引 · 严格 Bearer 鉴权 · 零第三方 CDN）</span>
+      <span>健康接口：<code>GET /health</code> · 玩家上传：<code>POST /report</code></span>
+    </div>
+  </footer>
+
+  <script>
+    "use strict";
+
+    // === Safe DOM Construction Helpers (Zero HTML-string sinks!) ===
+    const RTT_LABELS = ["<30ms", "30-60ms", "60-100ms", "100-180ms", "180-300ms", "300-600ms", ">600ms"];
+    const SUB_ORDER = ["econ", "hero", "tower", "ally", "enemy", "proj"];
+    const SUB_CN = {
+      econ: "经济/金币 (econ)",
+      hero: "英雄 (hero)",
+      tower: "防御塔 (tower)",
+      ally: "士兵/援军 (ally)",
+      enemy: "怪物 (enemy)",
+      proj: "弹道/技能 (proj)",
+    };
+    const SESSION_TOKEN_KEY = "krmp_triage_admin_token_v1";
+
+    function asList(val) {
+      return Array.isArray(val) ? val : [];
+    }
+
+    function asObj(val) {
+      return val && typeof val === "object" && !Array.isArray(val) ? val : {};
+    }
+
+    function el(tag, attrs, children) {
+      const node = document.createElement(tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k === "class") node.className = String(v);
+          else if (k === "text") node.textContent = String(v);
+          else if (k === "dataset" && typeof v === "object") {
+            for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
+          } else if (k === "style" && typeof v === "object") {
+            for (const [sk, sv] of Object.entries(v)) node.style[sk] = String(sv);
+          } else if (v === true) node.setAttribute(k, "");
+          else node.setAttribute(k, String(v));
+        }
+      }
+      if (children !== undefined && children !== null) {
+        const list = Array.isArray(children) ? children : [children];
+        for (const ch of list) {
+          if (ch === null || ch === undefined || ch === false) continue;
+          node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+        }
+      }
+      return node;
+    }
+
+    function pill(text, tone) {
+      const cls = tone ? `pill pill-${tone}` : "pill";
+      return el("span", { class: cls, text });
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const box = document.getElementById("live-toast");
+      box.textContent = "";
+      window.clearTimeout(toastTimer);
+      window.setTimeout(() => {
+        box.textContent = String(msg || "");
+      }, 20);
+      toastTimer = window.setTimeout(() => {
+        box.textContent = "";
+      }, 3600);
+    }
+
+    async function copyText(text, okMsg) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast(okMsg || "已复制到剪贴板 √");
+          return true;
+        }
+      } catch (_e) {}
+      try {
+        const ta = el("textarea", {
+          class: "visually-hidden",
+          "aria-hidden": "true",
+        });
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+        showToast(okMsg || "已复制到剪贴板 √");
+        return true;
+      } catch (_e) {
+        showToast("浏览器拒绝自动复制，请手动复制");
+        return false;
+      }
+    }
+
+    function downloadJson(doc, filename) {
+      const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = el("a", { href: url, download: filename || "kr_mp_report.json" });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    }
+
+    function formatBytes(n) {
+      const v = Number(n) || 0;
+      if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(2) + " MB";
+      if (v >= 1024) return (v / 1024).toFixed(1) + " KB";
+      return v + " B";
+    }
+
+    function extractNote(doc, meta) {
+      const d = asObj(doc);
+      const t = asObj(d.ticket);
+      const u = asObj(d.upload);
+      const candidates = [meta && meta.note, t.note, d.note, u.note, d.user_note];
+      for (const raw of candidates) {
+        if (typeof raw === "string" && raw.trim()) return raw.trim();
+      }
+      return "";
+    }
+
+    function inferArchClient(envObj, osName) {
+      const e = asObj(envObj);
+      const raw = String(e.arch || "").trim().toLowerCase();
+      if (raw && raw !== "unknown" && raw !== "?") return raw;
+      if (e.is_android) return "arm64";
+      const low = String(osName || e.os || "").trim().toLowerCase();
+      if (low === "android" || low === "ios") return "arm64";
+      if (low === "windows") return "x86_64";
+      return "";
+    }
+
+    function parseKvLine(line) {
+      const out = {};
+      if (typeof line !== "string") return out;
+      const re = /(\w+)=([^\s]+)/g;
+      let m;
+      while ((m = re.exec(line)) !== null) {
+        out[m[1]] = m[2];
+      }
+      return out;
+    }
+
+    function hasNonUhModClient(integ) {
+      const ig = asObj(integ);
+      if (ig.status !== "modified") return false;
+      const mods = asList(ig.modified);
+      const miss = asList(ig.missing);
+      if (miss.length > 0 || mods.length === 0) return true;
+      return mods.some((x) => {
+        const clean = String(x || "").replace(/\([^)]*\)$/, "").replace(/\\/g, "/").trim().toLowerCase();
+        return clean && clean !== "uh.lua" && !clean.endsWith("/uh.lua");
+      });
+    }
+
+    // === Plain-Chinese Human Diagnostic Engine ===
+    function analyzeReportForHumans(doc) {
+      const d = asObj(doc);
+      const sum = asObj(d._summary);
+      const env = asObj(d.env);
+      const integ = asObj(d.integrity);
+      const net = asObj(d.network);
+      const match = asObj(d.match);
+      const rs = asObj(d.runtime_snapshot);
+      const bb = asObj(d.blackbox);
+      const crash = asObj(d.crash);
+      const desync = asObj(match.desync);
+      const rtt = asObj(net.rtt_stats);
+      const stalls = asObj(net.stalls);
+      const nst = asObj(stalls.net);
+      const lst = asObj(stalls.loc);
+      const discs = asList(net.disconnects);
+      const tags = asList(sum.tags);
+
+      const myVer = String(env.mod_version || sum.ver || "?");
+      const peerVer = String(net.peer_mod_ver || sum.peer_ver || "");
+      const myArch = String(sum.arch || inferArchClient(env, env.os) || "?");
+      const peerArch = String(sum.peer_arch || inferArchClient(null, net.peer_os || sum.peer_os) || "");
+      const isCrossArch = myArch !== "?" && peerArch && myArch !== peerArch;
+      const verMismatch = Boolean(peerVer && myVer !== "?" && peerVer !== myVer);
+      const fileModified = integ.status === "modified";
+      const coreModified = hasNonUhModClient(integ);
+      const envNoise = Boolean(
+        sum.env_noise === true ||
+        String(sum.fingerprint || "").startsWith("ENV_NOISE:") ||
+        verMismatch ||
+        coreModified
+      );
+
+      const delayMs = Number(net.delay_ms || rs.delay_ms || ((Number(net.delay_turns || 2)) * (Number(net.turn_ticks || 3)) * 1000 / 60)) || 100;
+      const rttSamples = Number(rtt.samples) || 0;
+      const rttP95 = Number(rtt.p95) || 0;
+      const rttMax = Number(rtt.max) || 0;
+      const netJitterBad = (rttSamples >= 5 && (rttP95 > delayMs * 1.1 || rttMax > delayMs * 1.8)) || (Number(nst.over_500ms) || 0) >= 2;
+      const localStallBad = (Number(lst.count) || 0) >= 3 || (Number(lst.max_ms) || 0) >= 350;
+      const dropCount = discs.filter((x) => x && x.code && x.code !== "DISC_USER_EXIT" && x.code !== "DISC_PROTOCOL_PROBE").length;
+
+      const items = [];
+      let tone = "ok";
+      let headline = "体检通过 √ 未发现明显程序崩溃或不同步异常";
+
+      if (verMismatch) {
+        tone = "warn";
+        items.push(`双方补丁版本不一致（本机 v${myVer} vs 队友 v${peerVer}）：请两人都先点大厅「检查更新」升级到同一最新版再联机！`);
+      } else {
+        items.push(`版本核对：本机 v${myVer}${peerVer ? ` 与队友 v${peerVer} 一致 √` : "（暂无队友版本记录）"}。`);
+      }
+
+      if (fileModified) {
+        const mods = asList(integ.modified);
+        const miss = asList(integ.missing);
+        if (coreModified) {
+          tone = "warn";
+          items.push(`本地补丁文件有改动或缺失（改动 ${mods.length} 个，缺失 ${miss.length} 个）：请重新覆盖安装官方补丁包，否则极易触发假不同步。`);
+        } else {
+          items.push("本地仅 UH.lua 与官方校验不同（其他核心文件完整 √）。");
+        }
+      } else if (integ.status === "clean") {
+        items.push(`补丁文件完整性校验通过 √（${Number(integ.ok_count) || 0} 个核心文件完好）。`);
+      }
+
+      if (crash.traceback) {
+        tone = "err";
+        const loc = sum.crash_loc ? `（定位：${sum.crash_loc}）` : "";
+        items.push(`发生 Lua 程序崩溃${loc}：建议把这份报错反馈码或 .json 发给作者定位修复。`);
+      }
+
+      if (match.desync) {
+        tone = envNoise ? "warn" : "err";
+        const subKey = sum.desync_first_sub || "";
+        const subLabel = SUB_CN[subKey] || subKey || "未知子系统";
+        const crossTxt = isCrossArch ? `（跨端联机 ${myArch} ↔ ${peerArch}）` : "";
+        items.push(`在第 ${desync.tick || "?"} 帧发生双端不同步 (DESYNC)${crossTxt}，最先分叉的是【${subLabel}】。`);
+      }
+
+      if (sum.skill_mismatch) {
+        if (tone === "ok") tone = "warn";
+        items.push(`英雄技能实装偏差：${sum.skill_mismatch}（实装等级与战前配置不一致）。`);
+      }
+
+      if (netJitterBad || dropCount >= 2) {
+        if (tone === "ok") tone = "warn";
+        items.push(`网络链路抖动偏大：P95 延迟 ${rttP95}ms / 当前输入缓冲 ${Math.round(delayMs)}ms，网络等帧 ${Number(nst.count) || 0} 次（最长 ${Number(nst.max_ms) || 0}ms），断线 ${dropCount} 次。建议在大厅把输入缓冲调高 1 档，或避开晚高峰换节点/热点。`);
+      } else if (rttSamples > 0) {
+        items.push(`网络延迟稳定 √：平均 ${Number(rtt.avg) || 0}ms · P95 ${rttP95}ms · 抖动 ${Number(rtt.jitter_ms) || 0}ms（缓冲 ${Math.round(delayMs)}ms）。`);
+      }
+
+      if (localStallBad) {
+        if (tone === "ok") tone = "warn";
+        items.push(`本机画面主线程发生掉帧卡顿：累计 ${Number(lst.count) || 0} 次（最长 ${Number(lst.max_ms) || 0}ms），不是网络问题，建议关闭高占用后台或切回 1x 倍速。`);
+      }
+
+      if (bb.omitted_reason) {
+        items.push(`黑匣子提示：本份云端报告因体积上限省略了回合流（${bb.omitted_reason}），如需复现请使用本地导出的完整 .json。`);
+      } else if (bb.cfg) {
+        const tCount = asList(bb.turns).length;
+        items.push(`黑匣子录像完整 √：已保留从第 0 回合起的 ${tCount} 条有效指令（目标回合 ${Number(bb.target_turn) || 0}），支持 30 倍速本地复现。`);
+      }
+
+      if (tone === "err") {
+        headline = crash.traceback
+          ? "发现程序崩溃（LUA CRASH）· 建议反馈给作者修复"
+          : "发现联机不同步（DESYNC）· 建议连同队友报告一起发给作者";
+      } else if (tone === "warn") {
+        headline = envNoise
+          ? "优先排查本机环境（版本不一致或补丁文件被改）"
+          : "发现网络波动、本机掉帧或配置偏差 · 可按下方建议自救";
+      }
+
+      return {
+        tone,
+        headline,
+        items,
+        envNoise,
+        isCrossArch,
+        myVer,
+        peerVer,
+        myArch,
+        peerArch,
+        delayMs: Math.round(delayMs),
+        tags,
+        fingerprint: String(sum.fingerprint || (crash.traceback ? "CRASH:legacy" : match.desync ? "DESYNC:legacy" : d.reason || "manual")),
+        crashLoc: String(sum.crash_loc || ""),
+      };
+    }
+
+    // === Reusable Safe DOM Builders for Report Details ===
+    function buildRttChart(rttStats) {
+      const rtt = asObj(rttStats);
+      const samples = Number(rtt.samples) || 0;
+      const buckets = asList(rtt.buckets);
+      const wrap = el("div", { class: "card" });
+      wrap.appendChild(el("h3", { style: { margin: "0 0 8px", fontSize: "15px" }, text: "7 桶 RTT 延迟分布与抖动" }));
+      if (samples <= 0 || buckets.length !== 7) {
+        wrap.appendChild(el("p", { style: { margin: "0", color: "var(--muted)" }, text: "暂无 RTT 直方图采样（可能在大厅导出或对局刚开局）。" }));
+        return wrap;
+      }
+      const statRow = el("div", { class: "row-wrap" }, [
+        pill(`平均 ${Number(rtt.avg) || 0}ms`),
+        pill(`P50 ${Number(rtt.p50) || 0}ms`),
+        pill(`P95 ${Number(rtt.p95) || 0}ms`, (Number(rtt.p95) || 0) > 250 ? "warn" : "ok"),
+        pill(`最高 ${Number(rtt.max) || 0}ms`, (Number(rtt.max) || 0) > 400 ? "err" : undefined),
+        pill(`抖动 ${Number(rtt.jitter_ms) || 0}ms`),
+        pill(`样本 ${samples}`),
+      ]);
+      wrap.appendChild(statRow);
+
+      const chart = el("div", { class: "rtt-chart" });
+      const maxBucket = Math.max(1, ...buckets.map((x) => Number(x) || 0));
+      for (let i = 0; i < 7; i++) {
+        const cnt = Number(buckets[i]) || 0;
+        const pct = ((cnt * 100) / samples).toFixed(1);
+        const w = cnt > 0 ? Math.max(3, Math.round((cnt / maxBucket) * 100)) : 0;
+        const barTone = i <= 2 ? "rtt-good" : i <= 4 ? "rtt-mid" : "rtt-bad";
+        const bar = el("div", { class: `rtt-bar ${barTone}`, style: { width: `${w}%` } });
+        chart.appendChild(
+          el("div", { class: "rtt-row" }, [
+            el("span", { text: RTT_LABELS[i] }),
+            el("div", { class: "rtt-track", "aria-hidden": "true" }, bar),
+            el("span", { class: "rtt-val", text: `${cnt} (${pct}%)` }),
+          ])
+        );
+      }
+      wrap.appendChild(chart);
+      return wrap;
+    }
+
+    function buildKeyValTable(captionText, rows) {
+      const tbody = el("tbody");
+      for (const r of rows) {
+        const tr = el("tr", { class: r.rowClass || null }, [
+          el("th", { scope: "row", text: r.k }),
+          el("td", null, r.vNode || String(r.v ?? "-")),
+        ]);
+        tbody.appendChild(tr);
+      }
+      return el("div", { class: "table-wrap" }, [
+        el("table", { class: "data-table" }, [
+          el("caption", { text: captionText }),
+          tbody,
+        ]),
+      ]);
+    }
+
+    function renderFullReportInto(container, doc, meta) {
+      container.replaceChildren();
+      const d = asObj(doc);
+      const sum = asObj(d._summary);
+      const env = asObj(d.env);
+      const integ = asObj(d.integrity);
+      const net = asObj(d.network);
+      const match = asObj(d.match);
+      const rs = asObj(d.runtime_snapshot);
+      const bb = asObj(d.blackbox);
+      const bbCfg = asObj(bb.cfg);
+      const crash = asObj(d.crash);
+      const desync = asObj(match.desync);
+      const note = extractNote(d, meta);
+      const diag = analyzeReportForHumans(d);
+
+      // 1. Plain-Chinese Verdict Card
+      const verdictCls = diag.tone === "err" ? "verdict-err" : diag.tone === "warn" ? "verdict-warn" : "verdict-ok";
+      const verdictBox = el("div", { class: `verdict ${verdictCls}` }, [
+        el("h3", { text: diag.headline }),
+        el("div", { class: "row-wrap" }, [
+          pill(`指纹 ${diag.fingerprint}`, diag.envNoise ? "warn" : diag.tone === "err" ? "err" : "info"),
+          diag.crashLoc ? pill(`定位 ${diag.crashLoc}`, "err") : null,
+          diag.envNoise ? pill("环境噪声 ENV_NOISE", "warn") : null,
+          diag.isCrossArch ? pill(`跨端 ${diag.myArch} ↔ ${diag.peerArch}`, "info") : null,
+          ...diag.tags.map((t) => pill(t)),
+        ]),
+        el("ul", null, diag.items.map((txt) => el("li", { text: txt }))),
+      ]);
+      container.appendChild(verdictBox);
+
+      if (note) {
+        container.appendChild(
+          el("div", { class: "card", style: { borderColor: "var(--accent)" } }, [
+            el("strong", { text: "玩家备注：" }),
+            el("span", { text: note }),
+          ])
+        );
+      }
+
+      // 2. Environment + Network Summary Grid
+      const stalls = asObj(net.stalls);
+      const nst = asObj(stalls.net);
+      const lst = asObj(stalls.loc);
+      const envRows = [
+        { k: "Mod 版本", v: `v${diag.myVer} (proto=${env.protocol_ver || "?"}) · FL ${env.fl_version || "?"}` },
+        { k: "本机系统", v: `${env.os || "?"} (${diag.myArch}) · ${env.screen_w || 0}×${env.screen_h || 0}` },
+        { k: "队友环境", v: diag.peerVer || net.peer_os ? `v${diag.peerVer || "?"} · ${net.peer_os || "?"}${diag.peerArch ? ` (${diag.peerArch})` : ""}` : "未记录" },
+        { k: "核心脚本哈希", v: env.script_hash || "?" },
+        { k: "文件校验", v: `${integ.status || "?"}（正常 ${Number(integ.ok_count) || 0} / 改动 ${asList(integ.modified).length} / 缺失 ${asList(integ.missing).length}）` },
+        { k: "触发与时间", v: `${d.reason || "?"} · ${d.created_at || (meta && meta.received_at) || "?"}` },
+      ];
+      if (asList(integ.modified).length > 0) {
+        envRows.push({ k: "改动文件", v: asList(integ.modified).join(", "), rowClass: "diff-row" });
+      }
+      if (asList(integ.missing).length > 0) {
+        envRows.push({ k: "缺失文件", v: asList(integ.missing).join(", "), rowClass: "diff-crit" });
+      }
+
+      const hnames = asList(match.hero_names);
+      const netRows = [
+        { k: "连接模式", v: `${net.mode || match.net_mode || "?"} · 输入缓冲 ${diag.delayMs}ms (${net.delay_turns || rs.delay_turns || 2}×${net.turn_ticks || rs.turn_ticks || 3})` },
+        { k: "重连统计", v: `热续传 ${Number(net.hot_resumes) || 0} 次 · 冷追帧 ${Number(net.cold_reconnects) || 0} 次` },
+        { k: "网络等帧", v: `${Number(nst.count) || 0} 次 · 累计 ${Number(nst.total_ms) || 0}ms · 最长 ${Number(nst.max_ms) || 0}ms (>=500ms: ${Number(nst.over_500ms) || 0})` },
+        { k: "本机掉帧", v: `${Number(lst.count) || 0} 次 · 累计 ${Number(lst.total_ms) || 0}ms · 最长 ${Number(lst.max_ms) || 0}ms (>=250ms: ${Number(lst.over_250ms) || 0})` },
+        { k: "对局信息", v: match.level_idx ? `${match.pid || "?"}P · L${match.level_idx} ${match.level_name || ""} · 种子 ${match.seed || 0} · 帧 ${match.last_tick || 0} (√${match.sync_ok_count || 0})` : "大厅 / 无活跃对局" },
+        { k: "英雄与模式", v: hnames.length ? `1P ${hnames[0] || "?"} & 2P ${hnames[1] || "?"} · 经济=${match.econ_mode || "?"} 塔权=${match.tower_mode || "?"}` : "-" },
+      ];
+      if (rs.phase) {
+        netRows.push({ k: "运行时态", v: `phase=${rs.phase} · ${rs.game_speed || 1}x · Lua内存 ${rs.lua_mem_mb || "?"}MB · 语音=${rs.voice_mode || "?"}(丢=${rs.voice_dropped || 0})` });
+      }
+
+      container.appendChild(
+        el("div", { class: "two-col" }, [
+          buildKeyValTable("运行环境与完整性", envRows),
+          buildKeyValTable("网络、卡顿与对局概览", netRows),
+        ])
+      );
+
+      // 3. 7-Bucket RTT Chart
+      container.appendChild(buildRttChart(net.rtt_stats));
+
+      // 4. DESYNC 6-Subsystem Diff
+      if (match.desync) {
+        const lsub = asObj(desync.local_sub);
+        const rsub = asObj(desync.remote_sub);
+        const tbody = el("tbody");
+        for (const k of SUB_ORDER) {
+          const lv = lsub[k] || "-";
+          const rv = rsub[k] || "-";
+          const isDiff = lv !== "-" && rv !== "-" && lv !== rv;
+          tbody.appendChild(
+            el("tr", { class: isDiff ? "diff-crit" : null }, [
+              el("th", { scope: "row", text: SUB_CN[k] || k }),
+              el("td", null, el("code", { text: lv })),
+              el("td", null, el("code", { text: rv })),
+              el("td", null, pill(isDiff ? "分叉 DIFF" : lv === rv && lv !== "-" ? "一致 √" : "未知", isDiff ? "err" : lv === rv && lv !== "-" ? "ok" : undefined)),
+            ])
+          );
+        }
+        const desyncWrap = el("div", { class: "stack" }, [
+          el("div", { class: "table-wrap" }, [
+            el("table", { class: "data-table" }, [
+              el("caption", { text: `DESYNC 6 子系统哈希对比（第 ${desync.tick || "?"} 帧 · local=${desync.local_hash || "?"} vs remote=${desync.remote_hash || "?"}）` }),
+              el("thead", null, el("tr", null, [
+                el("th", { scope: "col", text: "子系统" }),
+                el("th", { scope: "col", text: "本机 Local" }),
+                el("th", { scope: "col", text: "队友 Remote" }),
+                el("th", { scope: "col", text: "状态" }),
+              ])),
+              tbody,
+            ]),
+          ]),
+        ]);
+
+        const lsnap = parseKvLine(desync.local_snap || "");
+        const rsnap = parseKvLine(desync.remote_snap || "");
+        const snapDiffs = [];
+        for (const k of Object.keys(lsnap)) {
+          if (Object.prototype.hasOwnProperty.call(rsnap, k) && lsnap[k] !== rsnap[k]) {
+            snapDiffs.push(`${k}: ${lsnap[k]} vs ${rsnap[k]}`);
+          }
+        }
+        if (snapDiffs.length > 0) {
+          desyncWrap.appendChild(
+            el("div", { class: "card" }, [
+              el("strong", { text: "快照差异字段：" }),
+              el("code", { text: snapDiffs.join(" | ") }),
+            ])
+          );
+        }
+        container.appendChild(desyncWrap);
+      }
+
+      // 5. Hero Skills Check Table (if present)
+      const liveHeroes = asList(rs.heroes);
+      const hsCfg = asObj(bbCfg.hero_skills);
+      if (liveHeroes.length > 0) {
+        const tbody = el("tbody");
+        for (const h of liveHeroes) {
+          const skey = Number(h.pid) === 2 ? "p2" : "p1";
+          const sc = asObj(hsCfg[skey]);
+          const cfgTxt = sc.mode === "custom" && sc.levels
+            ? Object.entries(sc.levels).sort().map(([k, v]) => `${k}=${v}`).join(", ")
+            : (sc.mode || "auto");
+          const liveSk = asObj(h.skills);
+          const liveTxt = Object.entries(liveSk).sort().map(([k, v]) => `${k}=${asObj(v).lv ?? 0}${asObj(v).dis ? "[关]" : ""}`).join(", ");
+          tbody.appendChild(
+            el("tr", null, [
+              el("th", { scope: "row", text: `${h.pid}P ${h.tpl || "?"}` }),
+              el("td", { text: `Lv.${h.level || 0} HP=${h.hp ?? "?"} applied=${String(Boolean(h.skills_applied))}` }),
+              el("td", null, el("code", { text: cfgTxt || "-" })),
+              el("td", null, el("code", { text: liveTxt || "-" })),
+            ])
+          );
+        }
+        container.appendChild(
+          el("div", { class: "table-wrap" }, [
+            el("table", { class: "data-table" }, [
+              el("caption", { text: "英雄技能配置 vs 实战实装核对" }),
+              el("thead", null, el("tr", null, [
+                el("th", { scope: "col", text: "英雄" }),
+                el("th", { scope: "col", text: "实体状态" }),
+                el("th", { scope: "col", text: "战前配置" }),
+                el("th", { scope: "col", text: "实时技能等级" }),
+              ])),
+              tbody,
+            ]),
+          ])
+        );
+      }
+
+      // 6. Crash Traceback
+      if (crash.traceback) {
+        const fold = el("details", { class: "section-fold", open: true }, [
+          el("summary", { text: `LUA CRASH 崩溃堆栈${diag.crashLoc ? ` (${diag.crashLoc})` : ""}` }),
+          el("pre", { class: "log-box", text: String(crash.traceback) }),
+        ]);
+        container.appendChild(fold);
+      }
+
+      // 7. Disconnects & Breadcrumbs
+      const discs = asList(net.disconnects);
+      if (discs.length > 0) {
+        const list = el("ul", { class: "crumb-list" }, discs.map((x) =>
+          el("li", { class: "crumb-row", text: `[${x.ts || "?"} T${x.t || 0}] ${x.code || "?"} (${x.raw || ""}) mode=${x.mode || "?"} phase=${x.phase || "?"}` })
+        ));
+        container.appendChild(el("details", { class: "section-fold" }, [
+          el("summary", { text: `断线记录（共 ${discs.length} 条）` }),
+          list,
+        ]));
+      }
+
+      const crumbs = asList(d.breadcrumbs);
+      if (crumbs.length > 0) {
+        const tailCrumbs = crumbs.slice(-40);
+        const list = el("ul", { class: "crumb-list" }, tailCrumbs.map((c) =>
+          el("li", { class: "crumb-row", text: `[${c.ts || "?"} T${c.t || 0}] (${c.cat || "?"}) ${c.msg || ""}` })
+        ));
+        container.appendChild(el("details", { class: "section-fold" }, [
+          el("summary", { text: `关键事件面包屑（最近 ${tailCrumbs.length}/${crumbs.length} 条）` }),
+          list,
+        ]));
+      }
+
+      // 8. Tail Logs
+      const logs = asList(d.logs);
+      if (logs.length > 0) {
+        const tailLogs = logs.slice(-60);
+        container.appendChild(el("details", { class: "section-fold" }, [
+          el("summary", { text: `末尾脱敏日志（最后 ${tailLogs.length}/${logs.length} 行）` }),
+          el("pre", { class: "log-box", text: tailLogs.join("\n") }),
+        ]));
+      }
+    }
+
+    // === Dual-Peer Side-by-Side Diff Renderer ===
+    function renderDualDiffInto(container, docA, labelA, docB, labelB) {
+      container.replaceChildren();
+      const a = asObj(docA);
+      const b = asObj(docB);
+      const e1 = asObj(a.env), e2 = asObj(b.env);
+      const n1 = asObj(a.network), n2 = asObj(b.network);
+      const m1 = asObj(a.match), m2 = asObj(b.match);
+      const s1 = asObj(a._summary), s2 = asObj(b._summary);
+      const arch1 = s1.arch || inferArchClient(e1, e1.os) || "?";
+      const arch2 = s2.arch || inferArchClient(e2, e2.os) || "?";
+      const note1 = extractNote(a), note2 = extractNote(b);
+
+      // 1. Environment & Match Comparison Table
+      const envCompare = [
+        ["玩家席位", `${m1.pid || "?"}P`, `${m2.pid || "?"}P`, false],
+        ["Mod 版本", e1.mod_version || "?", e2.mod_version || "?", e1.mod_version !== e2.mod_version],
+        ["系统 / 架构", `${e1.os || "?"} (${arch1})`, `${e2.os || "?"} (${arch2})`, arch1 !== arch2],
+        ["核心脚本哈希", e1.script_hash || "?", e2.script_hash || "?", e1.script_hash !== e2.script_hash],
+        ["文件完整性", asObj(a.integrity).status || "?", asObj(b.integrity).status || "?", asObj(a.integrity).status !== asObj(b.integrity).status],
+        ["连接模式 / 缓冲", `${n1.mode || "?"} · ${n1.delay_ms || "?"}ms`, `${n2.mode || "?"} · ${n2.delay_ms || "?"}ms`, false],
+        ["关卡 / 种子", `L${m1.level_idx || 0} · seed=${m1.seed || 0}`, `L${m2.level_idx || 0} · seed=${m2.seed || 0}`, m1.seed !== m2.seed || m1.level_idx !== m2.level_idx],
+        ["最后帧 / 分叉帧", `last=${m1.last_tick || 0} · desync=${asObj(m1.desync).tick || 0}`, `last=${m2.last_tick || 0} · desync=${asObj(m2.desync).tick || 0}`, false],
+        ["RTT avg/P95/max", `${asObj(n1.rtt_stats).avg || 0}/${asObj(n1.rtt_stats).p95 || 0}/${asObj(n1.rtt_stats).max || 0}ms`, `${asObj(n2.rtt_stats).avg || 0}/${asObj(n2.rtt_stats).p95 || 0}/${asObj(n2.rtt_stats).max || 0}ms`, false],
+        ["玩家备注", note1 || "(无)", note2 || "(无)", false],
+      ];
+
+      const envTbody = el("tbody");
+      for (const [k, v1, v2, diff] of envCompare) {
+        envTbody.appendChild(
+          el("tr", { class: diff ? "diff-row" : null }, [
+            el("th", { scope: "row", text: k }),
+            el("td", { text: String(v1) }),
+            el("td", { text: String(v2) }),
+            el("td", null, diff ? pill("存在差异", "warn") : pill("一致/参考", "ok")),
+          ])
+        );
+      }
+      container.appendChild(
+        el("div", { class: "table-wrap" }, [
+          el("table", { class: "data-table" }, [
+            el("caption", { text: `双端环境与网络并排对比（${labelA} vs ${labelB}）` }),
+            el("thead", null, el("tr", null, [
+              el("th", { scope: "col", text: "项目" }),
+              el("th", { scope: "col", text: labelA }),
+              el("th", { scope: "col", text: labelB }),
+              el("th", { scope: "col", text: "对比" }),
+            ])),
+            envTbody,
+          ]),
+        ])
+      );
+
+      // 2. Checkpoint Hash First Divergence
+      const hmap1 = new Map();
+      for (const line of asList(m1.recent_hashes)) {
+        const kv = parseKvLine(line);
+        if (kv.tick) hmap1.set(Number(kv.tick), kv);
+      }
+      const hmap2 = new Map();
+      for (const line of asList(m2.recent_hashes)) {
+        const kv = parseKvLine(line);
+        if (kv.tick) hmap2.set(Number(kv.tick), kv);
+      }
+      const commonTicks = [...hmap1.keys()].filter((t) => hmap2.has(t)).sort((x, y) => x - y);
+      const cpBox = el("div", { class: "card stack" });
+      cpBox.appendChild(el("h3", { style: { margin: "0", fontSize: "15px" }, text: "检查点逐帧哈希比对" }));
+      if (commonTicks.length === 0) {
+        cpBox.appendChild(el("p", { style: { margin: "0", color: "var(--muted)" }, text: "两份报告的 recent_hashes 无重叠帧。" }));
+      } else {
+        let firstDiffTick = null;
+        for (const t of commonTicks) {
+          if (hmap1.get(t).hash !== hmap2.get(t).hash) {
+            firstDiffTick = t;
+            break;
+          }
+        }
+        if (firstDiffTick === null) {
+          cpBox.appendChild(pill(`重叠的 ${commonTicks.length} 个检查点 (T${commonTicks[0]}..T${commonTicks[commonTicks.length - 1]}) 哈希 100% 一致 √`, "ok"));
+        } else {
+          const ha = hmap1.get(firstDiffTick);
+          const hb = hmap2.get(firstDiffTick);
+          const diffFields = Object.keys(ha).filter((k) => hb[k] !== undefined && ha[k] !== hb[k]).map((k) => `${k}: ${ha[k]} vs ${hb[k]}`);
+          cpBox.appendChild(pill(`首次分叉帧：T${firstDiffTick}（${ha.hash} vs ${hb.hash}）`, "err"));
+          cpBox.appendChild(el("code", { text: diffFields.join(" | ") || "hash 不一致" }));
+        }
+      }
+      container.appendChild(cpBox);
+
+      // 3. 6-Subsystem Hash Direct Comparison
+      const sub1 = asObj(asObj(m1.desync).local_sub);
+      const sub2 = asObj(asObj(m2.desync).local_sub);
+      if (Object.keys(sub1).length > 0 || Object.keys(sub2).length > 0) {
+        const subBody = el("tbody");
+        for (const k of SUB_ORDER) {
+          const v1 = sub1[k] || "-";
+          const v2 = sub2[k] || "-";
+          const isDiff = v1 !== "-" && v2 !== "-" && v1 !== v2;
+          subBody.appendChild(
+            el("tr", { class: isDiff ? "diff-crit" : null }, [
+              el("th", { scope: "row", text: SUB_CN[k] || k }),
+              el("td", null, el("code", { text: v1 })),
+              el("td", null, el("code", { text: v2 })),
+              el("td", null, pill(isDiff ? "DIFF <<<" : v1 === v2 && v1 !== "-" ? "OK √" : "?", isDiff ? "err" : "ok")),
+            ])
+          );
+        }
+        container.appendChild(
+          el("div", { class: "table-wrap" }, [
+            el("table", { class: "data-table" }, [
+              el("caption", { text: "双端 DESYNC 6 子系统哈希直比" }),
+              el("thead", null, el("tr", null, [
+                el("th", { scope: "col", text: "子系统" }),
+                el("th", { scope: "col", text: `${labelA} local_sub` }),
+                el("th", { scope: "col", text: `${labelB} local_sub` }),
+                el("th", { scope: "col", text: "结果" }),
+              ])),
+              subBody,
+            ]),
+          ])
+        );
+      }
+
+      // 4. Side-by-side 7-Bucket RTT Charts
+      container.appendChild(
+        el("div", { class: "two-col" }, [
+          buildRttChart(n1.rtt_stats),
+          buildRttChart(n2.rtt_stats),
+        ])
+      );
+    }
+
+    // === Prompt & Group Summary Generators ===
+    function buildPlayerGroupSummary(doc) {
+      const d = asObj(doc);
+      const diag = analyzeReportForHumans(d);
+      const match = asObj(d.match);
+      const net = asObj(d.network);
+      const rtt = asObj(net.rtt_stats);
+      const note = extractNote(d);
+      const lines = [
+        `【KR-MP 报错本地体检摘要】v${diag.myVer} (${asObj(d.env).os || "?"} / ${diag.myArch})`,
+        `结论：${diag.headline}`,
+        `指纹：${diag.fingerprint}${diag.crashLoc ? ` | 定位：${diag.crashLoc}` : ""}`,
+      ];
+      if (match.level_idx) {
+        lines.push(`对局：${match.pid || "?"}P | L${match.level_idx} ${match.level_name || ""} | 种子 ${match.seed || 0} | 帧 ${match.last_tick || 0}`);
+      }
+      if (Number(rtt.samples) > 0) {
+        lines.push(`网络：${net.mode || "?"} | 缓冲 ${diag.delayMs}ms | RTT avg=${rtt.avg || 0}ms P95=${rtt.p95 || 0}ms max=${rtt.max || 0}ms 抖动=${rtt.jitter_ms || 0}ms`);
+      }
+      if (note) lines.push(`玩家备注：${note}`);
+      lines.push("排查要点：");
+      for (const it of diag.items) lines.push("- " + it);
+      return lines.join("\n");
+    }
+
+    function buildAiFixPrompt(doc, meta) {
+      const d = asObj(doc);
+      const sum = asObj(d._summary);
+      const env = asObj(d.env);
+      const net = asObj(d.network);
+      const match = asObj(d.match);
+      const desync = asObj(match.desync);
+      const crash = asObj(d.crash);
+      const ticket = asObj(d.ticket);
+      const code = (meta && meta.code) || ticket.code || "";
+      const note = extractNote(d, meta);
+      const diag = analyzeReportForHumans(d);
+
+      const lines = [
+        "请按照项目宪法 `AGENTS.md` 帮我定位并修复这个 KR-MP (Kingdom Rush FL 8.2.0 联机 MOD) 线上报错：",
+        "",
+        "## 工单与归因摘要",
+        `- 反馈码：${code ? "#" + code : "(本地文件)"}`,
+        `- 聚类指纹：\`${diag.fingerprint}\` (severity=${sum.severity || "info"}, env_noise=${String(diag.envNoise)})`,
+      ];
+      if (diag.crashLoc) lines.push(`- 精确崩溃位置：\`${diag.crashLoc}\``);
+      if (note) lines.push(`- 玩家备注：${note}`);
+      lines.push(`- 本机环境：v${diag.myVer} | FL ${env.fl_version || "?"} | ${env.os || "?"} (${diag.myArch}) | script_hash=${env.script_hash || "?"} | integrity=${asObj(d.integrity).status || "?"}`);
+      if (diag.peerVer || net.peer_os) {
+        lines.push(`- 队友环境：v${diag.peerVer || "?"} | ${net.peer_os || "?"}${diag.peerArch ? ` (${diag.peerArch})` : ""}`);
+      }
+      if (sum.net_brief) lines.push(`- 网络遥测：\`${sum.net_brief}\``);
+      if (match.level_idx) {
+        lines.push(`- 对局信息：${match.pid || "?"}P | L${match.level_idx} ${match.level_name || ""} | seed=${match.seed || 0} | last_tick=${match.last_tick || 0} | 英雄=${asList(match.hero_names).join(" & ")}`);
+      }
+      if (sum.skill_mismatch) {
+        lines.push(`- 英雄技能偏差：\`${sum.skill_mismatch}\``);
+      }
+      if (match.desync) {
+        lines.push("");
+        lines.push("## DESYNC 现场");
+        lines.push(`- 分叉帧：T${desync.tick || "?"} | local=${desync.local_hash || "?"} vs remote=${desync.remote_hash || "?"} | 首分叉子系统=${sum.desync_first_sub || "?"}`);
+        if (desync.local_snap) lines.push(`- LOCAL SNAP: \`${desync.local_snap}\``);
+        if (desync.remote_snap) lines.push(`- REMOTE SNAP: \`${desync.remote_snap}\``);
+      }
+      if (crash.traceback) {
+        lines.push("");
+        lines.push("## LUA CRASH 堆栈");
+        lines.push("```text");
+        lines.push(String(crash.traceback).slice(0, 2200));
+        lines.push("```");
+      }
+      const crumbs = asList(d.breadcrumbs).slice(-12);
+      if (crumbs.length > 0) {
+        lines.push("");
+        lines.push("## 关键面包屑（最后 12 条）");
+        lines.push("```text");
+        for (const c of crumbs) lines.push(`[${c.ts || "?"} T${c.t || 0}] (${c.cat || "?"}) ${c.msg || ""}`);
+        lines.push("```");
+      }
+      const logs = asList(d.logs).slice(-15);
+      if (logs.length > 0) {
+        lines.push("");
+        lines.push("## 末尾脱敏日志（最后 15 行）");
+        lines.push("```text");
+        for (const l of logs) lines.push(String(l));
+        lines.push("```");
+      }
+      if (code) {
+        lines.push("");
+        lines.push("## 本地拉取与 30 倍速复现命令");
+        lines.push("```powershell");
+        lines.push(`powershell -ExecutionPolicy Bypass -File tools\\fetch_report.ps1 ${code} -Replay -TraceAroundDesync`);
+        lines.push("```");
+      }
+      return lines.join("\n");
+    }
+
+    function buildDualDiffAiPrompt(docA, labelA, docB, labelB) {
+      const a = asObj(docA), b = asObj(docB);
+      const m1 = asObj(a.match), m2 = asObj(b.match);
+      const e1 = asObj(a.env), e2 = asObj(b.env);
+      const s1 = asObj(a._summary), s2 = asObj(b._summary);
+      const sub1 = asObj(asObj(m1.desync).local_sub);
+      const sub2 = asObj(asObj(m2.desync).local_sub);
+      const diffSubs = SUB_ORDER.filter((k) => sub1[k] && sub2[k] && sub1[k] !== sub2[k]);
+      const lines = [
+        "请按照 `AGENTS.md` 60Hz 确定性帧同步规范，排查这对同局 1P/2P 双端联机报错：",
+        "",
+        `- A (${labelA}): v${e1.mod_version || "?"} | ${e1.os || "?"} (${s1.arch || inferArchClient(e1, e1.os) || "?"}) | fp=\`${s1.fingerprint || "?"}\` | 备注：${extractNote(a) || "无"}`,
+        `- B (${labelB}): v${e2.mod_version || "?"} | ${e2.os || "?"} (${s2.arch || inferArchClient(e2, e2.os) || "?"}) | fp=\`${s2.fingerprint || "?"}\` | 备注：${extractNote(b) || "无"}`,
+        `- 同局信息：L${m1.level_idx || m2.level_idx || 0} ${m1.level_name || m2.level_name || ""} | seed=${m1.seed || m2.seed || 0} | 分叉帧 T${asObj(m1.desync).tick || asObj(m2.desync).tick || "?"}`,
+        `- 差异子系统：${diffSubs.length ? diffSubs.join(", ") : (s1.desync_first_sub || s2.desync_first_sub || "待比对")}`,
+      ];
+      if (asObj(m1.desync).local_snap) lines.push(`- A SNAP: \`${asObj(m1.desync).local_snap}\``);
+      if (asObj(m2.desync).local_snap) lines.push(`- B SNAP: \`${asObj(m2.desync).local_snap}\``);
+      const codeA = asObj(a.ticket).code;
+      const codeB = asObj(b.ticket).code;
+      if (codeA && codeB) {
+        lines.push("");
+        lines.push("```powershell");
+        lines.push(`powershell -ExecutionPolicy Bypass -File tools\\fetch_report.ps1 ${codeA}`);
+        lines.push(`powershell -ExecutionPolicy Bypass -File tools\\fetch_report.ps1 ${codeB}`);
+        lines.push(`python tools/inspect_report.py --diff logs/fetched_reports/${codeA}.json logs/fetched_reports/${codeB}.json`);
+        lines.push("```");
+      }
+      return lines.join("\n");
+    }
+
+    // === App State ===
+    const state = {
+      adminToken: "",
+      reports: [],
+      fullCache: new Map(),
+      viewMode: "cluster",
+      localFiles: [],
+      activeDetail: null,
+      activeDiff: null,
+    };
+
+    // === Progressive Enhancement Fallback for <dialog closedby="any"> ===
+    if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
+      const isOutside = (e, dlg) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dlg.addEventListener("pointerdown", (e) => { pressedOutside = isOutside(e, dlg); });
+        dlg.addEventListener("pointerup", (e) => { if (pressedOutside && isOutside(e, dlg)) dlg.close(); });
+      }
+    }
+
+    // Reset returnValue on close per Modern Web Guidance
+    for (const dlg of document.querySelectorAll("dialog")) {
+      dlg.addEventListener("close", () => {
+        if (dlg.id !== "confirm-dialog") dlg.returnValue = "";
+      });
+    }
+
+    // === Theme Switcher (Meta + :has() + light-dark(), no persistent storage) ===
+    const themeSelect = document.getElementById("theme-select");
+    const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+    themeSelect.addEventListener("change", () => {
+      if (colorSchemeMeta) colorSchemeMeta.setAttribute("content", themeSelect.value);
+    });
+
+    // === Accessible Tabs (WAI-ARIA Keyboard + Click) ===
+    const tabs = [document.getElementById("tab-player"), document.getElementById("tab-admin")];
+    function activateTab(targetTab, moveFocus) {
+      for (const t of tabs) {
+        const selected = t === targetTab;
+        t.setAttribute("aria-selected", selected ? "true" : "false");
+        t.setAttribute("tabindex", selected ? "0" : "-1");
+        const panel = document.getElementById(t.getAttribute("aria-controls"));
+        if (panel) panel.hidden = !selected;
+      }
+      if (moveFocus) targetTab.focus();
+    }
+    for (let i = 0; i < tabs.length; i++) {
+      tabs[i].addEventListener("click", () => activateTab(tabs[i], false));
+      tabs[i].addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          const next = (i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+          activateTab(tabs[next], true);
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          activateTab(tabs[0], true);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          activateTab(tabs[tabs.length - 1], true);
+        }
+      });
+    }
+
+    // === Tab 1: Player Local Offline Checkup ===
+    const dropzone = document.getElementById("player-dropzone");
+    const fileInput = document.getElementById("local-file-input");
+    const playerActions = document.getElementById("player-actions");
+    const playerResult = document.getElementById("player-result");
+    const btnLocalDiff = document.getElementById("btn-local-diff");
+    const playerFileBadge = document.getElementById("player-file-badge");
+
+    async function handleLocalFiles(fileList) {
+      const files = [...(fileList || [])].slice(0, 2);
+      if (files.length === 0) return;
+      const loaded = [];
+      for (const f of files) {
+        try {
+          const text = await f.text();
+          const parsed = JSON.parse(text);
+          if (!parsed || typeof parsed !== "object") throw new Error("JSON 顶层不是对象");
+          const doc = parsed.report && typeof parsed.report === "object" ? parsed.report : parsed;
+          if (parsed.note && !doc.note) doc.note = parsed.note;
+          loaded.push({ name: f.name, size: f.size, doc });
+        } catch (err) {
+          showToast(`无法解析 ${f.name}：请确认是 KR-MP 导出的 .json 报错文件`);
+        }
+      }
+      if (loaded.length === 0) return;
+      state.localFiles = loaded;
+      playerActions.hidden = false;
+      btnLocalDiff.hidden = loaded.length < 2;
+      playerFileBadge.textContent = loaded.map((x) => `${x.name} (${formatBytes(x.size)})`).join(" · ");
+      renderFullReportInto(playerResult, loaded[0].doc, null);
+      showToast(loaded.length === 2 ? "已离线解析 2 份文件，可点「并排对比」查看双端 Diff √" : "已完成 1 秒离线体检 √");
+    }
+
+    fileInput.addEventListener("change", () => {
+      handleLocalFiles(fileInput.files);
+      fileInput.value = "";
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("is-dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("is-dragover");
+      if (e.dataTransfer && e.dataTransfer.files) handleLocalFiles(e.dataTransfer.files);
+    });
+
+    document.getElementById("btn-copy-player-summary").addEventListener("click", () => {
+      if (state.localFiles.length === 0) return;
+      copyText(buildPlayerGroupSummary(state.localFiles[0].doc), "排障摘要已复制，直接粘贴发群里即可 √");
+    });
+
+    btnLocalDiff.addEventListener("click", () => {
+      if (state.localFiles.length < 2) return;
+      openDiffModal(state.localFiles[0].doc, state.localFiles[0].name, state.localFiles[1].doc, state.localFiles[1].name);
+    });
+
+    document.getElementById("btn-clear-player").addEventListener("click", () => {
+      state.localFiles = [];
+      playerActions.hidden = true;
+      btnLocalDiff.hidden = true;
+      playerFileBadge.textContent = "";
+      playerResult.replaceChildren();
+    });
+
+    // === Tab 2: Author Triage Console (Strict Bearer Auth) ===
+    const tokenInput = document.getElementById("admin-token-input");
+    const rememberSession = document.getElementById("remember-session");
+    const authStatus = document.getElementById("admin-auth-status");
+    const triageWorkspace = document.getElementById("triage-workspace");
+    const triageKpis = document.getElementById("triage-kpis");
+    const triageList = document.getElementById("triage-list");
+    const pairsSection = document.getElementById("pairs-section");
+    const pairsList = document.getElementById("pairs-list");
+    const toggleHideNoise = document.getElementById("toggle-hide-noise");
+    const noiseToggleLabel = document.getElementById("noise-toggle-label");
+    const filterVer = document.getElementById("filter-ver");
+    const filterReason = document.getElementById("filter-reason");
+    const filterArch = document.getElementById("filter-arch");
+    const filterQuery = document.getElementById("filter-query");
+    const filterStat = document.getElementById("triage-filter-stat");
+    const btnViewCluster = document.getElementById("btn-view-cluster");
+    const btnViewFlat = document.getElementById("btn-view-flat");
+
+    function clearAdminSession(silent) {
+      state.adminToken = "";
+      state.reports = [];
+      state.fullCache.clear();
+      tokenInput.value = "";
+      rememberSession.checked = false;
+      try { sessionStorage.removeItem(SESSION_TOKEN_KEY); } catch (_e) {}
+      triageWorkspace.hidden = true;
+      triageList.replaceChildren();
+      pairsList.replaceChildren();
+      authStatus.className = "pill";
+      authStatus.textContent = "已退出（口令已清空）";
+      if (!silent) showToast("已退出分诊台并清空口令 √");
+    }
+
+    async function apiFetchJson(path, opts) {
+      const headers = new Headers((opts && opts.headers) || {});
+      if (state.adminToken) {
+        headers.set("Authorization", "Bearer " + state.adminToken);
+      }
+      const res = await fetch(path, {
+        method: (opts && opts.method) || "GET",
+        headers,
+        cache: "no-store",
+        credentials: "omit",
+      });
+      const text = await res.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch (_e) { data = { raw: text }; }
+      if (!res.ok) {
+        const msg = (data && data.error) || `HTTP ${res.status}`;
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    async function fetchFullReport(code) {
+      if (state.fullCache.has(code)) return state.fullCache.get(code);
+      const doc = await apiFetchJson("/reports/" + encodeURIComponent(code));
+      state.fullCache.set(code, doc);
+      return doc;
+    }
+
+    function detectMatchPairs(items) {
+      const byMatch = new Map();
+      for (const r of items) {
+        const seed = Number(r.match_seed || r.seed) || 0;
+        const lvl = Number(r.level_idx) || 0;
+        const pid = Number(r.pid) || 0;
+        if (seed <= 0 || lvl <= 0 || (pid !== 1 && pid !== 2)) continue;
+        const key = `${seed}:${lvl}`;
+        if (!byMatch.has(key)) byMatch.set(key, { seed, level_idx: lvl, level_name: r.level_name || "", p1: null, p2: null });
+        const grp = byMatch.get(key);
+        if (pid === 1 && !grp.p1) grp.p1 = r;
+        if (pid === 2 && !grp.p2) grp.p2 = r;
+      }
+      const pairs = [];
+      const peerByCode = new Map();
+      for (const grp of byMatch.values()) {
+        if (grp.p1 && grp.p2) {
+          pairs.push(grp);
+          peerByCode.set(grp.p1.code, grp.p2);
+          peerByCode.set(grp.p2.code, grp.p1);
+        }
+      }
+      return { pairs, peerByCode };
+    }
+
+    function matchesReasonFilter(item, want) {
+      if (!want) return true;
+      const fp = String(item.fingerprint || "").toUpperCase();
+      const rs = String(item.reason || "").toLowerCase();
+      if (want === "desync") return fp.includes("DESYNC") || rs === "desync" || Number(item.desync_tick) > 0;
+      if (want === "crash") return fp.includes("CRASH:") || rs === "crash" || Boolean(item.has_crash);
+      if (want === "skill") return fp.includes("SKILL:");
+      if (want === "net") return fp.includes("NET:");
+      if (want === "manual") return rs === "manual";
+      return true;
+    }
+
+    function matchesArchFilter(item, want) {
+      if (!want) return true;
+      const fp = String(item.fingerprint || "").toUpperCase();
+      if (want === "xarch") return fp.includes("DESYNC_XARCH:");
+      return String(item.arch || "").toLowerCase() === want;
+    }
+
+    function populateVersionOptions(items) {
+      const prev = filterVer.value;
+      const vers = [...new Set(items.map((x) => x.ver || x.mod_ver).filter(Boolean))].sort().reverse();
+      filterVer.replaceChildren(el("option", { value: "", text: "全部版本" }));
+      for (const v of vers) {
+        filterVer.appendChild(el("option", { value: v, text: "v" + v }));
+      }
+      if (vers.includes(prev)) filterVer.value = prev;
+    }
+
+    function buildTicketRow(item, peerItem) {
+      const isNoise = Boolean(item.env_noise);
+      const sevTone = item.severity === "critical" || item.severity === "error" ? "err" : item.severity === "warn" ? "warn" : "info";
+      const badges = [
+        pill("#" + item.code, sevTone),
+        item.ver ? pill("v" + item.ver) : null,
+        item.arch ? pill(item.arch) : null,
+        item.pid ? pill(`${item.pid}P`) : null,
+        item.level_idx ? pill(`L${item.level_idx}`) : null,
+        item.desync_tick ? pill(`T${item.desync_tick}`, "err") : null,
+        item.mode ? pill(item.mode) : null,
+        item.crash_loc ? pill(item.crash_loc, "err") : null,
+        isNoise ? pill("环境噪声", "warn") : null,
+      ];
+
+      const info = el("div", { class: "ticket-info" }, [
+        el("div", { class: "row-wrap" }, badges),
+        el("div", { class: "cluster-sub", text: `${item.received_at || "?"} · ${formatBytes(item.bytes)}${item.match_seed ? ` · seed=${item.match_seed}` : ""}` }),
+        item.note ? el("p", { class: "ticket-note", text: "备注：" + item.note }) : null,
+      ]);
+
+      const btnDetail = el("button", { type: "button", class: "btn btn-sm btn-primary", text: "查看详情" });
+      btnDetail.addEventListener("click", () => openRemoteDetail(item));
+
+      const btnAi = el("button", { type: "button", class: "btn btn-sm", text: "复制 AI 提示词" });
+      btnAi.addEventListener("click", async () => {
+        btnAi.disabled = true;
+        try {
+          const doc = await fetchFullReport(item.code);
+          await copyText(buildAiFixPrompt(doc, item), `已复制 #${item.code} 的 AI 修 Bug 提示词 √`);
+        } catch (err) {
+          showToast("拉取工单失败：" + err.message);
+        } finally {
+          btnAi.disabled = false;
+        }
+      });
+
+      const actions = [btnDetail, btnAi];
+      if (peerItem) {
+        const btnDiff = el("button", { type: "button", class: "btn btn-sm", text: `对比队友 #${peerItem.code}` });
+        btnDiff.addEventListener("click", () => openRemoteDiff(item, peerItem));
+        actions.push(btnDiff);
+      }
+
+      const btnDel = el("button", { type: "button", class: "btn btn-sm btn-danger-ghost", text: "删除" });
+      btnDel.addEventListener("click", () => confirmAndDelete(item.code));
+      actions.push(btnDel);
+
+      return el("div", { class: "ticket-row" }, [info, el("div", { class: "row-wrap" }, actions)]);
+    }
+
+    function renderTriageView() {
+      const all = state.reports;
+      const noiseCount = all.filter((x) => x.env_noise).length;
+      noiseToggleLabel.textContent = `隐藏环境噪声（旧版 / 改文件 · 当前 ${noiseCount} 份）`;
+
+      const q = filterQuery.value.trim().toLowerCase();
+      const filtered = all.filter((item) => {
+        if (toggleHideNoise.checked && item.env_noise) return false;
+        if (filterVer.value && (item.ver || item.mod_ver) !== filterVer.value) return false;
+        if (!matchesReasonFilter(item, filterReason.value)) return false;
+        if (!matchesArchFilter(item, filterArch.value)) return false;
+        if (q) {
+          const hay = [
+            item.code,
+            item.fingerprint,
+            item.crash_loc,
+            item.note,
+            item.level_name,
+            "l" + (item.level_idx || ""),
+            String(item.match_seed || ""),
+            item.ver,
+            item.arch,
+          ].join(" ").toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      // Cluster by fingerprint
+      const clusterMap = new Map();
+      for (const item of filtered) {
+        const key = item.fingerprint || `${String(item.reason || "OTHER").toUpperCase()}:L${item.level_idx || 0}`;
+        if (!clusterMap.has(key)) clusterMap.set(key, []);
+        clusterMap.get(key).push(item);
+      }
+      const clusters = [...clusterMap.entries()].sort((a, b) => b[1].length - a[1].length);
+
+      const { pairs, peerByCode } = detectMatchPairs(filtered);
+
+      // KPI Strip
+      triageKpis.replaceChildren(
+        el("div", { class: "kpi-box" }, [
+          el("div", { class: "kpi-label", text: "当前展示工单" }),
+          el("div", { class: "kpi-val", text: `${filtered.length} / ${all.length}` }),
+          el("div", { class: "kpi-sub", text: toggleHideNoise.checked ? `已隐藏 ${noiseCount} 份环境噪声` : "已包含全部环境噪声" }),
+        ]),
+        el("div", { class: "kpi-box" }, [
+          el("div", { class: "kpi-label", text: "指纹聚类问题组" }),
+          el("div", { class: "kpi-val", text: String(clusters.length) }),
+          el("div", { class: "kpi-sub", text: clusters.length ? `最高频：${clusters[0][1].length} 份同源` : "暂无工单" }),
+        ]),
+        el("div", { class: "kpi-box" }, [
+          el("div", { class: "kpi-label", text: "同局 1P/2P 配对" }),
+          el("div", { class: "kpi-val", text: String(pairs.length) }),
+          el("div", { class: "kpi-sub", text: pairs.length ? "支持一键网页并排 Diff" : "暂未发现同种子双端工单" }),
+        ]),
+        el("div", { class: "kpi-box" }, [
+          el("div", { class: "kpi-label", text: "环境噪声占比" }),
+          el("div", { class: "kpi-val", text: all.length ? `${Math.round((noiseCount * 100) / all.length)}%` : "0%" }),
+          el("div", { class: "kpi-sub", text: `${noiseCount} 份旧版/私改文件报错` }),
+        ])
+      );
+
+      filterStat.textContent = clusters.length
+        ? `${filtered.length} 份工单 → ${clusters.length} 个指纹组`
+        : "0 份匹配工单";
+
+      // Auto-paired 1P/2P section
+      pairsList.replaceChildren();
+      pairsSection.hidden = pairs.length === 0;
+      for (const pair of pairs) {
+        const btnDiff = el("button", { type: "button", class: "btn btn-primary btn-sm", text: "一键并排 Diff" });
+        btnDiff.addEventListener("click", () => openRemoteDiff(pair.p1, pair.p2));
+        pairsList.appendChild(
+          el("div", { class: "pair-card" }, [
+            el("div", { class: "row-wrap" }, [
+              pill(`L${pair.level_idx} ${pair.level_name || ""}`, "info"),
+              pill(`seed=${pair.seed}`),
+              pill(`1P #${pair.p1.code} (${pair.p1.arch || "?"})`),
+              pill(`2P #${pair.p2.code} (${pair.p2.arch || "?"})`),
+              pair.p1.arch && pair.p2.arch && pair.p1.arch !== pair.p2.arch ? pill("跨端 XARCH", "warn") : null,
+            ]),
+            btnDiff,
+          ])
+        );
+      }
+
+      // Main List
+      triageList.replaceChildren();
+      if (filtered.length === 0) {
+        triageList.appendChild(
+          el("div", { class: "card empty-state", text: "当前筛选条件下没有工单（可尝试取消勾选「隐藏环境噪声」或清空关键词）。" })
+        );
+        return;
+      }
+
+      if (state.viewMode === "flat") {
+        const card = el("div", { class: "card ticket-list" });
+        for (const item of filtered) {
+          card.appendChild(buildTicketRow(item, peerByCode.get(item.code)));
+        }
+        triageList.appendChild(card);
+        return;
+      }
+
+      // Cluster View (default)
+      for (const [fp, list] of clusters) {
+        const sample = list[0];
+        const vers = [...new Set(list.map((x) => x.ver || x.mod_ver).filter(Boolean))];
+        const archs = [...new Set(list.map((x) => x.arch).filter(Boolean))];
+        const locs = [...new Set(list.map((x) => x.crash_loc).filter(Boolean))];
+        const isNoise = list.every((x) => x.env_noise) || fp.startsWith("ENV_NOISE:");
+        const isXarch = fp.includes("DESYNC_XARCH:");
+        const sevTone = sample.severity === "critical" || sample.severity === "error" ? "err" : sample.severity === "warn" ? "warn" : "info";
+
+        const btnTopAi = el("button", { type: "button", class: "btn btn-sm btn-primary", text: "复制代表单 AI 提示词" });
+        btnTopAi.addEventListener("click", async () => {
+          btnTopAi.disabled = true;
+          try {
+            const doc = await fetchFullReport(sample.code);
+            await copyText(buildAiFixPrompt(doc, sample), `已复制同组代表单 #${sample.code} 的 AI 提示词 √`);
+          } catch (err) {
+            showToast("拉取代表单失败：" + err.message);
+          } finally {
+            btnTopAi.disabled = false;
+          }
+        });
+
+        const head = el("div", { class: "cluster-head" }, [
+          el("div", { style: { minWidth: "0" } }, [
+            el("div", { class: "row-wrap" }, [
+              pill(`${list.length} 份同源`, list.length >= 3 ? "err" : sevTone),
+              isNoise ? pill("环境噪声", "warn") : null,
+              isXarch ? pill("跨端不同步", "info") : null,
+              sample.desync_first_sub ? pill(`首分叉: ${sample.desync_first_sub}`, "err") : null,
+              locs.length ? pill(`定位: ${locs[0]}`) : null,
+            ]),
+            el("div", { class: "cluster-fp", text: fp }),
+            el("div", {
+              class: "cluster-sub",
+              text: `最新：${sample.received_at || "?"} · 涉及版本：${vers.map((v) => "v" + v).join(", ") || "?"} · 架构：${archs.join("/") || "?"}`,
+            }),
+          ]),
+          el("div", { class: "row-wrap" }, [btnTopAi]),
+        ]);
+
+        const details = el("details", { class: "section-fold", style: { marginTop: "10px" }, open: clusters.length <= 3 }, [
+          el("summary", { text: `展开本组全部 ${list.length} 份工单（最新 #${sample.code}${sample.note ? ` · ${sample.note.slice(0, 32)}` : ""}）` }),
+          el("div", { class: "ticket-list" }, list.map((item) => buildTicketRow(item, peerByCode.get(item.code)))),
+        ]);
+
+        triageList.appendChild(el("article", { class: "cluster-card" }, [head, details]));
+      }
+    }
+
+    async function loadAdminReports() {
+      const token = tokenInput.value.trim() || state.adminToken;
+      if (token.length < 16) {
+        authStatus.className = "pill pill-warn";
+        authStatus.textContent = "口令长度不足 16 位";
+        showToast("ADMIN_TOKEN 至少需要 16 位字符");
+        return;
+      }
+      state.adminToken = token;
+      try {
+        if (rememberSession.checked) sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+        else sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      } catch (_e) {}
+
+      authStatus.className = "pill";
+      authStatus.textContent = "拉取工单中…";
+      try {
+        const data = await apiFetchJson("/reports?limit=100");
+        state.reports = asList(data.reports);
+        state.fullCache.clear();
+        populateVersionOptions(state.reports);
+        triageWorkspace.hidden = false;
+        authStatus.className = "pill pill-ok";
+        authStatus.textContent = `已连接 (${data.storage || "blob"} · 共 ${data.count ?? state.reports.length} 份)`;
+        renderTriageView();
+        showToast(`已拉取最新 ${state.reports.length} 份工单 √`);
+      } catch (err) {
+        authStatus.className = "pill pill-err";
+        authStatus.textContent = `连接失败：${err.message}`;
+        if (err.status === 401) {
+          state.adminToken = "";
+          try { sessionStorage.removeItem(SESSION_TOKEN_KEY); } catch (_e) {}
+        }
+        showToast("拉取失败：" + err.message);
+      }
+    }
+
+    document.getElementById("admin-auth-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      loadAdminReports();
+    });
+    document.getElementById("btn-admin-logout").addEventListener("click", () => clearAdminSession(false));
+    document.getElementById("btn-admin-refresh").addEventListener("click", () => loadAdminReports());
+    toggleHideNoise.addEventListener("change", renderTriageView);
+    filterVer.addEventListener("change", renderTriageView);
+    filterReason.addEventListener("change", renderTriageView);
+    filterArch.addEventListener("change", renderTriageView);
+    filterQuery.addEventListener("input", renderTriageView);
+
+    btnViewCluster.addEventListener("click", () => {
+      state.viewMode = "cluster";
+      btnViewCluster.setAttribute("aria-pressed", "true");
+      btnViewFlat.setAttribute("aria-pressed", "false");
+      renderTriageView();
+    });
+    btnViewFlat.addEventListener("click", () => {
+      state.viewMode = "flat";
+      btnViewCluster.setAttribute("aria-pressed", "false");
+      btnViewFlat.setAttribute("aria-pressed", "true");
+      renderTriageView();
+    });
+
+    // === Modal Dialog Controllers ===
+    const detailDialog = document.getElementById("detail-dialog");
+    const detailTitle = document.getElementById("detail-dialog-title");
+    const detailBody = document.getElementById("detail-dialog-body");
+    const btnDetailDelete = document.getElementById("btn-detail-delete");
+
+    async function openRemoteDetail(meta) {
+      detailTitle.textContent = `#${meta.code} · 加载完整黑匣子中…`;
+      detailBody.replaceChildren(el("p", { style: { color: "var(--muted)" }, text: "正在通过安全 Bearer 通道拉取完整报告…" }));
+      btnDetailDelete.hidden = false;
+      state.activeDetail = { meta, doc: null };
+      detailDialog.showModal();
+      try {
+        const doc = await fetchFullReport(meta.code);
+        state.activeDetail = { meta, doc };
+        detailTitle.textContent = `#${meta.code} · ${meta.fingerprint || doc.reason || "工单详情"}`;
+        renderFullReportInto(detailBody, doc, meta);
+      } catch (err) {
+        detailBody.replaceChildren(el("p", { style: { color: "var(--err)" }, text: "加载失败：" + err.message }));
+      }
+    }
+
+    document.getElementById("btn-detail-copy-ai").addEventListener("click", () => {
+      if (!state.activeDetail || !state.activeDetail.doc) return;
+      copyText(buildAiFixPrompt(state.activeDetail.doc, state.activeDetail.meta), "已复制 AI 修 Bug 提示词 √");
+    });
+    document.getElementById("btn-detail-download").addEventListener("click", () => {
+      if (!state.activeDetail || !state.activeDetail.doc) return;
+      const code = (state.activeDetail.meta && state.activeDetail.meta.code) || "report";
+      downloadJson(state.activeDetail.doc, code + ".json");
+    });
+    btnDetailDelete.addEventListener("click", async () => {
+      if (!state.activeDetail || !state.activeDetail.meta) return;
+      const code = state.activeDetail.meta.code;
+      const deleted = await confirmAndDelete(code);
+      if (deleted && detailDialog.open) detailDialog.close();
+    });
+
+    const diffDialog = document.getElementById("diff-dialog");
+    const diffTitle = document.getElementById("diff-dialog-title");
+    const diffBody = document.getElementById("diff-dialog-body");
+
+    function openDiffModal(docA, labelA, docB, labelB) {
+      state.activeDiff = { docA, labelA, docB, labelB };
+      diffTitle.textContent = `双端对比：${labelA} vs ${labelB}`;
+      renderDualDiffInto(diffBody, docA, labelA, docB, labelB);
+      if (!diffDialog.open) diffDialog.showModal();
+    }
+
+    async function openRemoteDiff(itemA, itemB) {
+      const labelA = `${itemA.pid || "?"}P #${itemA.code}`;
+      const labelB = `${itemB.pid || "?"}P #${itemB.code}`;
+      diffTitle.textContent = `双端对比：${labelA} vs ${labelB}`;
+      diffBody.replaceChildren(el("p", { style: { color: "var(--muted)" }, text: "正在并行拉取双端完整报告…" }));
+      diffDialog.showModal();
+      try {
+        const [docA, docB] = await Promise.all([fetchFullReport(itemA.code), fetchFullReport(itemB.code)]);
+        openDiffModal(docA, labelA, docB, labelB);
+      } catch (err) {
+        diffBody.replaceChildren(el("p", { style: { color: "var(--err)" }, text: "拉取双端报告失败：" + err.message }));
+      }
+    }
+
+    document.getElementById("btn-diff-copy-ai").addEventListener("click", () => {
+      if (!state.activeDiff) return;
+      const { docA, labelA, docB, labelB } = state.activeDiff;
+      copyText(buildDualDiffAiPrompt(docA, labelA, docB, labelB), "已复制双端 Diff AI 排查提示词 √");
+    });
+
+    // Safe Confirmation Dialog for DELETE /reports/:code
+    const confirmDialog = document.getElementById("confirm-dialog");
+    const confirmMsg = document.getElementById("confirm-dialog-msg");
+
+    function askConfirm(message) {
+      return new Promise((resolve) => {
+        confirmMsg.textContent = message;
+        const onClose = () => {
+          const val = confirmDialog.returnValue;
+          confirmDialog.returnValue = "";
+          resolve(val === "confirm");
+        };
+        confirmDialog.addEventListener("close", onClose, { once: true });
+        confirmDialog.showModal();
+      });
+    }
+
+    async function confirmAndDelete(code) {
+      const ok = await askConfirm(`确定要永久删除云端工单 #${code} 及其前缀索引吗？删除后无法恢复。`);
+      if (!ok) return false;
+      try {
+        await apiFetchJson("/reports/" + encodeURIComponent(code), { method: "DELETE" });
+        state.reports = state.reports.filter((x) => x.code !== code);
+        state.fullCache.delete(code);
+        renderTriageView();
+        showToast(`已删除工单 #${code} √`);
+        return true;
+      } catch (err) {
+        showToast("删除失败：" + err.message);
+        return false;
+      }
+    }
+
+    // === Boot: Health Probe & Optional sessionStorage Token Restore ===
+    async function probeHealth() {
+      const hp = document.getElementById("health-pill");
+      if (location.protocol === "file:") {
+        hp.className = "pill pill-info";
+        hp.textContent = "纯本地文件模式";
+        return;
+      }
+      try {
+        const res = await fetch("/health", { cache: "no-store", credentials: "omit" });
+        const data = await res.json();
+        if (data && data.ok) {
+          hp.className = "pill pill-ok";
+          hp.textContent = `云端在线 √ (${data.storage || "blob"} · ${data.count ?? 0} 份)`;
+        } else {
+          hp.className = "pill pill-warn";
+          hp.textContent = "云端未配置存储";
+        }
+      } catch (_e) {
+        hp.className = "pill";
+        hp.textContent = "离线 / 未连后端";
+      }
+    }
+
+    try {
+      const saved = sessionStorage.getItem(SESSION_TOKEN_KEY);
+      if (saved && saved.length >= 16) {
+        tokenInput.value = saved;
+        rememberSession.checked = true;
+        state.adminToken = saved;
+        authStatus.className = "pill pill-info";
+        authStatus.textContent = "已从当前标签页恢复口令（点击拉取）";
+      }
+    } catch (_e) {}
+
+    probeHealth();
+  </script>
 </body>
 </html>

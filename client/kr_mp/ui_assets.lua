@@ -3,7 +3,19 @@
 -- so existing callers importing this module keep the exact same public API.
 local ui = require("kr_mp.ui_sprites")
 
--- === Ironhide V2 Parchment & Hand-Hewn Oak War-Table Shell ===
+local _grain_quad_cache = {}
+local function get_grain_quad(iw, ih, gw, gh)
+    local G = love and love.graphics
+    if not (G and G.newQuad and gw > 0 and gh > 0) then return nil end
+    local key = string.format("%d:%d:%d:%d", iw, ih, gw, gh)
+    local q = _grain_quad_cache[key]
+    if q ~= nil then return q or nil end
+    local ok, nq = pcall(G.newQuad, 0, 0, iw, ih, gw, gh)
+    _grain_quad_cache[key] = (ok and nq) or false
+    return (ok and nq) or nil
+end
+
+-- === Ironhide V2 Parchment & Hand-Hewn Oak War-Table Shell (No Canvas — Safe on LÖVE 0.10.2 & Android GL) ===
 function ui.draw_ironhide_war_table(px, py, pw, ph, banner_title, font_banner)
     local G = love.graphics
     local T = ui.THEME
@@ -35,19 +47,25 @@ function ui.draw_ironhide_war_table(px, py, pw, ph, banner_title, font_banner)
     local ix, iy, iw, ih = px + 11, py + 11, pw - 22, ph - 22
     ui.draw_vgrad_rect(ix, iy, iw, ih, T.parchment_top, T.parchment_bot, 9)
 
-    -- Tiled handmade paper grain overlay
+    -- Single-draw repeating handmade paper grain (128x128 POT texture: zero scissor flush!)
     local grain = ui.get_ext_image("parchment_grain.png", true)
     if grain then
-        local prev_sx, prev_sy, prev_sw, prev_sh = G.getScissor()
-        ui.set_scissor_logical(ix + 2, iy + 2, iw - 4, ih - 4)
-        G.setColor(255, 255, 255, 165)
         local gw, gh = grain:getWidth(), grain:getHeight()
-        for ty = iy, iy + ih, gh do
-            for tx = ix, ix + iw, gw do
-                G.draw(grain, tx, ty)
+        local gq = get_grain_quad(iw - 4, ih - 4, gw, gh)
+        if gq then
+            G.setColor(255, 255, 255, 165)
+            G.draw(grain, gq, ix + 2, iy + 2)
+        else
+            local prev_sx, prev_sy, prev_sw, prev_sh = G.getScissor()
+            ui.set_scissor_logical(ix + 2, iy + 2, iw - 4, ih - 4)
+            G.setColor(255, 255, 255, 165)
+            for ty = iy, iy + ih, gh do
+                for tx = ix, ix + iw, gw do
+                    G.draw(grain, tx, ty)
+                end
             end
+            if prev_sx then G.setScissor(prev_sx, prev_sy, prev_sw, prev_sh) else G.setScissor() end
         end
-        if prev_sx then G.setScissor(prev_sx, prev_sy, prev_sw, prev_sh) else G.setScissor() end
     end
 
     -- Subtle burnt sepia bottom/side inner vignette
@@ -184,17 +202,24 @@ local function draw_seal_dots(cx, cy, r, col, sh)
     end
 end
 
+-- Precomputed 36-vertex scalloped royal wax seal trig table (zero per-frame trig & table GC)
+local SEAL_N = 36
+local SEAL_COS, SEAL_SIN, SEAL_PTS = {}, {}, {}
+for i = 0, SEAL_N - 1 do
+    local a = (i / SEAL_N) * math.pi * 2
+    local m = (i % 2 == 0) and 1.0 or 0.87
+    SEAL_COS[i + 1] = math.cos(a) * m
+    SEAL_SIN[i + 1] = math.sin(a) * m
+end
+
 -- Smooth high-segment scalloped royal wax seal (emerald for ready, rich amber-gold for waiting/joined)
 local function draw_scalloped_vector_seal(cx, cy, rad, is_emerald)
     local G = love.graphics
-    local pts = {}
-    local n = 36
-    for i = 0, n - 1 do
-        local a = (i / n) * math.pi * 2
-        local rr = rad * ((i % 2 == 0) and 1.0 or 0.87)
-        pts[#pts + 1] = cx + math.cos(a) * rr
-        pts[#pts + 1] = cy + math.sin(a) * rr
+    for i = 1, SEAL_N do
+        SEAL_PTS[i * 2 - 1] = cx + SEAL_COS[i] * rad
+        SEAL_PTS[i * 2] = cy + SEAL_SIN[i] * rad
     end
+    local pts = SEAL_PTS
     local body_c = is_emerald and { 34, 146, 62, 255 } or { 166, 102, 28, 255 }
     local ink_c  = is_emerald and { 12, 54, 24, 255 }  or { 62, 32, 8, 255 }
     local disc_c = is_emerald and { 22, 108, 46, 255 } or { 126, 74, 16, 255 }
@@ -582,6 +607,10 @@ function ui.draw_button(b, hover, font_map)
     end
 end
 
+local EQ_WEIGHTS = { 0.62, 0.94, 1.0, 0.86, 0.58 }
+local EQ_FREQS   = { 13.5, 17.2, 11.8, 15.6, 19.1 }
+local EQ_PHASES  = { 0.0, 1.4, 2.7, 0.8, 3.9 }
+
 -- Animated 5-bar broadcast voice equalizer (purely visual, driven by wall clock; never touches sim/PRNG)
 function ui.draw_voice_eq(x, y, w, h, level, active, col_hi, col_lo)
     local G = love.graphics
@@ -594,16 +623,13 @@ function ui.draw_voice_eq(x, y, w, h, level, active, col_hi, col_lo)
     local lvl = math.max(0, math.min(1, tonumber(level) or 0))
     local hi = col_hi or { 104, 244, 152, 255 }
     local lo = col_lo or { 52, 186, 98, 220 }
-    local weights = { 0.62, 0.94, 1.0, 0.86, 0.58 }
-    local freqs = { 13.5, 17.2, 11.8, 15.6, 19.1 }
-    local phases = { 0.0, 1.4, 2.7, 0.8, 3.9 }
 
     for i = 1, n do
         local bx = sx + (i - 1) * (bw + gap)
         local bh
         if active then
-            local wave = 0.55 + 0.45 * math.sin(t * freqs[i] + phases[i])
-            local amp = math.max(0.20, math.min(1.0, (0.28 + lvl * 0.92) * weights[i] * wave))
+            local wave = 0.55 + 0.45 * math.sin(t * EQ_FREQS[i] + EQ_PHASES[i])
+            local amp = math.max(0.20, math.min(1.0, (0.28 + lvl * 0.92) * EQ_WEIGHTS[i] * wave))
             bh = math.max(3, math.floor(h * amp + 0.5))
             local c = (amp > 0.62) and hi or lo
             G.setColor(c[1], c[2], c[3], c[4] or 255)

@@ -8,6 +8,7 @@ local lobby_room = require("kr_mp.lobby_room")
 local transport = require("kr_mp.transport")
 local updater = require("kr_mp.updater")
 local lobby_prefs = require("kr_mp.lobby_prefs")
+local prefs_ui = require("kr_mp.lobby_prefs_ui")
 local ui = require("kr_mp.ui_assets")
 local sakura_modal = require("kr_mp.lobby_draw_sakura")
 local server_modal = require("kr_mp.lobby_draw_server")
@@ -72,18 +73,22 @@ local BTN_HANDLERS = {}
 function BTN_HANDLERS.close(lobby)
     lobby.open = false
     lobby.sub_modal = nil
+    lobby.prefs_panel_open = false
+    lobby._active_slider = nil
     if lobby.overlay then lobby.overlay:clear_toast() end
 end
 
--- Merge co-located modal handlers (SakuraFrp / 1-Click Server Host / Bug Report / Hero Skills)
+-- Merge co-located modal handlers (SakuraFrp / 1-Click Server Host / Bug Report / Hero Skills / Prefs Popover)
 register_handlers(BTN_HANDLERS, sakura_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, server_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, report_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, skills_modal.BTN_HANDLERS)
+register_handlers(BTN_HANDLERS, prefs_ui.BTN_HANDLERS)
 
 function BTN_HANDLERS.check_update() updater:request_update_action() end
 function BTN_HANDLERS.modal_back(lobby)
     lobby.sub_modal = nil
+    lobby._active_slider = nil
     if lobby.overlay then lobby.overlay:clear_toast() end
 end
 function BTN_HANDLERS.open_guide(lobby, btn)
@@ -541,9 +546,9 @@ end
 
 function BTN_HANDLERS.voice_set_mode(lobby, btn) if lobby.voice and btn.mode then lobby.voice:set_mode(btn.mode); lobby:save_prefs() end end
 function BTN_HANDLERS.voice_mic_step(lobby, btn) if lobby.voice and btn.delta then lobby.voice:step_mic_gain(btn.delta); lobby:save_prefs() end end
-function BTN_HANDLERS.voice_mic_set(lobby, btn) if lobby.voice and tonumber(btn.val) then lobby.voice:set_mic_gain(tonumber(btn.val)); lobby:save_prefs() end end
+function BTN_HANDLERS.voice_mic_set(lobby, btn) if lobby.voice and tonumber(btn.val) then lobby.voice:set_mic_gain(tonumber(btn.val)); if not btn._dragging then lobby:save_prefs() end end end
 function BTN_HANDLERS.voice_peer_step(lobby, btn) if lobby.voice and btn.delta then lobby.voice:step_peer_volume(btn.delta); lobby:save_prefs() end end
-function BTN_HANDLERS.voice_peer_set(lobby, btn) if lobby.voice and tonumber(btn.val) then lobby.voice:set_peer_volume(tonumber(btn.val)); lobby:save_prefs() end end
+function BTN_HANDLERS.voice_peer_set(lobby, btn) if lobby.voice and tonumber(btn.val) then lobby.voice:set_peer_volume(tonumber(btn.val)); if not btn._dragging then lobby:save_prefs() end end end
 function BTN_HANDLERS.voice_peer_mute(lobby) if lobby.voice then lobby.voice:toggle_peer_mute(); lobby:save_prefs() end end
 function BTN_HANDLERS.voice_self_test(lobby)
     if not lobby.voice then return end
@@ -567,18 +572,6 @@ function BTN_HANDLERS.voice_aux(lobby)
             2.4
         )
     end
-end
-
-function BTN_HANDLERS.cycle_font_theme(lobby)
-    local info = fonts.cycle_theme()
-    lobby:save_prefs()
-    lobby.overlay:show_toast("已切换字体风格：" .. info.desc, 2.8)
-end
-
-function BTN_HANDLERS.cycle_seal_style(lobby)
-    local info = ui.cycle_seal_style()
-    lobby:save_prefs()
-    lobby.overlay:show_toast("已切换蜡封样式：" .. info.desc, 2.8)
 end
 
 function BTN_HANDLERS.toggle_ready(lobby)
@@ -832,12 +825,15 @@ function M.keypressed(lobby, key)
         or (lobby.ime_candidates ~= nil and lobby.ime_candidates.candidates ~= nil and #lobby.ime_candidates.candidates > 0)
     )
     if key == "escape" or key == "acback" then
+        lobby._active_slider = nil
         if has_ime then
             lobby.ime_text = ""
             lobby.ime_candidates = nil
             ime_win.clear_composition()
         elseif lobby.focused_field then
             lobby:set_focus(nil)
+        elseif lobby.prefs_panel_open then
+            lobby.prefs_panel_open = false
         elseif lobby.sub_modal then
             lobby.sub_modal = nil
         else
@@ -885,6 +881,11 @@ function M.keypressed(lobby, key)
     return true
 end
 
+local function compute_slider_val(btn, lx)
+    local frac = math.max(0, math.min(1, (lx - btn.x) / math.max(1, btn.w)))
+    return btn.slider_min + frac * (btn.slider_max - btn.slider_min)
+end
+
 function M.mousepressed(lobby, x, y, button, istouch)
     if not lobby.open then return false end
     if button == 1 then
@@ -905,26 +906,68 @@ function M.mousepressed(lobby, x, y, button, istouch)
         if hit then
             lobby._consumed_down = true
             if hit.slider_min ~= nil and hit.slider_max ~= nil then
-                local frac = math.max(0, math.min(1, (lx - hit.x) / math.max(1, hit.w)))
-                hit.val = hit.slider_min + frac * (hit.slider_max - hit.slider_min)
+                hit.val = compute_slider_val(hit, lx)
+                hit._dragging = true
+                lobby._active_slider = { btn = hit, last_val = hit.val }
             end
-            lobby:handle_button(hit)
+            if lobby.handle_button then lobby:handle_button(hit) else M.handle_button(lobby, hit) end
             return true
         end
-        if lobby.overlay and lobby.overlay:dismiss_toast_at(x, y) then
+        if lobby.prefs_panel_open then
+            local pr = lobby._prefs_panel_rect
+            local inside = pr and lx >= pr.x and lx <= pr.x + pr.w and ly >= pr.y and ly <= pr.y + pr.h
+            if not inside then
+                lobby.prefs_panel_open = false
+                lobby._consumed_down = true
+                ui.play_sfx("close")
+            end
             return true
         end
-        lobby:set_focus(nil)
+        if lobby.overlay and lobby.overlay.dismiss_toast_at and lobby.overlay:dismiss_toast_at(x, y) then
+            return true
+        end
+        if lobby.set_focus then lobby:set_focus(nil) end
+    end
+    return true
+end
+
+function M.mousemoved(lobby, x, y)
+    if not (lobby and lobby.open and lobby._active_slider) then return false end
+    local sl = lobby._active_slider
+    local btn = sl.btn
+    if not (btn and btn.slider_min ~= nil and btn.slider_max ~= nil) then
+        lobby._active_slider = nil
+        return false
+    end
+    local s = lobby._ui_scale or 1
+    local lx = (x - (lobby._ui_ox or 0)) / s
+    local val = compute_slider_val(btn, lx)
+    if math.abs(val - (sl.last_val or -999)) >= 1e-4 then
+        sl.last_val = val
+        btn.val = val
+        btn._dragging = true
+        local fn = BTN_HANDLERS[btn.id]
+        if fn then fn(lobby, btn) end
     end
     return true
 end
 
 function M.mousereleased(lobby, x, y, button)
+    if button == 1 and lobby._active_slider then
+        local btn = lobby._active_slider.btn
+        if btn then btn._dragging = nil end
+        lobby._active_slider = nil
+        lobby._consumed_down = false
+        if lobby.save_prefs then lobby:save_prefs() end
+        return true
+    end
     if lobby._consumed_down and button == 1 then
         lobby._consumed_down = false
         return true
     end
     return lobby.open
 end
+
+M.wheelmoved = prefs_ui.wheelmoved
 
 return M

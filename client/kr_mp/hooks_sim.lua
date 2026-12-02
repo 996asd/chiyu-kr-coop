@@ -4,8 +4,54 @@ local prng = require("kr_mp.prng")
 local commands = require("kr_mp.commands")
 local compat = require("kr_mp.hooks_sim_compat")
 local perf = require("kr_mp.hooks_perf")
+local det_math = require("kr_mp.det_math")
+local cross_arch = require("kr_mp.hooks_cross_arch")
+local state_hash = require("kr_mp.state_hash")
 
 local M = {}
+
+local GC_COMBAT_STEPMUL = 280
+local gc_prev_stepmul = nil
+
+local function enter_combat_gc()
+    local prev = collectgarbage("setstepmul", GC_COMBAT_STEPMUL)
+    if gc_prev_stepmul == nil then
+        gc_prev_stepmul = (type(prev) == "number" and prev > 0) and prev or 100
+    end
+end
+
+local function restore_combat_gc()
+    if gc_prev_stepmul ~= nil then
+        local prev = gc_prev_stepmul
+        gc_prev_stepmul = nil
+        collectgarbage("setstepmul", prev)
+    end
+end
+
+local function parse_bisect_window(raw)
+    if type(raw) ~= "string" or #raw == 0 then return 0, 0 end
+    local s, e = raw:match("^%s*(%d+)%s*:%s*(%d+)%s*$")
+    s, e = tonumber(s), tonumber(e)
+    return (s and e and s > 0 and e >= s) and s or 0, (s and e and s > 0 and e >= s) and e or 0
+end
+local bisect_from, bisect_to = parse_bisect_window(os.getenv("KR_MP_BISECT_WINDOW"))
+
+local function set_bisect_window(spec)
+    bisect_from, bisect_to = parse_bisect_window(spec)
+    return bisect_from, bisect_to
+end
+
+local function reload_bisect_window()
+    return set_bisect_window(os.getenv("KR_MP_BISECT_WINDOW"))
+end
+
+local function log_bisect_step(hooks, d, mp_on, step_idx, sys_name)
+    if not (hooks and hooks.boot and hooks.boot.log) then return end
+    local snap = state_hash.compute(d, prng, mp_on and hooks.coop or nil)
+    hooks.boot:log("[BISECT] tick=%d step=%d sys=%s hash=%s %s rng=%d rng_s=%s ents=%d gold=%d hp=%d",
+        d.tick or 0, step_idx, tostring(sys_name or "?"), snap.hash,
+        state_hash.format_sub(snap.sub), snap.rng, snap.rng_s, snap.ents, snap.gold, snap.hp_sum)
+end
 
 local function cmp_ent_id(a, b)
     return (a and a.id or 0) < (b and b.id or 0)
@@ -29,11 +75,11 @@ local function wrap_sim_skip_local_systems(hooks, S_sys)
             for _, fn_name in ipairs(cb_names) do
                 local is_bool_gate = (fn_name == "on_insert" or fn_name == "on_remove")
                 hooks.wrap_once(sys, fn_name, "skip_local", function(orig_fn)
-                    return function(self_s, entity, ...)
+                    return function(self_s, entity, store, a4)
                         if entity and entity._kr_mp_local then
                             return is_bool_gate and true or nil
                         end
-                        return orig_fn(self_s, entity, ...)
+                        return orig_fn(self_s, entity, store, a4)
                     end
                 end)
             end
@@ -130,7 +176,7 @@ local function sort_ms_array_by_id(orig_pairs, arr, idx_map, cnt)
         end
         return
     end
-    table.sort(arr, cmp_ent_id)
+    det_math.stable_sort(arr, cmp_ent_id)
     if idx_map then
         for i = 1, cnt do
             local e = arr[i]
@@ -362,6 +408,9 @@ local function step_mp_update(hooks, self_sim, d, dt)
             d.to = 0
             self_sim:do_tick()
             stepped = stepped + 1
+            if stepped % 5 == 0 then
+                collectgarbage("step", 24)
+            end
             if stepped >= min_step and get_time and (get_time() - t_start) >= CATCHUP_BUDGET_SEC then
                 break
             end
@@ -466,6 +515,14 @@ local function step_replay_update(hooks, self_sim, d, dt, km)
     return false
 end
 
+local function attach_runtime_compat_hooks(hooks, E, S_sys)
+    compat.wrap_medical_kit(hooks, E)
+    compat.wrap_g5_reinforcements(hooks, E)
+    compat.wrap_reinf_drag_script_utils(hooks)
+    compat.install_cross_arch_determinism_guards(hooks)
+    perf.install_sim(hooks, S_sys)
+end
+
 local function install_sim_init_hook(hooks, sim, E)
     return hooks.wrap_once(sim, "init", "sim_core", function(orig_init)
         return function(self_sim, store, system_names)
@@ -473,21 +530,15 @@ local function install_sim_init_hook(hooks, sim, E)
             hooks.boot:log("sim:init called (level=%s, mode=%s, diff=%s)",
                 tostring(store and store.level_idx), tostring(store and store.level_mode), tostring(store and store.level_difficulty))
             hooks.active_store = store
-            if hooks.reset_entity_ids then
-                hooks:reset_entity_ids()
-            else
-                hooks.entity_ids = {}
-                hooks.entity_id_set = {}
-            end
+            if hooks.reset_entity_ids then hooks:reset_entity_ids() else hooks.entity_ids, hooks.entity_id_set = {}, {} end
             hooks.co_counter = 0
             hooks.local_entity_depth = 0
             hooks.local_entity_id = hooks.LOCAL_ID_BASE
+            det_math.reset_scratch_depth()
             if E then E.last_id = 1 end
 
             local GR_init = require("grid_db")
-            if GR_init and GR_init.waypoints_cache then
-                GR_init.waypoints_cache = {}
-            end
+            if GR_init and GR_init.waypoints_cache then GR_init.waypoints_cache = {} end
 
             if hooks:is_mp_active() then
                 commands:reset()
@@ -499,56 +550,49 @@ local function install_sim_init_hook(hooks, sim, E)
             compat.install_entity_db_load_guard(hooks, E)
 
             if hooks:is_sync_active() then
+                enter_combat_gc()
                 compat.enforce_canonical_60hz(hooks, store)
                 compat.guard_hero_enhance_mod(hooks)
                 compat.canonicalize_visible_coords(store)
                 compat.reset_dirty_templates(hooks, E)
+                cross_arch.sync_det_trig(hooks)
+            else
+                cross_arch.set_det_trig_active(false)
+                restore_combat_gc()
             end
 
             local S_sys = require("systems")
             compat.wrap_visual_systems(hooks, S_sys)
             compat.wrap_render_system(hooks, S_sys, E)
             hooks.wrap_local_ui(self_sim, "prepare_render")
-            compat.wrap_medical_kit(hooks, E)
-            compat.wrap_g5_reinforcements(hooks, E)
-            compat.wrap_reinf_drag_script_utils(hooks)
-            compat.install_cross_arch_determinism_guards(hooks)
             wrap_sim_skip_local_systems(hooks, S_sys)
             wrap_main_script_system(hooks, S_sys, E)
             if store then store._kr_mp_perf_ready = false end
-            perf.install_sim(hooks, S_sys)
+            attach_runtime_compat_hooks(hooks, E, S_sys)
 
             hooks.sim_exec_depth = hooks.sim_exec_depth + 1
             prng:enter_sim()
             local ok, err = pcall(orig_init, self_sim, store, system_names)
             prng:exit_sim()
             hooks.sim_exec_depth = hooks.sim_exec_depth - 1
-            if not ok then error(err) end
+            if not ok then
+                det_math.reset_scratch_depth()
+                error(err)
+            end
 
             -- Re-attach template & script_utils hooks AFTER orig_init (E:load() creates/reloads E.entities & script_utils)
             if hooks:is_sync_active() then
                 compat.enforce_canonical_60hz(hooks, store)
                 compat.guard_hero_enhance_mod(hooks)
+                cross_arch.sync_det_trig(hooks)
             end
-            compat.wrap_medical_kit(hooks, E)
-            compat.wrap_g5_reinforcements(hooks, E)
-            compat.wrap_reinf_drag_script_utils(hooks)
-            compat.install_cross_arch_determinism_guards(hooks)
-            perf.install_sim(hooks, S_sys)
+            attach_runtime_compat_hooks(hooks, E, S_sys)
 
             -- Rebuild initial sorted entity_ids from any entities inserted directly during init
             if hooks.reset_entity_ids then
                 hooks:reset_entity_ids(store.entities)
             else
-                hooks.entity_ids = {}
-                hooks.entity_id_set = {}
-                for id in hooks.orig_pairs(store.entities) do
-                    if type(id) == "number" and id == id and not hooks.entity_id_set[id] then
-                        hooks.entity_id_set[id] = true
-                        hooks.entity_ids[#hooks.entity_ids + 1] = id
-                    end
-                end
-                table.sort(hooks.entity_ids)
+                hooks.entity_ids, hooks.entity_id_set = {}, {}
             end
             perf.reset(store, hooks.orig_pairs)
 
@@ -559,6 +603,21 @@ local function install_sim_init_hook(hooks, sim, E)
             end
         end
     end)
+end
+
+local function run_guarded_entity_op(hooks, st, is_local, is_poss, saved_cnt, saved_max, orig_fn, self_sim, e)
+    if is_poss and st then st._kr_mp_poss_depth = (st._kr_mp_poss_depth or 0) + 1 end
+    local ok, err = pcall(orig_fn, self_sim, e)
+    if is_poss and st then st._kr_mp_poss_depth = math.max(0, (st._kr_mp_poss_depth or 1) - 1) end
+    if is_local then
+        if st and saved_cnt ~= nil then
+            st.entity_count = saved_cnt
+            st.entity_max = saved_max
+        end
+        prng:exit_visual()
+        hooks.local_entity_depth = hooks.local_entity_depth - 1
+    end
+    if not ok then error(err) end
 end
 
 local function install_sim_entity_hooks(hooks, sim, E)
@@ -595,31 +654,16 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 end
             end
             local is_poss = not is_local and e and (e._possession_skill_active or e._possession_skill_effect)
-            if is_poss and st then
-                st._kr_mp_poss_depth = (st._kr_mp_poss_depth or 0) + 1
+            if is_local or is_poss then
+                run_guarded_entity_op(hooks, st, is_local, is_poss, saved_cnt, saved_max, orig_insert, self_sim, e)
+            else
+                orig_insert(self_sim, e)
             end
-            local ok_i, err_i = pcall(orig_insert, self_sim, e)
-            if is_poss and st then
-                st._kr_mp_poss_depth = math.max(0, (st._kr_mp_poss_depth or 1) - 1)
-            end
-            if is_local then
-                if st and saved_cnt ~= nil then
-                    st.entity_count = saved_cnt
-                    st.entity_max = saved_max
-                end
-                prng:exit_visual()
-                hooks.local_entity_depth = hooks.local_entity_depth - 1
-            end
-            if not ok_i then error(err_i) end
             if self_sim.store == hooks.active_store and e and e.id and self_sim.store.entities[e.id] == e then
                 hooks:add_entity_id(e.id)
                 perf.on_insert(self_sim.store, e)
-                if not is_local then
-                    bump_sso_gen_for_entity(hooks, e)
-                end
-                if hooks:is_mp_active() and e.hero then
-                    hooks.coop:on_entity_inserted(e, self_sim.store)
-                end
+                if not is_local then bump_sso_gen_for_entity(hooks, e) end
+                if hooks:is_mp_active() and e.hero then hooks.coop:on_entity_inserted(e, self_sim.store) end
             end
         end
     end)
@@ -651,28 +695,15 @@ local function install_sim_entity_hooks(hooks, sim, E)
                 prng:enter_visual()
             end
             local is_poss = not is_local and e and (e._possession_skill_active or e._possession_skill_effect)
-            if is_poss and st then
-                st._kr_mp_poss_depth = (st._kr_mp_poss_depth or 0) + 1
+            if is_local or is_poss then
+                run_guarded_entity_op(hooks, st, is_local, is_poss, saved_cnt, saved_max, orig_remove, self_sim, e)
+            else
+                orig_remove(self_sim, e)
             end
-            local ok_r, err_r = pcall(orig_remove, self_sim, e)
-            if is_poss and st then
-                st._kr_mp_poss_depth = math.max(0, (st._kr_mp_poss_depth or 1) - 1)
-            end
-            if is_local then
-                if st and saved_cnt ~= nil then
-                    st.entity_count = saved_cnt
-                    st.entity_max = saved_max
-                end
-                prng:exit_visual()
-                hooks.local_entity_depth = hooks.local_entity_depth - 1
-            end
-            if not ok_r then error(err_r) end
             if st == hooks.active_store and e and e.id and st.entities[e.id] == nil then
                 hooks.entity_tombstones = (hooks.entity_tombstones or 0) + 1
                 perf.on_remove(st, e)
-                if not is_local then
-                    bump_sso_gen_for_entity(hooks, e)
-                end
+                if not is_local then bump_sso_gen_for_entity(hooks, e) end
             end
         end
     end)
@@ -712,6 +743,10 @@ local function run_do_tick_body(hooks, self_sim, d)
     -- 3. Run all simulation systems in exact order; isolate visual systems & account Co-op gold deltas
     local headless_catchup = mp_on and hooks.lockstep ~= nil
         and hooks.lockstep:is_catching_up() and not hooks.lockstep.blackbox_replay
+    local do_bisect = (bisect_from > 0 and d.tick >= bisect_from and d.tick <= bisect_to)
+    if do_bisect then
+        log_bisect_step(hooks, d, mp_on, 0, "flush")
+    end
     local sys_cnt = self_sim.systems_on_update_count or #self_sim.systems_on_update
     for i = 1, sys_cnt do
         local sys = self_sim.systems_on_update[i]
@@ -719,10 +754,9 @@ local function run_do_tick_body(hooks, self_sim, d)
             if not (headless_catchup and (sys.name == "sound_events" or sys.name == "texts")) then
                 hooks.local_entity_depth = hooks.local_entity_depth + 1
                 prng:enter_visual()
-                local ok_vs, err_vs = pcall(sys.on_update, sys, tl, d.tick_ts, d)
+                sys:on_update(tl, d.tick_ts, d)
                 prng:exit_visual()
                 hooks.local_entity_depth = hooks.local_entity_depth - 1
-                if not ok_vs then error(err_vs) end
             end
         elseif mp_on and sys.name == "tower_upgrade" then
             hooks.coop:before_tower_upgrade(d)
@@ -738,6 +772,12 @@ local function run_do_tick_body(hooks, self_sim, d)
         else
             sys:on_update(tl, d.tick_ts, d)
         end
+        if do_bisect then
+            log_bisect_step(hooks, d, mp_on, i, sys.name)
+        end
+    end
+    if do_bisect and hooks.boot and hooks.boot.log then
+        hooks.boot:log("[BISECT_ENTS] tick=%d %s", d.tick or 0, state_hash.build_diag_summary(d, 24))
     end
 
     -- 4. Keep entity_ids compact if any direct removals happened during systems
@@ -776,10 +816,18 @@ local function install_sim_tick_hooks(hooks, sim, km)
     hooks.wrap_once(sim, "do_tick", "sim_core", function()
         return function(self_sim)
             local d = self_sim.store
+            local saved_loc_depth = hooks.local_entity_depth
+            local saved_prng_depth = #prng.mode_stack
             hooks.sim_exec_depth = hooks.sim_exec_depth + 1
             prng:enter_sim()
             local ok_tick, err_tick = pcall(run_do_tick_body, hooks, self_sim, d)
-            prng:exit_sim()
+            if ok_tick then
+                prng:exit_sim()
+            else
+                hooks.local_entity_depth = saved_loc_depth
+                prng:restore_depth(saved_prng_depth)
+                det_math.reset_scratch_depth()
+            end
             hooks.sim_exec_depth = hooks.sim_exec_depth - 1
             if not ok_tick then error(err_tick) end
         end
@@ -885,6 +933,8 @@ function M.install_game(hooks, g)
 
     hooks.wrap_once(g, "destroy", "game_core", function(orig_game_destroy)
         return function(self_g, ...)
+            restore_combat_gc()
+            cross_arch.set_det_trig_active(false)
             if hooks.replay then
                 hooks.replay:on_game_destroy()
             end
@@ -898,6 +948,11 @@ end
 M.CATCHUP_BUDGET_SEC = CATCHUP_BUDGET_SEC
 M.CATCHUP_MIN_STEPS = CATCHUP_MIN_STEPS
 M.CATCHUP_MAX_STEPS = CATCHUP_MAX_STEPS
+M.GC_COMBAT_STEPMUL = GC_COMBAT_STEPMUL
+M.enter_combat_gc = enter_combat_gc
+M.restore_combat_gc = restore_combat_gc
+M.set_bisect_window = set_bisect_window
+M.reload_bisect_window = reload_bisect_window
 M.install_catchup_audio_guard = install_catchup_audio_guard
 M._step_mp_update = step_mp_update
 M._run_do_tick_body = run_do_tick_body

@@ -4,6 +4,7 @@
 -- Step 3: 1-line Linux VPS deployment command for 24/7 community servers
 local proto = require("kr_mp.proto")
 local ui = require("kr_mp.ui_assets")
+local modals = require("kr_mp.lobby_draw_modals")
 
 local M = {}
 
@@ -46,33 +47,45 @@ end
 
 local function draw_step1_local_server(ctx, sh, y)
     local lobby, T, cx, cw, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.font_map, ctx.add_btn
-    local c1_h = 104
     local running = (sh and sh.running == true)
     local dl_busy = (sh and sh.dl_busy == true)
     local dl_pct = (sh and sh:get_download_pct()) or 0
     local has_bin = (sh and sh.binary_path ~= nil)
+    local start_diag = (not running and not dl_busy and sh and sh.last_start_diag) or nil
+    local c1_h = start_diag and 112 or 104
     local is_outdated, outdated_msg = false, nil
     if sh and sh.is_binary_outdated then
         is_outdated, outdated_msg = sh:is_binary_outdated(lobby)
     end
     ui.draw_parchment_card(cx, y, cw, c1_h, {
-        top = { 242, 246, 236, 252 }, bot = { 228, 222, 192, 250 },
-        border = is_outdated and { 196, 118, 24, 245 } or (running and { 48, 134, 68, 240 } or T.p1_border), border_w = 1.8, radius = 8,
+        top = start_diag and { 252, 236, 232, 252 } or { 242, 246, 236, 252 },
+        bot = start_diag and { 242, 218, 206, 250 } or { 228, 222, 192, 250 },
+        border = start_diag and { 196, 52, 42, 248 }
+            or (is_outdated and { 196, 118, 24, 245 } or (running and { 48, 134, 68, 240 } or T.p1_border)),
+        border_w = 1.8, radius = 8,
     })
     ui.draw_pill(cx + 10, y + 8, 50, 19, "步骤 1", { 72, 48, 28, 235 }, { 148, 112, 62, 220 }, T.gold_bright, fm.tiny_bold)
     ui.text("一键启动本机公网中继服（零成本 · 端口 17780）", cx + 66, y + 10, T.ink_text, fm.small_bold, cw - 196, "left")
     local b1_txt = dl_busy and (dl_pct .. "%")
-        or (is_outdated and (running and "旧版运行!" or "建议更新")
-            or (running and "运行中 √" or (has_bin and "已就绪" or "需自动下载")))
+        or (start_diag and "秒退异常!"
+            or (is_outdated and (running and "旧版运行!" or "建议更新")
+                or (running and "运行中 √" or (has_bin and "已就绪" or "需自动下载"))))
     local b1_bg = dl_busy and { 126, 86, 36, 225 }
-        or (is_outdated and { 188, 102, 20, 242 }
-            or (running and { 38, 128, 62, 240 } or { 126, 86, 36, 225 }))
-    local b1_bd = is_outdated and { 122, 62, 10, 255 }
-        or (running and { 24, 84, 40, 255 } or { 86, 56, 20, 245 })
+        or (start_diag and { 176, 38, 34, 245 }
+            or (is_outdated and { 188, 102, 20, 242 }
+                or (running and { 38, 128, 62, 240 } or { 126, 86, 36, 225 })))
+    local b1_bd = start_diag and { 112, 22, 18, 255 }
+        or (is_outdated and { 122, 62, 10, 255 }
+            or (running and { 24, 84, 40, 255 } or { 86, 56, 20, 245 }))
     ui.draw_pill(cx + cw - 92, y + 8, 80, 19, b1_txt, b1_bg, b1_bd, { 255, 250, 242, 255 }, fm.tiny_bold)
 
     if dl_busy then
         draw_dl_bar(cx + 12, y + 34, cw - 24, 20, dl_pct, sh.dl_stage, sh.dl_ver, sh.dl_done_bytes, sh.dl_total_bytes, fm)
+    elseif start_diag then
+        ui.text("启动秒退诊断：" .. tostring(start_diag.title or "启动异常"),
+            cx + 12, y + 33, { 172, 34, 28, 255 }, fm.tiny_bold, cw - 24, "left")
+        ui.text("排查建议：" .. tostring(start_diag.hint or "请检查端口占用或安全软件拦截。"),
+            cx + 12, y + 51, T.ink_text, fm.tiny, cw - 24, "left")
     elseif sh and sh.dl_error then
         ui.text("下载异常：" .. tostring(sh.dl_error) .. "（也可直接下载 full-and-server 完整包解压 server 文件夹）",
             cx + 12, y + 34, { 166, 46, 36, 255 }, fm.tiny, cw - 24, "left")
@@ -97,6 +110,17 @@ local function draw_step1_local_server(ctx, sh, y)
     local b1y = y + c1_h - 31
     if dl_busy then
         add_btn("srv_start_local", string.format("正在下载服务端 %d%%...", dl_pct), cx + 12, b1y, 224, 24, "wood", { tiny = true })
+    elseif start_diag then
+        if start_diag.kind == "port_in_use" then
+            add_btn("srv_restart_clean", "清理残留进程并重启 (17780)", cx + 12, b1y, 210, 24, "battle", { tiny = true })
+            add_btn("srv_rescan", "刷新端口状态", cx + 230, b1y, 114, 24, "parchment", { tiny = true })
+        elseif start_diag.kind == "binary_corrupt" or start_diag.kind == "av_blocked" then
+            add_btn("srv_redownload_local", "重下官方服务端 (SHA-256)", cx + 12, b1y, 206, 24, "azure", { tiny = true })
+            add_btn("srv_start_local", "再次尝试启动", cx + 226, b1y, 118, 24, "wood", { tiny = true })
+        else
+            add_btn("srv_start_local", "再次尝试启动 (17780)", cx + 12, b1y, 174, 24, "battle", { tiny = true })
+            add_btn("srv_redownload_local", "重下官方服务端", cx + 194, b1y, 134, 24, "azure", { tiny = true })
+        end
     elseif running then
         if is_outdated then
             add_btn("srv_update_local", "一键更新并重启服务端", cx + 12, b1y, 178, 24, "azure", { tiny = true })
@@ -304,6 +328,19 @@ function H.srv_update_local(lobby)
     if not lobby.server_host then return end
     lobby.server_host:update_and_restart_server(lobby)
 end
+function H.srv_redownload_local(lobby)
+    if not lobby.server_host then return end
+    lobby.server_host:clear_start_diag()
+    lobby.server_host:start_download(true, true)
+end
+function H.srv_restart_clean(lobby)
+    if not lobby.server_host then return end
+    lobby.server_host:stop_local_server()
+    local ok, err = lobby.server_host:start_local_server(lobby)
+    if not ok and lobby.overlay then
+        lobby.overlay:show_toast("重启本机服失败：" .. tostring(err), 4.0)
+    end
+end
 function H.srv_stop_local(lobby)
     if lobby.server_host then
         lobby.server_host:stop_local_server()
@@ -375,6 +412,12 @@ function H.srv_copy_vps_cmd(lobby)
     local cmd = (lobby.server_host and lobby.server_host.VPS_DEPLOY_CMD) or ""
     if #cmd > 0 then
         lobby:copy_to_clipboard(cmd, "已复制 Linux 云服务器 1 行开服命令！贴到云主机终端回车即可永久部署。")
+    end
+end
+
+if type(modals) == "table" and type(modals.BTN_HANDLERS) == "table" then
+    for k, fn in pairs(modals.BTN_HANDLERS) do
+        if H[k] == nil then H[k] = fn end
     end
 end
 

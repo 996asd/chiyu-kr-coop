@@ -8,6 +8,8 @@ local rshift = bit.rshift
 local tobit = bit.tobit
 local math_floor = math.floor
 local str_byte = string.byte
+local det_math = require("kr_mp.det_math")
+local stable_sort = det_math.stable_sort
 
 local state_hash = {}
 
@@ -74,6 +76,21 @@ end
 
 local tmp_ids = {}
 local tmp_ents = {}
+local tmp_diag_ids = {}
+local tmp_diag_ents = {}
+
+local function hash_sub_extra(h_sub, health, e)
+    if health then
+        h_sub = fnv_int(h_sub, q100(health.armor))
+        h_sub = fnv_int(h_sub, q100(health.magic_armor))
+    end
+    local mot = e.motion
+    local dest = mot and mot.dest
+    if dest then
+        h_sub = fnv_int(fnv_int(h_sub, q100(dest.x)), q100(dest.y))
+    end
+    return h_sub
+end
 
 function state_hash.compute(store, prng, coop)
     local h = FNV_OFFSET
@@ -92,6 +109,7 @@ function state_hash.compute(store, prng, coop)
 
     local sim_ent_count = 0
     local n = 0
+    local dn = 0
     local entities = store.entities
     local h_ids = get_fast_entity_ids(store)
     if h_ids then
@@ -109,12 +127,18 @@ function state_hash.compute(store, prng, coop)
                     n = n + 1
                     tmp_ids[n] = id
                     tmp_ents[n] = e
+                elseif e.aura or e.spawner then
+                    dn = dn + 1
+                    tmp_diag_ids[dn] = id
+                    tmp_diag_ents[dn] = e
                 end
             end
         end
     else
         local prev_id = -1
         local need_sort = false
+        local prev_did = -1
+        local need_diag_sort = false
         for id, e in pairs(entities) do
             if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
                 local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
@@ -128,6 +152,11 @@ function state_hash.compute(store, prng, coop)
                     prev_id = id
                     n = n + 1
                     tmp_ids[n] = id
+                elseif e.aura or e.spawner then
+                    if id < prev_did then need_diag_sort = true end
+                    prev_did = id
+                    dn = dn + 1
+                    tmp_diag_ids[dn] = id
                 end
             end
         end
@@ -135,10 +164,19 @@ function state_hash.compute(store, prng, coop)
             tmp_ids[i] = nil
         end
         if need_sort then
-            table.sort(tmp_ids)
+            stable_sort(tmp_ids)
         end
         for i = 1, n do
             tmp_ents[i] = entities[tmp_ids[i]]
+        end
+        for i = dn + 1, #tmp_diag_ids do
+            tmp_diag_ids[i] = nil
+        end
+        if need_diag_sort then
+            stable_sort(tmp_diag_ids)
+        end
+        for i = 1, dn do
+            tmp_diag_ents[i] = entities[tmp_diag_ids[i]]
         end
     end
 
@@ -230,6 +268,7 @@ function state_hash.compute(store, prng, coop)
             if px_q then h_hero = fnv_int(fnv_int(h_hero, px_q), py_q) end
             if hp_q then h_hero = fnv_u8(fnv_int(h_hero, hp_q), dead_b) end
             h_hero = fnv_int(fnv_int(h_hero, hr.xp or 0), hr.level or 0)
+            h_hero = hash_sub_extra(h_hero, health, e)
         elseif tw then
             h_tower = fnv_int(h_tower, id)
             h_tower = fnv_str(h_tower, tpl)
@@ -242,11 +281,13 @@ function state_hash.compute(store, prng, coop)
             if px_q then h_enemy = fnv_int(fnv_int(h_enemy, px_q), py_q) end
             if hp_q then h_enemy = fnv_u8(fnv_int(h_enemy, hp_q), dead_b) end
             if np then h_enemy = fnv_int(fnv_int(fnv_int(h_enemy, np.pi or 0), np.spi or 0), np.ni or 0) end
+            h_enemy = hash_sub_extra(h_enemy, health, e)
         elseif e.soldier then
             h_ally = fnv_int(h_ally, id)
             h_ally = fnv_str(h_ally, tpl)
             if px_q then h_ally = fnv_int(fnv_int(h_ally, px_q), py_q) end
             if hp_q then h_ally = fnv_u8(fnv_int(h_ally, hp_q), dead_b) end
+            h_ally = hash_sub_extra(h_ally, health, e)
         else
             h_proj = fnv_int(h_proj, id)
             h_proj = fnv_str(h_proj, tpl)
@@ -254,6 +295,40 @@ function state_hash.compute(store, prng, coop)
             if hp_q then h_proj = fnv_u8(fnv_int(h_proj, hp_q), dead_b) end
             local tid = (e.bullet and e.bullet.target_id) or (e.modifier and e.modifier.target_id)
             if type(tid) == "number" then h_proj = fnv_int(h_proj, tid) end
+            h_proj = hash_sub_extra(h_proj, health, e)
+        end
+    end
+
+    -- Diagnostic-only sub extensions (NEVER touch main snap.hash): pure aura, spawner & damage_queue
+    for i = 1, dn do
+        local id = tmp_diag_ids[i]
+        local e = tmp_diag_ents[i]
+        tmp_diag_ents[i] = nil
+        local tag = e.aura and 0xA1 or 0x53
+        h_proj = fnv_int(fnv_u8(h_proj, tag), id)
+        h_proj = fnv_str(h_proj, e.template_name)
+        local pos = e.pos
+        if pos then
+            h_proj = fnv_int(fnv_int(h_proj, q100(pos.x)), q100(pos.y))
+        end
+        if type(e.aura) == "table" and type(e.aura.source_id) == "number" then
+            h_proj = fnv_int(h_proj, e.aura.source_id)
+        end
+        if type(e.spawner) == "table" and type(e.spawner.count) == "number" then
+            h_proj = fnv_int(h_proj, e.spawner.count)
+        end
+    end
+    local dq = store.damage_queue
+    if type(dq) == "table" then
+        local dqn = #dq
+        h_proj = fnv_int(fnv_u8(h_proj, 0xD1), dqn)
+        for i = 1, dqn do
+            local dm = dq[i]
+            if type(dm) == "table" then
+                h_proj = fnv_int(h_proj, type(dm.target_id) == "number" and dm.target_id or 0)
+                h_proj = fnv_int(h_proj, q100(dm.value))
+                h_proj = fnv_int(h_proj, type(dm.damage_type) == "number" and dm.damage_type or 0)
+            end
         end
     end
 

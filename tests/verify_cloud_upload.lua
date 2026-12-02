@@ -398,12 +398,12 @@ do
     check(server_host.resolve_remote_server_version({ version = "2.5.12" }) == "2.5.12",
         "resolve_remote_server_version falls back to version when server_version absent")
 
-    -- Simulate client bump to 2.5.14 with unchanged server binary SHA -> MUST NOT flag local 2.5.13 server outdated
+    -- Simulate client bump to 2.6.1 with unchanged server binary SHA -> MUST NOT flag local 2.6.0 server outdated
     local old_sha, old_sz, old_rv, old_sv = updater.server_win_sha256, updater.server_win_size, updater.server_remote_ver, updater.server_version
     local base_sv = server_host.BUILTIN_SERVER_VERSION
     updater.server_win_sha256 = server_host.BUILTIN_WIN_SHA256
     updater.server_win_size = server_host.BUILTIN_WIN_SIZE
-    updater.server_remote_ver = "2.5.14"
+    updater.server_remote_ver = "2.6.1"
     updater.server_version = base_sv
     server_host.running = true
     server_host.binary_path = nil
@@ -412,9 +412,9 @@ do
         server_ver = base_sv,
         server_input = "127.0.0.1:17780",
     })
-    check(outdated == false, "Local current server is NOT falsely flagged outdated when client bumps to 2.5.14")
+    check(outdated == false, "Local current server is NOT falsely flagged outdated when client bumps to 2.6.1")
 
-    -- Even if legacy updater didn't populate updater.server_version (only server_remote_ver="2.5.14") with same SHA
+    -- Even if legacy updater didn't populate updater.server_version (only server_remote_ver="2.6.1") with same SHA
     updater.server_version = nil
     local outdated2 = server_host:is_binary_outdated({
         server_connected = true,
@@ -433,8 +433,8 @@ do
 
     -- Verify updater:update() populates updater.server_version from version.json
     local mock_body = proto.encode({
-        version = "2.5.15",
-        server_version = "2.5.13",
+        version = "2.6.2",
+        server_version = "2.6.0",
         protocol = proto.PROTOCOL_VER,
         server_win_sha256 = string.rep("A", 64),
         server_win_size = 7100000,
@@ -449,7 +449,7 @@ do
         end,
     }
     updater:update()
-    check(updater.server_version == "2.5.13" and updater.server_remote_ver == "2.5.15",
+    check(updater.server_version == "2.6.0" and updater.server_remote_ver == "2.6.2",
         "updater:update() parses version.json.server_version into updater.server_version")
 
     updater.server_win_sha256, updater.server_win_size, updater.server_remote_ver, updater.server_version = old_sha, old_sz, old_rv, old_sv

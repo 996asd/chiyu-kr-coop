@@ -21,51 +21,52 @@ func (h *Hub) HandleMessage(c *Client, msg *IncomingMsg) {
 		return
 	}
 
+	var out outbox
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	switch msg.Type {
 	case "HELLO":
-		h.onHelloLocked(c, msg)
+		h.onHelloLocked(c, msg, &out)
 	case "LIST_ROOMS":
-		c.Send(map[string]any{"t": "ROOM_LIST", "rooms": h.buildRoomListLocked()})
+		out.send(c, map[string]any{"t": "ROOM_LIST", "rooms": h.buildRoomListLocked()})
 	case "CREATE_ROOM":
-		h.onCreateRoomLocked(c, msg)
+		h.onCreateRoomLocked(c, msg, &out)
 	case "JOIN_ROOM":
-		h.onJoinRoomLocked(c, msg)
+		h.onJoinRoomLocked(c, msg, &out)
 	case "LEAVE_ROOM":
-		h.handleDisconnectLocked(c, true)
+		h.handleDisconnectLocked(c, true, &out)
 	case "UPDATE_ROOM":
-		h.onUpdateRoomLocked(c, msg)
+		h.onUpdateRoomLocked(c, msg, &out)
 	case "SET_GUEST":
-		h.onSetGuestLocked(c, msg)
+		h.onSetGuestLocked(c, msg, &out)
 	case "START_MATCH":
-		h.onStartMatchLocked(c, msg)
+		h.onStartMatchLocked(c, msg, &out)
 	case "LOAD_DONE":
-		h.onLoadDoneLocked(c, msg)
+		h.onLoadDoneLocked(c, msg, &out)
 	case "TURN":
-		h.onTurnLocked(c, msg)
+		h.onTurnLocked(c, msg, &out)
 	case "SYNC_RESUME":
-		h.onSyncResumeLocked(c, msg)
+		h.onSyncResumeLocked(c, msg, &out)
 	case "SYNC_SPEED":
-		h.onSyncSpeedLocked(c, msg)
+		h.onSyncSpeedLocked(c, msg, &out)
 	case "RECONNECT":
-		h.onReconnectLocked(c, msg)
+		h.onReconnectLocked(c, msg, &out)
 	case "RECONNECT_DONE":
-		h.onReconnectDoneLocked(c, msg)
+		h.onReconnectDoneLocked(c, msg, &out)
 	case "VOICE":
-		h.onVoiceLocked(c, msg)
+		h.onVoiceLocked(c, msg, &out)
 	case "CHAT":
-		h.onChatLocked(c, msg)
+		h.onChatLocked(c, msg, &out)
 	case "DESYNC_DIAG":
-		h.onDesyncDiagLocked(c, msg)
+		h.onDesyncDiagLocked(c, msg, &out)
 	case "RETURN_LOBBY":
-		h.onReturnLobbyLocked(c, msg)
+		h.onReturnLobbyLocked(c, msg, &out)
 	case "MATCH_FLOW":
-		h.onMatchFlowLocked(c, msg)
+		h.onMatchFlowLocked(c, msg, &out)
 	default:
-		c.Send(map[string]any{"t": "ERROR", "msg": "Unknown message type: " + msg.Type})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Unknown message type: " + msg.Type})
 	}
+	h.mu.Unlock()
+	out.flush()
 }
 
 func (h *Hub) handleBugReport(c *Client, msg *IncomingMsg) {
@@ -98,7 +99,7 @@ func (h *Hub) handleBugReport(c *Client, msg *IncomingMsg) {
 	})
 }
 
-func (h *Hub) onReturnLobbyLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onReturnLobbyLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode == "" || c.pid < 1 || c.pid > 2 {
 		return
 	}
@@ -138,7 +139,7 @@ func (h *Hub) onReturnLobbyLocked(c *Client, msg *IncomingMsg) {
 				otherConn = p1Conn
 				otherReady = p1Conn
 			}
-			r.Seats[pid].Client.Send(map[string]any{
+			out.send(r.Seats[pid].Client, map[string]any{
 				"t":              "RETURN_LOBBY",
 				"pid":            c.pid,
 				"room":           r.RoomJSON,
@@ -150,15 +151,15 @@ func (h *Hub) onReturnLobbyLocked(c *Client, msg *IncomingMsg) {
 }
 
 
-func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if msg.Proto != ProtocolVer {
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":   "ERROR",
 			"msg": fmt.Sprintf("Protocol mismatch! Server=%d Client=%d. Please update KR-MP MOD.", ProtocolVer, msg.Proto),
 		})
 		return
 	}
-	c.helloDone = true
+	c.helloDone.Store(true)
 	c.modVer = msg.ModVer
 	c.flVer = msg.FLVer
 	c.scriptHash = msg.ScriptHash
@@ -171,7 +172,7 @@ func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg) {
 		c.name = fmt.Sprintf("Player-%d", c.id)
 	}
 
-	c.Send(map[string]any{
+	out.send(c, map[string]any{
 		"t":                  "SERVER_HELLO",
 		"server_ver":         ServerVersion,
 		"proto":              ProtocolVer,
@@ -215,17 +216,17 @@ func parseRoomMeta(raw json.RawMessage) RoomMeta {
 	return meta
 }
 
-func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	now := time.Now()
 	if !c.lastCreateRoom.IsZero() && now.Sub(c.lastCreateRoom) < 2*time.Second {
-		c.Send(map[string]any{"t": "ERROR", "msg": "创建房间过于频繁，请 2 秒后再试。"})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "创建房间过于频繁，请 2 秒后再试。"})
 		return
 	}
 	if c.roomCode != "" {
-		h.handleDisconnectLocked(c, true)
+		h.handleDisconnectLocked(c, true, out)
 	}
 	if len(h.rooms) >= h.maxRooms {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Server room limit reached; try again shortly."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Server room limit reached; try again shortly."})
 		return
 	}
 	if c.remoteIP != "" && !isLoopbackIP(c.remoteIP) {
@@ -236,7 +237,7 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg) {
 			}
 		}
 		if ipRooms >= h.maxRoomsPerIP {
-			c.Send(map[string]any{"t": "ERROR", "msg": "同一 IP 创建房间数量已达上限，请先关闭旧房间。"})
+			out.send(c, map[string]any{"t": "ERROR", "msg": "同一 IP 创建房间数量已达上限，请先关闭旧房间。"})
 			return
 		}
 	}
@@ -274,7 +275,7 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg) {
 	}
 
 	if len(msg.Room) > maxRoomJSONBytes {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Room config exceeds 64 KB limit."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Room config exceeds 64 KB limit."})
 		return
 	}
 
@@ -320,14 +321,14 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg) {
 		Ready:     true,
 	}
 
-	h.rooms[code] = r
+	h.addRoomLocked(r)
 	c.roomCode = code
 	c.pid = 1
 
 	log.Printf("[ROOM %s] Created by %s (public=%v pw=%v FL=%s hash=%s)",
 		code, hostName, public, r.Password != "", r.FLVer, r.ScriptHash)
 
-	c.Send(map[string]any{
+	out.send(c, map[string]any{
 		"t":         "ROOM_CREATED",
 		"code":      code,
 		"pid":       1,
@@ -339,27 +340,69 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg) {
 	})
 }
 
-func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if c.roomCode != "" {
-		h.handleDisconnectLocked(c, true)
+		h.handleDisconnectLocked(c, true, out)
 	}
 	code := strings.ToUpper(strings.TrimSpace(msg.Code))
 	r, ok := h.rooms[code]
 	if !ok {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Room not found: " + code})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Room not found: " + code})
 		return
 	}
 	if r.Status != "lobby" {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Match already in progress! Use RECONNECT if you dropped."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Match already in progress! Use RECONNECT if you dropped."})
 		return
 	}
 	if r.Seats[2] != nil && r.Seats[2].Connected {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Room is full (2/2)!"})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Room is full (2/2)!"})
 		return
 	}
-	if r.Password != "" && msg.Password != r.Password {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Incorrect room password!"})
-		return
+	if r.Password != "" {
+		now := time.Now()
+		pwKey := c.remoteIP
+		if pwKey == "" {
+			pwKey = fmt.Sprintf("cid:%d", c.id)
+		}
+		if rec, exists := h.pwFails[pwKey]; exists && now.Before(rec.lockedUntil) {
+			remain := int(math.Ceil(rec.lockedUntil.Sub(now).Seconds()))
+			if remain < 1 {
+				remain = 1
+			}
+			h.metricPwLockRejects.Add(1)
+			out.send(c, map[string]any{
+				"t":   "ERROR",
+				"msg": fmt.Sprintf("密码错误次数过多，请 %d 秒后再试。", remain),
+			})
+			return
+		}
+		if msg.Password != r.Password {
+			rec := h.pwFails[pwKey]
+			if rec == nil || (!rec.lockedUntil.IsZero() && !now.Before(rec.lockedUntil)) {
+				rec = &pwFailRecord{}
+				h.pwFails[pwKey] = rec
+			}
+			rec.fails++
+			rec.lastAttempt = now
+			if rec.fails >= pwMaxFailures {
+				lockDur := h.getPwLockDuration()
+				rec.lockedUntil = now.Add(lockDur)
+				h.metricPwLockRejects.Add(1)
+				lockSec := int(math.Ceil(lockDur.Seconds()))
+				if lockSec < 1 {
+					lockSec = 1
+				}
+				log.Printf("[LIMIT] Private room password brute-force lock for %s (%d fails -> %v)", pwKey, rec.fails, lockDur)
+				out.send(c, map[string]any{
+					"t":   "ERROR",
+					"msg": fmt.Sprintf("连续输错 %d 次密码，已锁定 %d 秒后再试。", pwMaxFailures, lockSec),
+				})
+				return
+			}
+			out.send(c, map[string]any{"t": "ERROR", "msg": "Incorrect room password!"})
+			return
+		}
+		delete(h.pwFails, pwKey)
 	}
 
 	// Enforce version & core script hash integrity check before allowing join
@@ -381,28 +424,28 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg) {
 	}
 
 	if r.FLVer != "" && flVer != "" && r.FLVer != flVer {
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":   "ERROR",
 			"msg": fmt.Sprintf("FL version mismatch! Room=%s Yours=%s", r.FLVer, flVer),
 		})
 		return
 	}
 	if r.ModVer != "" && modVer != "" && r.ModVer != modVer {
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":   "ERROR",
 			"msg": fmt.Sprintf("MOD version mismatch! Room=%s Yours=%s", r.ModVer, modVer),
 		})
 		return
 	}
 	if r.ScriptHash != "" && scriptHash != "" && r.ScriptHash != scriptHash {
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":   "ERROR",
 			"msg": fmt.Sprintf("FL core script hash mismatch! Room=%s Yours=%s (files differ!)", r.ScriptHash, scriptHash),
 		})
 		return
 	}
 	if tickLen > 0 && math.Abs(tickLen-r.TickLen) > 1e-4 {
-		c.Send(map[string]any{
+		out.send(c, map[string]any{
 			"t":   "ERROR",
 			"msg": "FPS/TICK_LENGTH mismatch! Launch both clients at 60 FPS.",
 		})
@@ -438,7 +481,7 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg) {
 
 	log.Printf("[ROOM %s] %s joined as P2", code, guestName)
 
-	c.Send(map[string]any{
+	out.send(c, map[string]any{
 		"t":              "ROOM_JOINED",
 		"code":           code,
 		"pid":            2,
@@ -450,7 +493,7 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg) {
 		"peer_ready":     true,
 	})
 	if r.Seats[1] != nil && r.Seats[1].Client != nil {
-		r.Seats[1].Client.Send(map[string]any{
+		out.send(r.Seats[1].Client, map[string]any{
 			"t":          "PEER_JOINED",
 			"pid":        2,
 			"name":       guestName,
@@ -460,7 +503,7 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg) {
 	}
 }
 
-func (h *Hub) broadcastRoomStateLocked(r *Room) {
+func (h *Hub) broadcastRoomStateLocked(r *Room, out *outbox) {
 	p1Conn := r.Seats[1] != nil && r.Seats[1].Connected
 	p2Conn := r.Seats[2] != nil && r.Seats[2].Connected
 	p2Ready := p2Conn && r.Seats[2].Ready
@@ -480,28 +523,28 @@ func (h *Hub) broadcastRoomStateLocked(r *Room) {
 				otherConn = p1Conn
 				otherReady = p1Conn
 			}
-			r.Seats[pid].Client.Send(map[string]any{
-				"t":              "ROOM_STATE",
-				"code":           r.Code,
-				"room":           r.RoomJSON,
-				"peer_connected": otherConn,
-				"peer_ready":     otherReady,
-				"host_connected": p1Conn,
+			out.send(r.Seats[pid].Client, map[string]any{
+				"t":               "ROOM_STATE",
+				"code":            r.Code,
+				"room":            r.RoomJSON,
+				"peer_connected":  otherConn,
+				"peer_ready":      otherReady,
+				"host_connected":  p1Conn,
 				"guest_connected": p2Conn,
-				"host_name":      hostName,
-				"guest_name":     guestName,
+				"host_name":       hostName,
+				"guest_name":      guestName,
 			})
 		}
 	}
 }
 
-func (h *Hub) onUpdateRoomLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onUpdateRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid != 1 || r.Status != "lobby" {
 		return
 	}
 	if len(msg.Room) > maxRoomJSONBytes {
-		c.Send(map[string]any{"t": "ERROR", "msg": "Room config exceeds 64 KB limit."})
+		out.send(c, map[string]any{"t": "ERROR", "msg": "Room config exceeds 64 KB limit."})
 		return
 	}
 	if len(msg.Room) > 0 {
@@ -511,7 +554,7 @@ func (h *Hub) onUpdateRoomLocked(c *Client, msg *IncomingMsg) {
 			r.Name = r.Meta.Name
 		}
 		r.UpdatedAt = time.Now()
-		h.broadcastRoomStateLocked(r)
+		h.broadcastRoomStateLocked(r, out)
 	}
 }
 
@@ -612,7 +655,7 @@ func applyGuestRoomPatch(roomMap map[string]any, patchRaw json.RawMessage, heroS
 	return changed
 }
 
-func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
+func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r, ok := h.rooms[c.roomCode]
 	if !ok || c.pid != 2 || r.Status != "lobby" || r.Seats[2] == nil {
 		return
@@ -675,6 +718,6 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 		}
 	}
 	r.UpdatedAt = time.Now()
-	h.broadcastRoomStateLocked(r)
+	h.broadcastRoomStateLocked(r, out)
 }
 

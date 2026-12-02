@@ -3,8 +3,70 @@
 -- idle/replay bar, and contextual lobby/HUD toast notifications.
 local proto = require("kr_mp.proto")
 local ui = require("kr_mp.ui_assets")
+local voice = require("kr_mp.voice")
 
 local M = {}
+local WRAPPED_ON_ACTION = setmetatable({}, { __mode = "k" })
+
+local function trunc_label(s, max_bytes)
+    local clean = tostring(s or "")
+    if #clean == 0 then return "系统默认" end
+    if ui and type(ui.utf8_trunc_head) == "function" then
+        return ui.utf8_trunc_head(clean, max_bytes or 16, "..")
+    end
+    return (#clean > (max_bytes or 16)) and (clean:sub(1, (max_bytes or 16) - 2) .. "..") or clean
+end
+
+local function status_colors(sev)
+    if sev == "error" then return { 176, 42, 36, 240 }, { 255, 224, 218, 255 } end
+    if sev == "warn" then return { 178, 114, 24, 240 }, { 255, 242, 206, 255 } end
+    if sev == "ok" then return { 38, 128, 62, 235 }, { 226, 255, 232, 255 } end
+    return { 46, 98, 152, 235 }, { 232, 246, 255, 255 }
+end
+
+function M.handle_voice_popover_action(overlay_obj, action_id, arg)
+    if not voice then return false end
+    local toast = nil
+    if action_id == "mp_voice_in_dev" then
+        local _, lbl = voice:cycle_input_device()
+        toast = "麦克风已切至：" .. tostring(lbl or "系统默认")
+    elseif action_id == "mp_voice_out_dev" then
+        local _, lbl = voice:cycle_output_device()
+        toast = "扬声器已切至：" .. tostring(lbl or "系统默认")
+    elseif action_id == "mp_voice_redetect" then
+        local devs = voice:redetect_devices()
+        toast = string.format("已重检音频设备（麦:%d / 扬声器:%d）",
+            tonumber(devs and devs.in_count) or 0, tonumber(devs and devs.out_count) or 0)
+    elseif action_id == "mp_voice_echo_toggle" then
+        local on = voice:toggle_echo_suppress()
+        toast = on and "已开启外放防回声压制" or "已关闭外放防回声（戴耳机可更自由插话）"
+    elseif action_id == "mp_voice_vad_set" then
+        if tonumber(arg) then
+            local th = voice:set_vad_threshold(tonumber(arg))
+            toast = string.format("自由麦触发门限已设为 %.0f%%", th * 500)
+        end
+    else
+        return false
+    end
+    if toast and overlay_obj and overlay_obj.show_toast then
+        overlay_obj:show_toast(toast, 2.4)
+    end
+    return true
+end
+
+local function ensure_voice_action_hook(overlay_obj)
+    if type(overlay_obj) ~= "table" or type(overlay_obj.on_action) ~= "function" then return end
+    if WRAPPED_ON_ACTION[overlay_obj.on_action] then return end
+    local orig = overlay_obj.on_action
+    local wrapped = function(action_id, arg)
+        if M.handle_voice_popover_action(overlay_obj, action_id, arg) then
+            return
+        end
+        return orig(action_id, arg)
+    end
+    WRAPPED_ON_ACTION[wrapped] = true
+    overlay_obj.on_action = wrapped
+end
 
 local MODE_LABELS = {
     IDLE = "单机待机",
@@ -65,7 +127,8 @@ function M.draw_collapsed_badge(self, G, T, font_map, s, vsw, vsh, mx, my)
 end
 
 function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_btn_cx, ptt_btn_offset_y, is_mob, add_btn)
-    local pw_v, ph_v = 286, 152
+    ensure_voice_action_hook(self)
+    local pw_v, ph_v = 304, 212
     local px_v = math.floor((voice_btn_cx or (x + w * 0.6)) - pw_v * 0.5)
     px_v = math.max(8, math.min(vsw - pw_v - 8, px_v))
     local py_v = y + h + 6 + ptt_btn_offset_y
@@ -81,18 +144,48 @@ function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_bt
     G.setLineWidth(2.0)
     G.rectangle("line", px_v, py_v, pw_v, ph_v, 9, 9)
 
+    local v_mode = s.mp_voice_mode or (voice and voice.mode) or "ptt"
+    local vad_base_pos, vad_eff_pos = 0.09, 0.09
+    if tonumber(s.mp_voice_vad_threshold) then
+        vad_base_pos = math.max(0.02, math.min(0.98, tonumber(s.mp_voice_vad_threshold) * 5.0))
+        vad_eff_pos = vad_base_pos
+    elseif voice and voice.get_vad_meter_pos then
+        vad_base_pos, vad_eff_pos = voice:get_vad_meter_pos()
+    end
+
     ui.print_shadow("语音调音台", px_v + 12, py_v + 7, T.gold_bright, nil, nil, nil, font_map.small_bold)
-    local loc_lvl = math.max(0, math.min(1, tonumber(s.mp_voice_local_lvl) or 0))
-    local mtr_x, mtr_y, mtr_w, mtr_h = px_v + 92, py_v + 11, 96, 8
+    local loc_lvl = math.max(0, math.min(1, tonumber(s.mp_voice_local_lvl) or (voice and voice.local_level) or 0))
+    local mtr_x, mtr_y, mtr_w, mtr_h = px_v + 92, py_v + 11, 146, 9
     G.setColor(20, 11, 5, 225)
     G.rectangle("fill", mtr_x, mtr_y, mtr_w, mtr_h, 4, 4)
-    if loc_lvl > 0.02 then
-        G.setColor(94, 232, 142, 230)
+    if loc_lvl > 0.015 then
+        local over_vad = (v_mode ~= "vad") or (loc_lvl >= vad_base_pos)
+        if over_vad then G.setColor(94, 242, 146, 242) else G.setColor(64, 162, 112, 212) end
         G.rectangle("fill", mtr_x + 1, mtr_y + 1, math.max(2, math.floor((mtr_w - 2) * loc_lvl)), mtr_h - 2, 3, 3)
     end
     G.setColor(148, 104, 48, 175)
     G.setLineWidth(1)
     G.rectangle("line", mtr_x, mtr_y, mtr_w, mtr_h, 4, 4)
+    -- Free-mic VAD threshold vertical tick line on the live green meter
+    local vad_x = mtr_x + 1 + math.floor((mtr_w - 2) * vad_base_pos)
+    if v_mode == "vad" then
+        G.setColor(255, 224, 92, 255)
+        G.setLineWidth(2.0)
+        G.line(vad_x, mtr_y - 2, vad_x, mtr_y + mtr_h + 2)
+        if (vad_eff_pos - vad_base_pos) >= 0.02 then
+            local ex = mtr_x + 1 + math.floor((mtr_w - 2) * vad_eff_pos)
+            G.setColor(255, 164, 78, 210)
+            G.setLineWidth(1.3)
+            G.line(ex, mtr_y - 1, ex, mtr_y + mtr_h + 1)
+        end
+        add_btn("mp_voice_vad_set", "", mtr_x, mtr_y - 4, mtr_w, mtr_h + 8, "slider_hit", {
+            slider_min = 0.0, slider_max = 0.20, no_draw = true,
+        })
+    else
+        G.setColor(232, 192, 108, 130)
+        G.setLineWidth(1.2)
+        G.line(vad_x, mtr_y, vad_x, mtr_y + mtr_h)
+    end
     add_btn("mp_voice_panel_close", "×", px_v + pw_v - 28, py_v + 5, 20, 20, "crimson", { tiny = true, radius = 5 })
 
     local function draw_vol_row(ry, label, val, vmin, vmax, muted_flag, id_down, id_set, id_up, fill_top, fill_bot, extra_w)
@@ -122,7 +215,7 @@ function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_bt
         return bar_x + bar_w + 30
     end
 
-    draw_vol_row(py_v + 33, "我的麦", tonumber(s.mp_voice_mic_gain) or 1.0, 0.4, 2.0, s.mp_voice_mode == "mute",
+    draw_vol_row(py_v + 33, "我的麦", tonumber(s.mp_voice_mic_gain) or 1.0, 0.4, 2.0, v_mode == "mute",
         "mp_voice_mic_down", "mp_voice_mic_set", "mp_voice_mic_up", T.emerald_top, T.emerald_bot, 0)
     local peer_m = (s.mp_voice_peer_muted == true)
     local mute_x = draw_vol_row(py_v + 61, "队友音", tonumber(s.mp_voice_peer_vol) or 1.0, 0.0, 1.8, peer_m,
@@ -131,7 +224,7 @@ function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_bt
     add_btn("mp_voice_peer_mute", peer_m and "恢复" or "静音", mute_x, py_v + 61, 40, 22,
         peer_m and "crimson" or "wood", { tiny = true, radius = 5 })
 
-    local v_mode, mx0, mw0 = s.mp_voice_mode or "ptt", px_v + 60, 68
+    local mx0, mw0 = px_v + 60, 74
     ui.print_shadow("收音", px_v + 12, py_v + 94, { 244, 224, 186, 255 }, nil, nil, nil, font_map.tiny_bold)
     local m_items = { { "ptt", is_mob and "按住讲" or "按V麦" }, { "vad", "自由麦" }, { "mute", "闭麦" } }
     for i, mi in ipairs(m_items) do
@@ -144,6 +237,39 @@ function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_bt
     for i, si in ipairs(s_items) do
         add_btn("mp_voice_style_set", si[2], mx0 + (i - 1) * (mw0 + 5), py_v + 119, mw0, 23,
             (v_ind == si[1]) and "azure" or "wood", { tiny = true, arg = si[1], radius = 5 })
+    end
+
+    -- Status diagnostics strip + Redetect button
+    local st_d = type(s.mp_voice_status) == "table" and s.mp_voice_status
+        or (voice and voice.get_status_detail and voice:get_status_detail())
+        or { code = "ok", label = "正常", hint = "音频设备就绪", severity = "ok" }
+    local st_bg, st_fg = status_colors(st_d.severity)
+    local ry_st = py_v + 148
+    ui.draw_pill(px_v + 12, ry_st + 1, 76, 20, tostring(st_d.label or "正常"), st_bg, T.ink_dark, st_fg, font_map.tiny_bold)
+    local hint_txt = (st_d.severity == "ok" and v_mode == "vad")
+        and "点绿条可调黄线门限"
+        or trunc_label(st_d.hint or "", 28)
+    ui.print_shadow(hint_txt, px_v + 92, ry_st + 4,
+        (st_d.severity == "error") and { 255, 194, 184, 255 } or { 236, 218, 184, 235 },
+        pw_v - 152, "left", nil, font_map.tiny)
+    add_btn("mp_voice_redetect", "重检", px_v + pw_v - 54, ry_st, 42, 22,
+        (st_d.severity == "error" or st_d.severity == "warn") and "battle" or "wood", { tiny = true, radius = 5 })
+
+    -- Audio device quick-switch row (Mic / Speaker / Echo suppression)
+    local devs = (voice and voice.get_devices) and voice:get_devices() or nil
+    local in_lbl = trunc_label((devs and devs.selected_in ~= "" and devs.selected_in) or "默认", 10)
+    local out_lbl = trunc_label((devs and devs.selected_out ~= "" and devs.selected_out) or "默认", 10)
+    local echo_on = (voice == nil) or (voice.echo_suppress ~= false)
+    local ry_dev = py_v + 178
+    if is_mob then
+        add_btn("mp_voice_in_dev", "切麦:" .. in_lbl, px_v + 12, ry_dev, 134, 23, "wood", { tiny = true, radius = 5 })
+        add_btn("mp_voice_echo_toggle", echo_on and "外放防回声:开" or "外放防回声:关",
+            px_v + 152, ry_dev, pw_v - 164, 23, echo_on and "azure" or "wood", { tiny = true, radius = 5 })
+    else
+        add_btn("mp_voice_in_dev", "麦:" .. in_lbl, px_v + 12, ry_dev, 112, 23, "wood", { tiny = true, radius = 5 })
+        add_btn("mp_voice_out_dev", "音:" .. out_lbl, px_v + 129, ry_dev, 108, 23, "wood", { tiny = true, radius = 5 })
+        add_btn("mp_voice_echo_toggle", echo_on and "防回声" or "原声", px_v + 242, ry_dev, 50, 23,
+            echo_on and "azure" or "wood", { tiny = true, radius = 5 })
     end
 end
 

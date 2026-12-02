@@ -4,10 +4,100 @@ local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
 local autotest = require("kr_mp.autotest")
+local fonts = require("kr_mp.fonts")
 local ui = require("kr_mp.ui_sprites")
 local win_util = require("kr_mp.win_util")
 
-local M = {}
+local M = {
+    data = {
+        voice_in_dev = "",
+        voice_out_dev = "",
+        font_theme = "official",
+        seal_style = "callig",
+    },
+    _last_lobby = nil,
+    _synced_voice_in_dev = "",
+    _synced_voice_out_dev = "",
+}
+
+local function sanitize_dev_name(v)
+    if type(v) ~= "string" then return "" end
+    return (v:gsub("[%z\1-\31]", ""):gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 160)
+end
+
+local function apply_voice_device(voice, is_input, dev_name)
+    if type(voice) ~= "table" then return end
+    if is_input then
+        if type(voice.set_in_dev) == "function" then
+            pcall(voice.set_in_dev, voice, dev_name)
+        elseif type(voice.set_input_device) == "function" then
+            pcall(voice.set_input_device, voice, dev_name)
+        end
+        voice.voice_in_dev = dev_name
+    else
+        if type(voice.set_out_dev) == "function" then
+            pcall(voice.set_out_dev, voice, dev_name)
+        elseif type(voice.set_output_device) == "function" then
+            pcall(voice.set_output_device, voice, dev_name)
+        end
+        voice.voice_out_dev = dev_name
+    end
+end
+
+local function read_voice_device_from_obj(voice, is_input)
+    if type(voice) ~= "table" then return nil end
+    local raw = is_input
+        and (voice.voice_in_dev or voice.in_dev_name or voice.input_device)
+        or (voice.voice_out_dev or voice.out_dev_name or voice.output_device)
+    if type(raw) == "string" then
+        return sanitize_dev_name(raw)
+    end
+    return nil
+end
+
+function M.get_pref(key, default_val)
+    if type(key) ~= "string" then return default_val end
+    local v = M.data and M.data[key]
+    if v ~= nil then return v end
+    if key == "voice_in_dev" or key == "voice_out_dev" then
+        return default_val ~= nil and default_val or ""
+    elseif key == "font_theme" then
+        return (type(fonts.theme) == "string" and fonts.theme) or default_val or "official"
+    elseif key == "seal_style" then
+        return (type(ui.seal_style) == "string" and ui.seal_style) or default_val or "callig"
+    end
+    return default_val
+end
+
+function M.set_pref(key, val, auto_save)
+    if type(key) ~= "string" then return nil end
+    if key == "voice_in_dev" or key == "voice_out_dev" then
+        val = sanitize_dev_name(val)
+    elseif key == "font_theme" then
+        if type(val) == "string" and type(fonts.set_theme) == "function" then
+            local ok, info = pcall(fonts.set_theme, val)
+            if ok and type(info) == "table" and info.id then val = info.id end
+        end
+    elseif key == "seal_style" then
+        if type(val) == "string" and type(ui.set_seal_style) == "function" then
+            local ok, info = pcall(ui.set_seal_style, val)
+            if ok and type(info) == "table" and info.id then val = info.id end
+        end
+    end
+    M.data[key] = val
+    local lb = M._last_lobby
+    if lb and lb.voice then
+        if key == "voice_in_dev" then
+            apply_voice_device(lb.voice, true, val)
+        elseif key == "voice_out_dev" then
+            apply_voice_device(lb.voice, false, val)
+        end
+    end
+    if auto_save == true then
+        M.save()
+    end
+    return val
+end
 
 local function get_prefs_path()
     return proto.path_join(proto.get_writable_dir(), "kr_mp_prefs.json")
@@ -180,6 +270,7 @@ function M.record_recent_addr(lobby, raw_addr)
 end
 
 function M.load_prefs(lobby)
+    if lobby ~= nil then M._last_lobby = lobby end
     if autotest:is_active() or os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA") then
         return
     end
@@ -187,6 +278,30 @@ function M.load_prefs(lobby)
     if not raw or #raw == 0 then return end
     local obj = proto.decode(raw)
     if type(obj) ~= "table" then return end
+
+    local in_dev = sanitize_dev_name(obj.voice_in_dev)
+    local out_dev = sanitize_dev_name(obj.voice_out_dev)
+    M.data.voice_in_dev = in_dev
+    M.data.voice_out_dev = out_dev
+    M._synced_voice_in_dev = in_dev
+    M._synced_voice_out_dev = out_dev
+    if type(obj.font_theme) == "string" and #obj.font_theme > 0 then
+        if type(fonts.set_theme) == "function" then
+            local ok_f, fi = pcall(fonts.set_theme, obj.font_theme)
+            M.data.font_theme = (ok_f and type(fi) == "table" and fi.id) or obj.font_theme
+        else
+            M.data.font_theme = obj.font_theme
+        end
+    end
+    if type(obj.seal_style) == "string" and #obj.seal_style > 0 then
+        if type(ui.set_seal_style) == "function" then
+            local ok_s, si = pcall(ui.set_seal_style, obj.seal_style)
+            M.data.seal_style = (ok_s and type(si) == "table" and si.id) or obj.seal_style
+        else
+            M.data.seal_style = obj.seal_style
+        end
+    end
+    if type(lobby) ~= "table" then return end
 
     if type(obj.sakura_ip_input) == "string" then
         lobby.sakura_ip_input = obj.sakura_ip_input:sub(1, 96)
@@ -215,72 +330,76 @@ function M.load_prefs(lobby)
     end
 
     -- Restore persisted room configuration
-    if obj.input_delay_turns ~= nil then
-        lobby.room.input_delay_turns = lobby.normalize_delay_turns(obj.input_delay_turns)
-    end
-    if tonumber(obj.room_level_idx) then
-        lobby.room.level_idx = math.floor(tonumber(obj.room_level_idx))
-    end
-    if tonumber(obj.room_level_difficulty) then
-        local d = math.floor(tonumber(obj.room_level_difficulty))
-        if d >= 1 and d <= 4 then lobby.room.level_difficulty = d end
-    end
-    if obj.room_econ_mode == "independent" or obj.room_econ_mode == "shared" then
-        lobby.room.econ_mode = obj.room_econ_mode
-    end
-    if obj.room_tower_mode == "owned" or obj.room_tower_mode == "open" then
-        lobby.room.tower_mode = obj.room_tower_mode
-    end
-    if type(obj.room_heroes) == "table" and tonumber(obj.room_heroes[1]) and tonumber(obj.room_heroes[2]) then
-        lobby.room.heroes = {
-            catalog.sanitize_hero_idx(obj.room_heroes[1], catalog.DEFAULT_HERO_1 or 53),
-            catalog.sanitize_hero_idx(obj.room_heroes[2], catalog.DEFAULT_HERO_2 or 54),
-        }
-    end
-    if type(obj.room_towers) == "table" and #obj.room_towers >= 1 then
-        local max_tid = catalog.MAX_TOWER_ID or 59
-        local deck, seen = {}, {}
-        for i = 1, math.min(#obj.room_towers, 12) do
-            local tid = tonumber(obj.room_towers[i])
-            if tid and tid >= 1 and tid <= max_tid and not seen[tid] then
-                seen[tid] = true
-                deck[#deck + 1] = math.floor(tid)
-            end
+    if lobby.room then
+        if obj.input_delay_turns ~= nil and lobby.normalize_delay_turns then
+            lobby.room.input_delay_turns = lobby.normalize_delay_turns(obj.input_delay_turns)
         end
-        if #deck >= 1 then lobby.room.towers = deck end
+        if tonumber(obj.room_level_idx) then
+            lobby.room.level_idx = math.floor(tonumber(obj.room_level_idx))
+        end
+        if tonumber(obj.room_level_difficulty) then
+            local d = math.floor(tonumber(obj.room_level_difficulty))
+            if d >= 1 and d <= 4 then lobby.room.level_difficulty = d end
+        end
+        if obj.room_econ_mode == "independent" or obj.room_econ_mode == "shared" then
+            lobby.room.econ_mode = obj.room_econ_mode
+        end
+        if obj.room_tower_mode == "owned" or obj.room_tower_mode == "open" then
+            lobby.room.tower_mode = obj.room_tower_mode
+        end
+        if type(obj.room_heroes) == "table" and tonumber(obj.room_heroes[1]) and tonumber(obj.room_heroes[2]) then
+            lobby.room.heroes = {
+                catalog.sanitize_hero_idx(obj.room_heroes[1], catalog.DEFAULT_HERO_1 or 53),
+                catalog.sanitize_hero_idx(obj.room_heroes[2], catalog.DEFAULT_HERO_2 or 54),
+            }
+        end
+        if type(obj.room_towers) == "table" and #obj.room_towers >= 1 then
+            local max_tid = catalog.MAX_TOWER_ID or 59
+            local deck, seen = {}, {}
+            for i = 1, math.min(#obj.room_towers, 12) do
+                local tid = tonumber(obj.room_towers[i])
+                if tid and tid >= 1 and tid <= max_tid and not seen[tid] then
+                    seen[tid] = true
+                    deck[#deck + 1] = math.floor(tid)
+                end
+            end
+            if #deck >= 1 then lobby.room.towers = deck end
+        end
+        if type(obj.room_cataclysm) == "string" then
+            lobby.room.cataclysm = loadout.normalize_cataclysm(obj.room_cataclysm)
+        end
+        if type(obj.room_reinforcements) == "table" then
+            lobby.room.reinforcements = {
+                loadout.normalize_reinf(obj.room_reinforcements[1]),
+                loadout.normalize_reinf(obj.room_reinforcements[2]),
+            }
+        end
+        if obj.room_max_tech ~= nil then
+            lobby.room.max_tech = (obj.room_max_tech == true)
+        end
+        if obj.room_auto_next_stage ~= nil then
+            lobby.room.auto_next_stage = (obj.room_auto_next_stage == true)
+        end
+        if type(obj.room_tower_era) == "string" then
+            lobby.room.tower_era = loadout.normalize_tower_era(obj.room_tower_era)
+        end
+        if type(obj.room_hero_skills) == "table" then
+            lobby.room.hero_skills = obj.room_hero_skills
+        end
+        if lobby.ensure_room_defaults then lobby.ensure_room_defaults(lobby.room) end
     end
-    if type(obj.room_cataclysm) == "string" then
-        lobby.room.cataclysm = loadout.normalize_cataclysm(obj.room_cataclysm)
-    end
-    if type(obj.room_reinforcements) == "table" then
-        lobby.room.reinforcements = {
-            loadout.normalize_reinf(obj.room_reinforcements[1]),
-            loadout.normalize_reinf(obj.room_reinforcements[2]),
-        }
-    end
-    if obj.room_max_tech ~= nil then
-        lobby.room.max_tech = (obj.room_max_tech == true)
-    end
-    if obj.room_auto_next_stage ~= nil then
-        lobby.room.auto_next_stage = (obj.room_auto_next_stage == true)
-    end
-    if type(obj.room_tower_era) == "string" then
-        lobby.room.tower_era = loadout.normalize_tower_era(obj.room_tower_era)
-    end
-    if type(obj.room_hero_skills) == "table" then
-        lobby.room.hero_skills = obj.room_hero_skills
-    end
-    lobby.ensure_room_defaults(lobby.room)
 
     if obj.show_tower_marks ~= nil and lobby.coop then
         lobby.coop.show_tower_marks = (obj.show_tower_marks ~= false)
     end
     if lobby.voice then
-        if type(obj.voice_mode) == "string" then lobby.voice:set_mode(obj.voice_mode) end
-        if tonumber(obj.voice_mic_gain) then lobby.voice:set_mic_gain(tonumber(obj.voice_mic_gain)) end
-        if tonumber(obj.voice_peer_volume) then lobby.voice:set_peer_volume(tonumber(obj.voice_peer_volume)) end
+        if type(obj.voice_mode) == "string" and lobby.voice.set_mode then lobby.voice:set_mode(obj.voice_mode) end
+        if tonumber(obj.voice_mic_gain) and lobby.voice.set_mic_gain then lobby.voice:set_mic_gain(tonumber(obj.voice_mic_gain)) end
+        if tonumber(obj.voice_peer_volume) and lobby.voice.set_peer_volume then lobby.voice:set_peer_volume(tonumber(obj.voice_peer_volume)) end
         if obj.voice_peer_muted ~= nil then lobby.voice.peer_muted = (obj.voice_peer_muted == true) end
-        if type(obj.voice_indicator_style) == "string" then lobby.voice:set_indicator_style(obj.voice_indicator_style) end
+        if type(obj.voice_indicator_style) == "string" and lobby.voice.set_indicator_style then lobby.voice:set_indicator_style(obj.voice_indicator_style) end
+        apply_voice_device(lobby.voice, true, in_dev)
+        apply_voice_device(lobby.voice, false, out_dev)
     end
     if lobby.overlay then
         if tonumber(obj.hud_mini_x) then lobby.overlay.mini_x = math.floor(tonumber(obj.hud_mini_x) + 0.5) end
@@ -308,22 +427,75 @@ function M.load_prefs(lobby)
     end
 end
 
+local function resolve_persisted_voice_dev(lobby, is_input)
+    local key = is_input and "voice_in_dev" or "voice_out_dev"
+    local sync_key = is_input and "_synced_voice_in_dev" or "_synced_voice_out_dev"
+    local data_val = sanitize_dev_name(M.data and M.data[key])
+    local voice_val = lobby and read_voice_device_from_obj(lobby.voice, is_input) or nil
+    local chosen
+    if data_val ~= M[sync_key] then
+        chosen = data_val
+    elseif voice_val ~= nil then
+        chosen = voice_val
+    else
+        chosen = data_val
+    end
+    M.data[key] = chosen
+    M[sync_key] = chosen
+    return chosen
+end
+
+local function resolve_persisted_style()
+    local cur_font = (type(fonts.theme) == "string" and #fonts.theme > 0) and fonts.theme
+        or (type(M.data.font_theme) == "string" and #M.data.font_theme > 0 and M.data.font_theme)
+        or "official"
+    local cur_seal = (type(ui.seal_style) == "string" and #ui.seal_style > 0) and ui.seal_style
+        or (type(M.data.seal_style) == "string" and #M.data.seal_style > 0 and M.data.seal_style)
+        or "callig"
+    M.data.font_theme = cur_font
+    M.data.seal_style = cur_seal
+    return cur_font, cur_seal
+end
+
 function M.save_prefs(lobby)
     if autotest:is_active() or os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA") then
         return
     end
+    lobby = lobby or M._last_lobby
+    if lobby ~= nil then M._last_lobby = lobby end
+    local cur_in_dev = resolve_persisted_voice_dev(lobby, true)
+    local cur_out_dev = resolve_persisted_voice_dev(lobby, false)
+    local cur_font, cur_seal = resolve_persisted_style()
+
+    if type(lobby) ~= "table" then
+        -- Standalone save path (e.g. 2A voice device selection before lobby exists): merge into existing prefs file
+        local path = get_prefs_path()
+        local raw = win_util.read_file_utf8(path)
+        local merged = (raw and #raw > 0) and proto.decode(raw) or nil
+        if type(merged) ~= "table" then merged = {} end
+        merged.voice_in_dev = cur_in_dev
+        merged.voice_out_dev = cur_out_dev
+        merged.font_theme = cur_font
+        merged.seal_style = cur_seal
+        win_util.write_file_atomic_utf8(path, proto.encode(merged))
+        return
+    end
+
     local r = lobby.room or {}
     local chat_on = (lobby.chat_enabled ~= false)
     if lobby.chat and lobby.chat.is_enabled then
         chat_on = lobby.chat:is_enabled()
     end
+    local delay_val = (type(lobby.normalize_delay_turns) == "function")
+        and lobby.normalize_delay_turns(r.input_delay_turns)
+        or (tonumber(r.input_delay_turns) or 2)
     local prefs = {
         sakura_ip_input = lobby.sakura_ip_input or "",
         lan_ip_input = lobby.lan_ip_input or "127.0.0.1",
         ip_input = lobby.sakura_ip_input or lobby.lan_ip_input or "",
         server_input = lobby.server_input,
         recent_addrs = lobby.recent_addrs or {},
-        input_delay_turns = lobby.normalize_delay_turns(r.input_delay_turns),
+        input_delay_turns = delay_val,
         room_level_idx = r.level_idx or 101,
         room_level_difficulty = r.level_difficulty or 2,
         room_econ_mode = r.econ_mode or "independent",
@@ -345,6 +517,10 @@ function M.save_prefs(lobby)
         voice_peer_volume = lobby.voice and lobby.voice.peer_volume or 1.0,
         voice_peer_muted = lobby.voice and (lobby.voice.peer_muted == true) or false,
         voice_indicator_style = lobby.voice and lobby.voice.indicator_style or "compact",
+        voice_in_dev = cur_in_dev,
+        voice_out_dev = cur_out_dev,
+        font_theme = cur_font,
+        seal_style = cur_seal,
         hud_mini_x = lobby.overlay and tonumber(lobby.overlay.mini_x) or nil,
         hud_mini_y = lobby.overlay and tonumber(lobby.overlay.mini_y) or nil,
         seen_guide = (lobby.seen_guide == true),
@@ -354,6 +530,15 @@ function M.save_prefs(lobby)
         sakura_public_mode = (lobby.sakura and lobby.sakura.public_mode == true) or false,
     }
     win_util.write_file_atomic_utf8(get_prefs_path(), proto.encode(prefs))
+end
+
+-- 2A<->2B Contract convenience aliases: lobby_prefs.save() / lobby_prefs.load()
+function M.save(lobby)
+    return M.save_prefs(lobby or M._last_lobby)
+end
+
+function M.load(lobby)
+    return M.load_prefs(lobby or M._last_lobby)
 end
 
 function M.copy_to_clipboard(lobby, text, toast_msg)

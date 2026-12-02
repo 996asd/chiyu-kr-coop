@@ -6,20 +6,79 @@ import (
 	"encoding/json"
 	"log"
 	"math/big"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	roomCodeAlphabet           = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	defaultLobbyReconnectGrace = 30 * time.Second
+	defaultPreHelloTimeout     = 10 * time.Second
+	pwMaxFailures              = 5
+	defaultPwLockDuration      = 60 * time.Second
 	maxRoomJSONBytes           = 64 * 1024       // 64 KB hard cap on lobby RoomJSON
 	maxTurnCmdsBytes           = 64 * 1024       // 64 KB hard cap on single TURN.cmds payload
 	maxTurnAheadWindow         = 256             // Reject turnID > HighestCompleteTurn + 256
 	maxRoomHistoryBytes        = 8 * 1024 * 1024 // 8 MB hard cap on per-room sparse history
 )
+
+// outbox enqueues lightweight outbound frames directly into each Client's FIFO sendCh under Hub.mu
+// (zero json.Marshal under lock — JSON encoding runs inside each Client.writeLoop()) while deferring
+// c.Close() syscalls until after Hub.mu.Unlock(). This guarantees strict per-client FIFO ordering
+// across goroutines (e.g. RECONNECT_STATE ALWAYS precedes subsequent TURN / PEER_RECONNECTED frames).
+type outbox struct {
+	close []*Client
+}
+
+func (o *outbox) send(c *Client, payload any) {
+	if c == nil || payload == nil {
+		return
+	}
+	if !c.tryEnqueue(outboundFrame{payload: payload}) {
+		o.closeLater(c)
+	}
+}
+
+func (o *outbox) broadcast(payload any, clients ...*Client) {
+	if payload == nil {
+		return
+	}
+	f := outboundFrame{payload: payload}
+	for _, c := range clients {
+		if c != nil && !c.tryEnqueue(f) {
+			o.closeLater(c)
+		}
+	}
+}
+
+func (o *outbox) sendDropIfBusy(c *Client, payload any) {
+	if c == nil || payload == nil {
+		return
+	}
+	c.tryEnqueueDropIfBusy(outboundFrame{payload: payload})
+}
+
+func (o *outbox) closeLater(c *Client) {
+	if c != nil {
+		o.close = append(o.close, c)
+	}
+}
+
+func (o *outbox) flush() {
+	for _, c := range o.close {
+		c.Close()
+	}
+}
+
+type pwFailRecord struct {
+	fails       int
+	lockedUntil time.Time
+	lastAttempt time.Time
+}
 
 type Seat struct {
 	Pid          int
@@ -81,6 +140,7 @@ type Hub struct {
 	rooms               map[string]*Room
 	clients             map[*Client]bool
 	ipConns             map[string]int
+	pwFails             map[string]*pwFailRecord
 	nextClientID        int64
 	maxRooms            int
 	maxConns            int
@@ -88,8 +148,22 @@ type Hub struct {
 	maxRoomsPerIP       int
 	reconnectGrace      time.Duration
 	lobbyReconnectGrace time.Duration
+	preHelloTimeout     time.Duration
+	pwLockDuration      time.Duration
 	startedAt           time.Time
 	reports             *ReportStore
+
+	// Zero-dependency atomic Golden Signals for /health
+	metricActiveRooms      atomic.Int64
+	metricActiveConns      atomic.Int64
+	metricTurnsRelayed     atomic.Int64
+	metricHotResumes       atomic.Int64
+	metricColdReconnects   atomic.Int64
+	metricLimitRejects     atomic.Int64
+	metricSlowDrops        atomic.Int64
+	metricVoiceDrops       atomic.Int64
+	metricPreHelloTimeouts atomic.Int64
+	metricPwLockRejects    atomic.Int64
 }
 
 func NewHub(maxRooms int, reconnectGrace time.Duration) *Hub {
@@ -113,14 +187,41 @@ func NewHubWithLimits(maxRooms, maxConns, maxPerIP, maxRoomsPerIP int, reconnect
 		rooms:               make(map[string]*Room),
 		clients:             make(map[*Client]bool),
 		ipConns:             make(map[string]int),
+		pwFails:             make(map[string]*pwFailRecord),
 		maxRooms:            maxRooms,
 		maxConns:            maxConns,
 		maxPerIP:            maxPerIP,
 		maxRoomsPerIP:       maxRoomsPerIP,
 		reconnectGrace:      reconnectGrace,
 		lobbyReconnectGrace: defaultLobbyReconnectGrace,
+		preHelloTimeout:     defaultPreHelloTimeout,
+		pwLockDuration:      defaultPwLockDuration,
 		startedAt:           time.Now(),
 	}
+}
+
+func (h *Hub) getPreHelloTimeout() time.Duration {
+	if h == nil || h.preHelloTimeout <= 0 {
+		return defaultPreHelloTimeout
+	}
+	return h.preHelloTimeout
+}
+
+func (h *Hub) getPwLockDuration() time.Duration {
+	if h == nil || h.pwLockDuration <= 0 {
+		return defaultPwLockDuration
+	}
+	return h.pwLockDuration
+}
+
+func (h *Hub) addRoomLocked(r *Room) {
+	h.rooms[r.Code] = r
+	h.metricActiveRooms.Store(int64(len(h.rooms)))
+}
+
+func (h *Hub) deleteRoomLocked(code string) {
+	delete(h.rooms, code)
+	h.metricActiveRooms.Store(int64(len(h.rooms)))
 }
 
 func randomCode(length int) string {
@@ -167,10 +268,12 @@ func (h *Hub) TryRegisterClient(c *Client) (int64, string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.clients) >= h.maxConns {
+		h.metricLimitRejects.Add(1)
 		return 0, "global connection limit reached"
 	}
 	if c.remoteIP != "" && !isLoopbackIP(c.remoteIP) {
 		if h.ipConns[c.remoteIP] >= h.maxPerIP {
+			h.metricLimitRejects.Add(1)
 			return 0, "per-IP connection limit reached"
 		}
 		h.ipConns[c.remoteIP]++
@@ -178,6 +281,7 @@ func (h *Hub) TryRegisterClient(c *Client) (int64, string) {
 	h.nextClientID++
 	c.id = h.nextClientID
 	h.clients[c] = true
+	h.metricActiveConns.Store(int64(len(h.clients)))
 	return c.id, ""
 }
 
@@ -187,10 +291,11 @@ func (h *Hub) RegisterClient(c *Client) int64 {
 }
 
 func (h *Hub) UnregisterClient(c *Client) {
+	var out outbox
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.clients[c] {
 		delete(h.clients, c)
+		h.metricActiveConns.Store(int64(len(h.clients)))
 		if c.remoteIP != "" && !isLoopbackIP(c.remoteIP) {
 			if h.ipConns[c.remoteIP] > 1 {
 				h.ipConns[c.remoteIP]--
@@ -200,7 +305,44 @@ func (h *Hub) UnregisterClient(c *Client) {
 		}
 	}
 	if c.roomCode != "" {
-		h.handleDisconnectLocked(c, false)
+		h.handleDisconnectLocked(c, false, &out)
+	}
+	h.mu.Unlock()
+	out.flush()
+}
+
+func (h *Hub) BroadcastShutdown(reason string) []*Client {
+	h.mu.Lock()
+	snapshot := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.Unlock()
+	if len(snapshot) == 0 {
+		return nil
+	}
+	line, err := encodeLine(map[string]any{
+		"t":   "ERROR",
+		"msg": reason,
+	})
+	if err != nil {
+		return snapshot
+	}
+	for _, c := range snapshot {
+		c.SendRaw(line)
+	}
+	return snapshot
+}
+
+func (h *Hub) CloseAllClients() {
+	h.mu.Lock()
+	snapshot := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.Unlock()
+	for _, c := range snapshot {
+		c.Close()
 	}
 }
 
@@ -222,17 +364,32 @@ func (h *Hub) Stats() map[string]any {
 			activeMatches++
 		}
 	}
-	stats := map[string]any{
-		"server_ver":      ServerVersion,
-		"proto":           ProtocolVer,
-		"uptime_sec":      int(time.Since(h.startedAt).Seconds()),
-		"clients":         len(h.clients),
-		"rooms":           len(h.rooms),
-		"active_matches":  activeMatches,
-		"reports_enabled": h.ReportsEnabled(),
-	}
+	clientsCount := len(h.clients)
+	roomsCount := len(h.rooms)
+	reportsEnabled := h.ReportsEnabled()
 	rs := h.reports
 	h.mu.Unlock()
+
+	stats := map[string]any{
+		"server_ver":         ServerVersion,
+		"proto":              ProtocolVer,
+		"uptime_sec":         int64(time.Since(h.startedAt).Seconds()),
+		"clients":            clientsCount,
+		"rooms":              roomsCount,
+		"active_matches":     activeMatches,
+		"active_rooms":       h.metricActiveRooms.Load(),
+		"active_conns":       h.metricActiveConns.Load(),
+		"turns_relayed":      h.metricTurnsRelayed.Load(),
+		"hot_resumes":        h.metricHotResumes.Load(),
+		"cold_reconnects":    h.metricColdReconnects.Load(),
+		"goroutines":         runtime.NumGoroutine(),
+		"limit_rejects":      h.metricLimitRejects.Load(),
+		"slow_drops":         h.metricSlowDrops.Load(),
+		"voice_drops":        h.metricVoiceDrops.Load(),
+		"pre_hello_timeouts": h.metricPreHelloTimeouts.Load(),
+		"pw_lock_rejects":    h.metricPwLockRejects.Load(),
+		"reports_enabled":    reportsEnabled,
+	}
 	if rs != nil && rs.Enabled() {
 		stats["reports_count"] = rs.Count()
 	}
@@ -253,8 +410,8 @@ func (h *Hub) RunJanitor(stop <-chan struct{}) {
 }
 
 func (h *Hub) cleanupExpiredRooms() {
+	var out outbox
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	now := time.Now()
 	for code, r := range h.rooms {
 		p1Conn := r.Seats[1] != nil && r.Seats[1].Connected
@@ -266,32 +423,32 @@ func (h *Hub) cleanupExpiredRooms() {
 				lobbyGrace = defaultLobbyReconnectGrace
 			}
 			if !p1Conn && !p2Conn && now.Sub(r.UpdatedAt) > lobbyGrace {
-				delete(h.rooms, code)
+				h.deleteRoomLocked(code)
 				log.Printf("[HUB] Cleaned empty lobby room %s", code)
 				continue
 			}
 			if !p1Conn && r.Seats[1] != nil && !r.Seats[1].Disconnected.IsZero() && now.Sub(r.Seats[1].Disconnected) > lobbyGrace {
 				log.Printf("[HUB] Lobby room %s host reconnect grace expired; closing room", code)
 				if r.Seats[2] != nil && r.Seats[2].Connected && r.Seats[2].Client != nil {
-					r.Seats[2].Client.Send(map[string]any{
+					out.send(r.Seats[2].Client, map[string]any{
 						"t":      "ROOM_CLOSED",
 						"reason": "Host disconnected",
 					})
 					r.Seats[2].Client.roomCode = ""
 					r.Seats[2].Client.pid = 0
 				}
-				delete(h.rooms, code)
+				h.deleteRoomLocked(code)
 				continue
 			}
 			if !p2Conn && r.Seats[2] != nil && !r.Seats[2].Disconnected.IsZero() && now.Sub(r.Seats[2].Disconnected) > lobbyGrace {
 				log.Printf("[HUB] Lobby room %s P2 reconnect grace expired; releasing P2 seat", code)
 				r.Seats[2] = nil
 				if r.Seats[1] != nil && r.Seats[1].Connected && r.Seats[1].Client != nil {
-					r.Seats[1].Client.Send(map[string]any{
+					out.send(r.Seats[1].Client, map[string]any{
 						"t":   "PEER_LEFT",
 						"pid": 2,
 					})
-					h.broadcastRoomStateLocked(r)
+					h.broadcastRoomStateLocked(r, &out)
 				}
 			}
 			continue
@@ -307,19 +464,29 @@ func (h *Hub) cleanupExpiredRooms() {
 		}
 		if expired {
 			log.Printf("[HUB] Room %s reconnect grace expired; closing room", code)
+			var notify []*Client
 			for pid := 1; pid <= 2; pid++ {
 				if r.Seats[pid] != nil && r.Seats[pid].Client != nil {
-					r.Seats[pid].Client.Send(map[string]any{
-						"t":      "ROOM_CLOSED",
-						"reason": "Reconnect window expired",
-					})
+					notify = append(notify, r.Seats[pid].Client)
 					r.Seats[pid].Client.roomCode = ""
 					r.Seats[pid].Client.pid = 0
 				}
 			}
-			delete(h.rooms, code)
+			out.broadcast(map[string]any{
+				"t":      "ROOM_CLOSED",
+				"reason": "Reconnect window expired",
+			}, notify...)
+			h.deleteRoomLocked(code)
 		}
 	}
+	// Prune stale password failure trackers to bound map memory under IP spray
+	for ip, rec := range h.pwFails {
+		if now.After(rec.lockedUntil) && now.Sub(rec.lastAttempt) > 5*time.Minute {
+			delete(h.pwFails, ip)
+		}
+	}
+	h.mu.Unlock()
+	out.flush()
 }
 
 func (h *Hub) buildRoomListLocked() []RoomSummary {

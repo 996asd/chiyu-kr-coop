@@ -7,8 +7,12 @@
 --   - Unified RFC 3550 adaptive jitter buffer + lightweight PLC + 4ms crossfade + pre-gain adaptive VAD + echo suppression
 local M = {
     MMSYSERR_NOERROR = 0,
+    MMSYSERR_ERROR = 1,
+    MMSYSERR_BADDEVICEID = 2,
+    MMSYSERR_ALLOCATED = 4,
     MMSYSERR_INVALHANDLE = 5,
     MMSYSERR_NODRIVER = 6,
+    WAVERR_BADFORMAT = 32,
     WAVERR_UNPREPARED = 34,
     WAVE_MAPPER = 0xFFFFFFFF,
     WHDR_DONE = 1,
@@ -55,8 +59,33 @@ local function ensure_cdef(ffi)
             DWORD_PTR reserved;
         } KR_WAVEHDR;
 
+        #pragma pack(push, 1)
+        typedef struct {
+            uint16_t wMid;
+            uint16_t wPid;
+            uint32_t vDriverVersion;
+            uint16_t szPname[32];
+            uint32_t dwFormats;
+            uint16_t wChannels;
+            uint16_t wReserved1;
+        } KR_WAVEINCAPSW;
+
+        typedef struct {
+            uint16_t wMid;
+            uint16_t wPid;
+            uint32_t vDriverVersion;
+            uint16_t szPname[32];
+            uint32_t dwFormats;
+            uint16_t wChannels;
+            uint16_t wReserved1;
+            uint32_t dwSupport;
+        } KR_WAVEOUTCAPSW;
+        #pragma pack(pop)
+
         UINT waveInGetNumDevs(void);
         UINT waveOutGetNumDevs(void);
+        MMRESULT waveInGetDevCapsW(DWORD_PTR uDeviceID, KR_WAVEINCAPSW* pwic, UINT cbwic);
+        MMRESULT waveOutGetDevCapsW(DWORD_PTR uDeviceID, KR_WAVEOUTCAPSW* pwoc, UINT cbwoc);
         MMRESULT waveInOpen(HWAVEIN* phwi, UINT uDeviceID, const KR_WAVEFORMATEX* pwfx, DWORD_PTR dwCallback, DWORD_PTR dwInstance, DWORD fdwOpen);
         MMRESULT waveInPrepareHeader(HWAVEIN hwi, KR_WAVEHDR* pwh, UINT cbwh);
         MMRESULT waveInUnprepareHeader(HWAVEIN hwi, KR_WAVEHDR* pwh, UINT cbwh);
@@ -79,8 +108,117 @@ end
 
 M.ensure_cdef = ensure_cdef
 
+-- Pure-Lua UTF-16LE -> UTF-8 decoder for WinMM szPname[32] (works identically on Windows & Linux CI)
+function M.utf16_to_utf8(warr, max_len)
+    if warr == nil then return "" end
+    local limit, out, i = tonumber(max_len) or 32, {}, 0
+    while i < limit do
+        local u = tonumber(warr[i]) or 0
+        if u == 0 then break end
+        local cp = u
+        if u >= 0xD800 and u <= 0xDBFF and (i + 1) < limit then
+            local lo = tonumber(warr[i + 1]) or 0
+            if lo >= 0xDC00 and lo <= 0xDFFF then
+                cp = 0x10000 + (u - 0xD800) * 1024 + (lo - 0xDC00)
+                i = i + 1
+            else
+                cp = 0xFFFD
+            end
+        elseif u >= 0xDC00 and u <= 0xDFFF then
+            cp = 0xFFFD
+        end
+        if cp >= 0x20 and cp ~= 0x7F then
+            if cp < 0x80 then
+                out[#out + 1] = string.char(cp)
+            elseif cp < 0x800 then
+                out[#out + 1] = string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
+            elseif cp < 0x10000 then
+                out[#out + 1] = string.char(0xE0 + math.floor(cp / 4096), 0x80 + (math.floor(cp / 64) % 64), 0x80 + (cp % 64))
+            else
+                out[#out + 1] = string.char(0xF0 + math.floor(cp / 262144), 0x80 + (math.floor(cp / 4096) % 64),
+                    0x80 + (math.floor(cp / 64) % 64), 0x80 + (cp % 64))
+            end
+        end
+        i = i + 1
+    end
+    return (table.concat(out):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+function M.enumerate_devices(winmm, ffi)
+    local in_list, out_list = {}, {}
+    local n_in = (winmm and winmm.waveInGetNumDevs) and (tonumber(winmm.waveInGetNumDevs()) or 0) or 0
+    local n_out = (winmm and winmm.waveOutGetNumDevs) and (tonumber(winmm.waveOutGetNumDevs()) or 0) or 0
+    local seen_in, seen_out = {}, {}
+    if ffi and n_in > 0 then
+        local cap = ffi.new("KR_WAVEINCAPSW")
+        local csz = ffi.sizeof("KR_WAVEINCAPSW")
+        for id = 0, math.min(n_in, 32) - 1 do
+            local name = ""
+            if winmm.waveInGetDevCapsW then
+                ffi.fill(cap, csz)
+                local ok_c, rc = pcall(winmm.waveInGetDevCapsW, id, cap, csz)
+                if ok_c and tonumber(rc) == M.MMSYSERR_NOERROR then
+                    name = M.utf16_to_utf8(cap.szPname, 32)
+                end
+            end
+            if #name == 0 then name = "麦克风 #" .. tostring(id + 1) end
+            if seen_in[name] then
+                seen_in[name] = seen_in[name] + 1
+                name = name .. " (" .. tostring(seen_in[name]) .. ")"
+            else
+                seen_in[name] = 1
+            end
+            in_list[#in_list + 1] = { id = id, name = name }
+        end
+    end
+    if ffi and n_out > 0 then
+        local cap = ffi.new("KR_WAVEOUTCAPSW")
+        local csz = ffi.sizeof("KR_WAVEOUTCAPSW")
+        for id = 0, math.min(n_out, 32) - 1 do
+            local name = ""
+            if winmm.waveOutGetDevCapsW then
+                ffi.fill(cap, csz)
+                local ok_c, rc = pcall(winmm.waveOutGetDevCapsW, id, cap, csz)
+                if ok_c and tonumber(rc) == M.MMSYSERR_NOERROR then
+                    name = M.utf16_to_utf8(cap.szPname, 32)
+                end
+            end
+            if #name == 0 then name = "扬声器 #" .. tostring(id + 1) end
+            if seen_out[name] then
+                seen_out[name] = seen_out[name] + 1
+                name = name .. " (" .. tostring(seen_out[name]) .. ")"
+            else
+                seen_out[name] = 1
+            end
+            out_list[#out_list + 1] = { id = id, name = name }
+        end
+    end
+    return in_list, out_list, n_in, n_out
+end
+
+-- Resolve device name or numeric ID to WinMM uDeviceID; gracefully falls back to WAVE_MAPPER when missing.
+function M.resolve_device_id(dev_list, target)
+    if target == nil or target == "" then return M.WAVE_MAPPER, "", false end
+    if type(target) == "number" then
+        for _, d in ipairs(dev_list or {}) do
+            if d.id == target then return d.id, d.name, false end
+        end
+        return M.WAVE_MAPPER, "", true
+    end
+    local want = tostring(target):gsub("^%s+", ""):gsub("%s+$", "")
+    if #want == 0 then return M.WAVE_MAPPER, "", false end
+    for _, d in ipairs(dev_list or {}) do
+        if d.name == want then return d.id, d.name, false end
+    end
+    local low = want:lower()
+    for _, d in ipairs(dev_list or {}) do
+        if tostring(d.name or ""):lower() == low then return d.id, d.name, false end
+    end
+    return M.WAVE_MAPPER, "", true
+end
+
 local function is_device_gone(rc)
-    return rc == M.MMSYSERR_NODRIVER or rc == M.MMSYSERR_INVALHANDLE
+    return rc == M.MMSYSERR_NODRIVER or rc == M.MMSYSERR_INVALHANDLE or rc == M.MMSYSERR_BADDEVICEID
 end
 
 local DRIVER_MT = {}
@@ -123,9 +261,17 @@ function M.new_driver(deps)
         frame_samples = frame_samples,
         frame_bytes = frame_samples * 2,
 
-        -- Device handles & ring buffers
+        -- Device handles, enumerated lists & ring buffers
         in_devs = tonumber(deps.winmm.waveInGetNumDevs()) or 0,
         out_devs = tonumber(deps.winmm.waveOutGetNumDevs()) or 0,
+        in_dev_name = "",
+        out_dev_name = "",
+        in_dev_list = {},
+        out_dev_list = {},
+        active_in_dev = "",
+        active_out_dev = "",
+        in_fallback = false,
+        out_fallback = false,
         hwi = nil,
         in_hdrs = in_hdrs,
         in_bufs = in_bufs,
@@ -168,7 +314,21 @@ function M.new_driver(deps)
         self_test = false,
         running = true,
     }, DRIVER_MT)
+    d:refresh_devices(false)
     return d
+end
+
+function DRIVER_MT:refresh_devices(emit_event)
+    local in_l, out_l, n_in, n_out = M.enumerate_devices(self.winmm, self.ffi)
+    self.in_dev_list, self.out_dev_list, self.in_devs, self.out_devs = in_l, out_l, n_in, n_out
+    if emit_event then
+        self.emit({
+            kind = "devices", in_devs = n_in, out_devs = n_out, inputs = in_l, outputs = out_l,
+            active_in = self.active_in_dev, active_out = self.active_out_dev,
+            in_fallback = self.in_fallback, out_fallback = self.out_fallback,
+        })
+    end
+    return in_l, out_l
 end
 
 function DRIVER_MT:_make_wfx()
@@ -230,21 +390,29 @@ function DRIVER_MT:open_mic()
     local winmm, ffi = self.winmm, self.ffi
     local now = self.now_fn()
 
-    -- Always refresh live device count so USB/Bluetooth plug-in is picked up immediately
-    self.in_devs = tonumber(winmm.waveInGetNumDevs()) or 0
+    -- Always refresh live device list so USB/Bluetooth plug-in & switching work immediately
+    self:refresh_devices(false)
     if self.in_devs <= 0 then
+        self.active_in_dev, self.in_fallback = "", false
         self:record_mic_fail("no_mic", false)
         return false
     end
 
+    local dev_id, active_name, fell_back = M.resolve_device_id(self.in_dev_list, self.in_dev_name)
     local wfx = self:_make_wfx()
     local phwi = ffi.new("HWAVEIN[1]")
-    local r = tonumber(winmm.waveInOpen(phwi, M.WAVE_MAPPER, wfx, 0, 0, 0)) or 1
+    local r = tonumber(winmm.waveInOpen(phwi, dev_id, wfx, 0, 0, 0)) or 1
+    if r ~= M.MMSYSERR_NOERROR and dev_id ~= M.WAVE_MAPPER
+        and (r == M.MMSYSERR_BADDEVICEID or r == M.MMSYSERR_NODRIVER) then
+        dev_id, active_name, fell_back = M.WAVE_MAPPER, "", true
+        r = tonumber(winmm.waveInOpen(phwi, dev_id, wfx, 0, 0, 0)) or 1
+    end
     if r ~= M.MMSYSERR_NOERROR then
         self:record_mic_fail("waveInOpen_" .. tostring(r), is_device_gone(r))
         return false
     end
     self.hwi = phwi[0]
+    self.active_in_dev, self.in_fallback = active_name, fell_back
     self.next_cap_idx = 0
 
     for i = 0, M.NUM_IN - 1 do
@@ -274,14 +442,17 @@ function DRIVER_MT:open_mic()
     end
 
     local was_rec = self.mic_recovering
-    self.mic_recovering = false
-    self.mic_fail_count = 0
-    self.mic_retry_at = 0
-    self.last_mic_err = nil
+    self.mic_recovering, self.mic_fail_count, self.mic_retry_at, self.last_mic_err = false, 0, 0, nil
     self.mic_last_done_ts = now
     self.enc_state.hp_x, self.enc_state.hp_y, self.enc_state.step_idx = 0.0, 0.0, 0
-    self.emit({ kind = "status", mic_open = true, in_devs = self.in_devs, recovered = was_rec })
-    if was_rec then
+    self.emit({
+        kind = "status", mic_open = true, in_devs = self.in_devs, out_devs = self.out_devs,
+        inputs = self.in_dev_list, outputs = self.out_dev_list,
+        active_in = active_name, in_fallback = fell_back, recovered = was_rec,
+    })
+    if fell_back then
+        self.emit({ kind = "log", msg = "未找到上次选择的麦克风「" .. tostring(self.in_dev_name) .. "」，已自动回退系统默认设备" })
+    elseif was_rec then
         self.emit({ kind = "log", msg = "麦克风设备热拔插自动恢复成功 √" })
     end
     return true
@@ -317,32 +488,42 @@ function DRIVER_MT:open_spk()
     local winmm, ffi = self.winmm, self.ffi
     local now = self.now_fn()
 
-    -- Always refresh live output device count for hot-plug detection
-    self.out_devs = tonumber(winmm.waveOutGetNumDevs()) or 0
+    -- Always refresh live output device list for hot-plug & multi-device selection
+    self:refresh_devices(false)
     if self.out_devs <= 0 then
+        self.active_out_dev, self.out_fallback = "", false
         self:record_spk_fail("no_spk", false)
         return false
     end
 
+    local dev_id, active_name, fell_back = M.resolve_device_id(self.out_dev_list, self.out_dev_name)
     local wfx = self:_make_wfx()
     local phwo = ffi.new("HWAVEOUT[1]")
-    local r = tonumber(winmm.waveOutOpen(phwo, M.WAVE_MAPPER, wfx, 0, 0, 0)) or 1
+    local r = tonumber(winmm.waveOutOpen(phwo, dev_id, wfx, 0, 0, 0)) or 1
+    if r ~= M.MMSYSERR_NOERROR and dev_id ~= M.WAVE_MAPPER
+        and (r == M.MMSYSERR_BADDEVICEID or r == M.MMSYSERR_NODRIVER) then
+        dev_id, active_name, fell_back = M.WAVE_MAPPER, "", true
+        r = tonumber(winmm.waveOutOpen(phwo, dev_id, wfx, 0, 0, 0)) or 1
+    end
     if r ~= M.MMSYSERR_NOERROR then
         self:record_spk_fail("waveOutOpen_" .. tostring(r), is_device_gone(r))
         return false
     end
     self.hwo = phwo[0]
+    self.active_out_dev, self.out_fallback = active_name, fell_back
     for i = 0, M.NUM_OUT - 1 do self.out_in_use[i] = false end
     local was_rec = self.spk_recovering
-    self.spk_recovering = false
-    self.spk_fail_count = 0
-    self.spk_retry_at = 0
-    self.last_spk_err = nil
-    self.spk_last_done_ts = now
-    self.spk_has_active = false
+    self.spk_recovering, self.spk_fail_count, self.spk_retry_at, self.last_spk_err = false, 0, 0, nil
+    self.spk_last_done_ts, self.spk_has_active = now, false
     self.codec.reset_dec_state(self.dec_state)
-    self.emit({ kind = "status", spk_open = true, out_devs = self.out_devs, recovered = was_rec })
-    if was_rec then
+    self.emit({
+        kind = "status", spk_open = true, in_devs = self.in_devs, out_devs = self.out_devs,
+        inputs = self.in_dev_list, outputs = self.out_dev_list,
+        active_out = active_name, out_fallback = fell_back, recovered = was_rec,
+    })
+    if fell_back then
+        self.emit({ kind = "log", msg = "未找到上次选择的扬声器「" .. tostring(self.out_dev_name) .. "」，已自动回退系统默认设备" })
+    elseif was_rec then
         self.emit({ kind = "log", msg = "扬声器设备热拔插自动恢复成功 √" })
     end
     return true
@@ -352,8 +533,15 @@ function DRIVER_MT:handle_cmd(cmd, now)
     if not cmd then return end
     if cmd.kind == "quit" then
         self.running = false
+    elseif cmd.kind == "redetect" then
+        self.mic_fail_count, self.mic_retry_at, self.last_mic_err = 0, 0, nil
+        self.spk_fail_count, self.spk_retry_at, self.last_spk_err = 0, 0, nil
+        if self.hwi then self:close_mic(false) end
+        if self.hwo then self:close_spk(false) end
+        self:refresh_devices(true)
     elseif cmd.kind == "cfg" then
         local prev_mic, prev_spk, prev_mode = self.want_mic, self.want_spk, self.mode
+        local prev_in_dev, prev_out_dev = self.in_dev_name, self.out_dev_name
         self.want_mic = (cmd.want_mic == true)
         self.want_spk = (cmd.want_spk == true)
         self.mode = cmd.mode or self.mode
@@ -362,23 +550,24 @@ function DRIVER_MT:handle_cmd(cmd, now)
         self.peer_muted = (cmd.peer_muted == true)
         self.peer_volume = tonumber(cmd.peer_volume) or 1.0
         self.vad_threshold = tonumber(cmd.vad_threshold) or 0.018
-        if cmd.echo_suppress ~= nil then
-            self.echo_suppress = (cmd.echo_suppress == true)
-        end
+        if cmd.echo_suppress ~= nil then self.echo_suppress = (cmd.echo_suppress == true) end
+        if cmd.in_dev_name ~= nil then self.in_dev_name = tostring(cmd.in_dev_name) end
+        if cmd.out_dev_name ~= nil then self.out_dev_name = tostring(cmd.out_dev_name) end
         self.self_test = (cmd.self_test == true)
-        self.tx_gate:set_config({
-            vad_threshold = self.vad_threshold,
-            echo_suppress = self.echo_suppress,
-        })
+        self.tx_gate:set_config({ vad_threshold = self.vad_threshold, echo_suppress = self.echo_suppress })
+        if self.in_dev_name ~= prev_in_dev then
+            if self.hwi then self:close_mic(false) end
+            self.mic_fail_count, self.mic_retry_at, self.last_mic_err = 0, 0, nil
+        end
+        if self.out_dev_name ~= prev_out_dev then
+            if self.hwo then self:close_spk(false) end
+            self.spk_fail_count, self.spk_retry_at, self.last_spk_err = 0, 0, nil
+        end
         if (self.want_mic and not prev_mic) or (self.want_mic and self.mode ~= prev_mode) or (not self.want_mic) then
-            self.mic_fail_count = 0
-            self.mic_retry_at = 0
-            self.last_mic_err = nil
+            self.mic_fail_count, self.mic_retry_at, self.last_mic_err = 0, 0, nil
         end
         if (self.want_spk and not prev_spk) or (not self.want_spk and not self.self_test) then
-            self.spk_fail_count = 0
-            self.spk_retry_at = 0
-            self.last_spk_err = nil
+            self.spk_fail_count, self.spk_retry_at, self.last_spk_err = 0, 0, nil
         end
     elseif cmd.kind == "rx" and type(cmd.data) == "string" then
         if not self.peer_muted and (self.want_spk or self.self_test) then
@@ -389,8 +578,8 @@ function DRIVER_MT:handle_cmd(cmd, now)
     end
 end
 
-function DRIVER_MT:_emit_tx(adpcm_bin, pre_rms, now)
-    self.emit({ kind = "tx", data = adpcm_bin, level = pre_rms })
+function DRIVER_MT:_emit_tx(adpcm_bin, pre_rms, now, eff_thresh)
+    self.emit({ kind = "tx", data = adpcm_bin, level = pre_rms, eff_thresh = eff_thresh })
     if self.self_test then
         self.jb:push_frame(adpcm_bin, now, true, 1)
     end
@@ -412,7 +601,7 @@ function DRIVER_MT:step_capture(now)
         local bytes = tonumber(in_hdrs[idx].dwBytesRecorded) or 0
         if bytes >= self.frame_bytes then
             local pre_rms, zcr, hpf = codec.preprocess_pcm_ptr(self.enc_state, in_bufs[idx], self.frame_samples)
-            local _, should_send, duck_gain, agc_gain = self.tx_gate:evaluate(
+            local _, should_send, duck_gain, agc_gain, eff_thresh = self.tx_gate:evaluate(
                 pre_rms, zcr, self.mode, self.ptt_held, self.self_test)
             local adpcm = nil
             if should_send or self.mode == "vad" then
@@ -422,12 +611,12 @@ function DRIVER_MT:step_capture(now)
             end
             local f1, r1, f2, r2 = self.tx_gate:commit_frame(adpcm, pre_rms, self.mode, should_send)
             if f1 then
-                self:_emit_tx(f1, r1, now)
+                self:_emit_tx(f1, r1, now, eff_thresh)
                 if f2 then
-                    self:_emit_tx(f2, r2, now)
+                    self:_emit_tx(f2, r2, now, eff_thresh)
                 end
             else
-                self.emit({ kind = "lvl", level = pre_rms, talking = false })
+                self.emit({ kind = "lvl", level = pre_rms, talking = false, eff_thresh = eff_thresh })
             end
         end
 
@@ -605,7 +794,11 @@ function M._run_worker_thread(ch_cmd_name, ch_out_name)
         now_fn = now_sec,
         emit_fn = function(ev) ch_out:push(ev) end,
     })
-    ch_out:push({ kind = "init", ok = true, in_devs = drv.in_devs, out_devs = drv.out_devs })
+    ch_out:push({
+        kind = "init", ok = true,
+        in_devs = drv.in_devs, out_devs = drv.out_devs,
+        inputs = drv.in_dev_list, outputs = drv.out_dev_list,
+    })
 
     while drv.running do
         local now = now_sec()

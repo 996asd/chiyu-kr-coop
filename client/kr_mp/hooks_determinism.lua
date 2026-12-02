@@ -2,8 +2,14 @@
 -- Ensures canonical iteration order (pairs/filter/SSO), dual entity ID spaces,
 -- visual sound PRNG isolation, A* cache bypass, comic skip, and deterministic slot loading.
 local prng = require("kr_mp.prng")
+local det_math = require("kr_mp.det_math")
+local cross_arch = require("kr_mp.hooks_cross_arch")
 
 local M = {}
+
+local math_floor = math.floor
+local stable_sort = det_math.stable_sort
+local orig_table_sort = det_math.orig_table_sort
 
 local function sorted_entities_pairs(hooks, entities)
     return hooks:iter_entities(entities)
@@ -21,18 +27,6 @@ local function cmp_sso_key(a, b)
     return tostring(a) < tostring(b)
 end
 
-local function insertion_sort_lt(arr, n, lt)
-    for i = 2, n do
-        local v = arr[i]
-        local j = i - 1
-        while j >= 1 and lt(v, arr[j]) do
-            arr[j + 1] = arr[j]
-            j = j - 1
-        end
-        arr[j + 1] = v
-    end
-end
-
 local function insertion_sort_slice_by_id(arr, lo, hi)
     for i = lo + 1, hi do
         local v = arr[i]
@@ -46,48 +40,33 @@ local function insertion_sort_slice_by_id(arr, lo, hi)
     end
 end
 
-local function sorted_waves_pairs(hooks, waves_tbl)
-    local list = {}
-    local n = 0
-    for k in hooks.orig_pairs(waves_tbl) do
-        n = n + 1
-        list[n] = k
-    end
-    table.sort(list, function(a, b)
-        return (hooks.co_seq[a] or 0) < (hooks.co_seq[b] or 0)
-    end)
-    local idx = 0
-    local function iter()
-        idx = idx + 1
-        local k = list[idx]
-        if k ~= nil then
-            return k, waves_tbl[k]
-        end
-        return nil
-    end
-    return iter, waves_tbl, nil
-end
-
-local function sorted_string_pairs(hooks, tbl)
-    local list = {}
-    local n = 0
+local function make_sorted_list_pairs(hooks, tbl, cmp_fn)
+    local list, n = {}, 0
     for k in hooks.orig_pairs(tbl) do
         n = n + 1
         list[n] = k
     end
-    table.sort(list, function(a, b)
-        return tostring(a) < tostring(b)
-    end)
+    if n > 1 then stable_sort(list, cmp_fn) end
     local idx = 0
-    local function iter()
+    return function()
         idx = idx + 1
         local k = list[idx]
-        if k ~= nil then
-            return k, tbl[k]
-        end
-        return nil
-    end
-    return iter, tbl, nil
+        if k ~= nil then return k, tbl[k] end
+    end, tbl, nil
+end
+
+local function sorted_waves_pairs(hooks, waves_tbl)
+    return make_sorted_list_pairs(hooks, waves_tbl, function(a, b)
+        return (hooks.co_seq[a] or 0) < (hooks.co_seq[b] or 0)
+    end)
+end
+
+local function cmp_tostring(a, b)
+    return tostring(a) < tostring(b)
+end
+
+local function sorted_string_pairs(hooks, tbl)
+    return make_sorted_list_pairs(hooks, tbl, cmp_tostring)
 end
 
 local sso_sorted_cache = setmetatable({}, { __mode = "k" })
@@ -232,10 +211,8 @@ local function sorted_generic_pairs(hooks, tbl, det_key_lt)
         if det_key_lt(list[2], list[1]) then
             list[1], list[2] = list[2], list[1]
         end
-    elseif n <= 16 then
-        insertion_sort_lt(list, n, det_key_lt)
     else
-        table.sort(list, det_key_lt)
+        stable_sort(list, det_key_lt)
     end
     hooks._in_det_pairs = false
     local idx = 0
@@ -424,45 +401,63 @@ local function install_signal_hooks(hooks)
     end)
 end
 
-local function sorted_sso_pairs(hooks, tbl, list_name)
-    local gen = (hooks.sso_list_gen and list_name and hooks.sso_list_gen[list_name])
-        or hooks.sso_mutation_gen or 0
-    local rec = sso_sorted_cache[tbl]
-    local list, n
-    if rec and rec.gen == gen then
-        list = rec.keys
-        n = rec.n
+local function next_sso_sorted(rec, prev_k)
+    local keys, n = rec.keys, rec.n
+    if n == 0 then return nil end
+    local idx
+    if prev_k == nil then
+        idx = 1
     else
-        list = {}
-        n = 0
-        for k in hooks.orig_pairs(tbl) do
-            n = n + 1
-            list[n] = k
+        local p = rec.pos[prev_k]
+        if p and keys[p] == prev_k then
+            idx = p + 1
+        else
+            local lo, hi = 1, n + 1
+            while lo < hi do
+                local mid = math_floor((lo + hi) * 0.5)
+                if not cmp_sso_key(prev_k, keys[mid]) then lo = mid + 1 else hi = mid end
+            end
+            idx = lo
         end
+    end
+    local tbl = rec.tbl
+    while idx <= n do
+        local k = keys[idx]
+        local v = tbl[k]
+        if v ~= nil then return k, v end
+        idx = idx + 1
+    end
+    return nil
+end
+
+local function sorted_sso_pairs(hooks, tbl, list_name)
+    local gen = (hooks.sso_list_gen and list_name and hooks.sso_list_gen[list_name]) or hooks.sso_mutation_gen or 0
+    local rec = sso_sorted_cache[tbl]
+    if not rec or rec.gen ~= gen then
+        local keys, pos
+        if rec then
+            keys, pos = rec.keys, rec.pos
+            for i = 1, rec.n do
+                local old_k = keys[i]
+                if old_k ~= nil then pos[old_k] = nil end
+                keys[i] = nil
+            end
+        else
+            keys, pos = {}, {}
+            rec = { gen = gen, keys = keys, pos = pos, n = 0, tbl = tbl }
+            sso_sorted_cache[tbl] = rec
+        end
+        local n = 0
+        for k in hooks.orig_pairs(tbl) do n = n + 1; keys[n] = k end
         if n == 2 then
-            if cmp_sso_key(list[2], list[1]) then
-                list[1], list[2] = list[2], list[1]
-            end
-        elseif n <= 16 then
-            insertion_sort_lt(list, n, cmp_sso_key)
-        elseif n > 1 then
-            table.sort(list, cmp_sso_key)
+            if cmp_sso_key(keys[2], keys[1]) then keys[1], keys[2] = keys[2], keys[1] end
+        elseif n > 2 then
+            stable_sort(keys, cmp_sso_key)
         end
-        sso_sorted_cache[tbl] = { gen = gen, keys = list, n = n }
+        for i = 1, n do pos[keys[i]] = i end
+        rec.gen, rec.n, rec.tbl = gen, n, tbl
     end
-    local idx = 0
-    local function iter()
-        while idx < n do
-            idx = idx + 1
-            local k = list[idx]
-            local v = tbl[k]
-            if v ~= nil then
-                return k, v
-            end
-        end
-        return nil
-    end
-    return iter, tbl, nil
+    return next_sso_sorted, rec, nil
 end
 
 local function install_sso_hooks(hooks)
@@ -505,13 +500,13 @@ local function install_sso_hooks(hooks)
                     if delta <= 16 then
                         insertion_sort_slice_by_id(out, prev_n + 1, new_n)
                     elseif prev_n == 0 then
-                        table.sort(out, cmp_ent_by_id)
+                        stable_sort(out, cmp_ent_by_id)
                     else
                         local slice = {}
                         for i = prev_n + 1, new_n do
                             slice[i - prev_n] = out[i]
                         end
-                        table.sort(slice, cmp_ent_by_id)
+                        stable_sort(slice, cmp_ent_by_id)
                         for i = 1, delta do
                             out[prev_n + i] = slice[i]
                         end
@@ -584,12 +579,12 @@ local function install_entity_db_hooks(hooks, perf)
     end)
 
     hooks.wrap_once(E, "filter", "det_edb", function(orig_filter)
-        return function(self_e, entities, ...)
+        return function(self_e, entities, c1, c2, c3, c4, c5)
             local st = hooks.active_store
             if st and entities == st.entities then
-                return perf.filter_entities(hooks, entities, ...)
+                return perf.filter_entities(hooks, entities, c1, c2, c3, c4, c5)
             end
-            return orig_filter(self_e, entities, ...)
+            return orig_filter(self_e, entities, c1, c2, c3, c4, c5)
         end
     end)
 
@@ -820,12 +815,12 @@ local function install_coop_loadout_hooks(hooks)
 end
 
 local function install_misc_determinism_hooks(hooks)
-    -- Isolate sound_db RNG from battle simulation PRNG
+    -- Isolate sound_db RNG from battle simulation PRNG (fixed positional args -> zero VARG NYI)
     local S = require("sound_db")
     hooks.wrap_once(S, "queue", "det_sound", function(orig_s_queue)
-        return function(...)
+        return function(self_s, id, options)
             prng:enter_visual()
-            local r1, r2, r3 = orig_s_queue(...)
+            local r1, r2, r3 = orig_s_queue(self_s, id, options)
             prng:exit_visual()
             return r1, r2, r3
         end
@@ -878,6 +873,16 @@ function M.install(hooks)
         hooks.co_counter = hooks.co_counter + 1
         hooks.co_seq[co] = hooks.co_counter
         return co
+    end
+
+    -- 1b. Pure-Lua stable sort during synced simulation when det_trig is negotiated
+    -- (eliminates 250+ cross-arch tie-break desyncs & C-sort NYI while keeping bit-exact v2.5.13 compat when OFF)
+    local is_det_trig_active = cross_arch.is_det_trig_active
+    table.sort = function(list, comp)
+        if hooks.sim_exec_depth > 0 and hooks:is_sync_active() and is_det_trig_active() then
+            return stable_sort(list, comp)
+        end
+        return orig_table_sort(list, comp)
     end
 
     -- 2. SSO spatial index zero-GC pool (inner) + determinism bounds/sort (outer)

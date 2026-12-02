@@ -3,6 +3,7 @@
 local catalog = require("kr_mp.catalog")
 local fonts = require("kr_mp.fonts")
 local hero_skills = require("kr_mp.hero_skills")
+local proto = require("kr_mp.proto")
 local transport = require("kr_mp.transport")
 local prng = require("kr_mp.prng")
 
@@ -18,9 +19,13 @@ end
 local M = {}
 
 local GOLD_REQ_COOLDOWN_SEC = 1.5
+local CEDE_COOLDOWN_SEC = 0.35
 local _death_ts_cache = {}
 local _last_gold_req_ts = -999
+local _last_cede_ts = -999
 local _tower_name_by_tpl = nil
+M._cede_btn_rect = nil
+M._cede_consumed_down = false
 
 local function now_sec()
     if love and love.timer and love.timer.getTime then
@@ -32,6 +37,9 @@ end
 function M.reset()
     _death_ts_cache = {}
     _last_gold_req_ts = -999
+    _last_cede_ts = -999
+    M._cede_btn_rect = nil
+    M._cede_consumed_down = false
 end
 
 local function sanitize_short_label(raw, fallback)
@@ -507,7 +515,88 @@ function M.draw_teammate_hud(coop, G, sw_scr, sh_scr, bs, badge_font)
         G.print(segs[i].txt, cx, ty)
         cx = cx + widths[i] + gap
     end
+
+    -- 3. Contextual one-way Tower Ownership Cede button (Red/Blue exclusive mode when own tower is selected)
+    M._cede_btn_rect = nil
+    local sel = gui and gui.selected_entity
+    local cmds = get_commands()
+    if sel and cmds and cmds.can_cede_tower and cmds.can_cede_tower(coop, store, coop.local_pid, sel) then
+        local dst_pid = (coop.local_pid == 1) and 2 or 1
+        local lbl = string.format("移交此塔→%dP", dst_pid)
+        local lw = (mini_font and mini_font.getWidth) and mini_font:getWidth(lbl) or (#lbl * 6 * bs)
+        local cw_btn = math.ceil(lw + pad_x * 2 + 4 * bs)
+        local cb_x = bx + total_w + math.floor(7 * bs + 0.5)
+        local cb_y = by
+        if cb_x + cw_btn > sw_scr - 10 * bs then
+            cb_x = bx
+            cb_y = math.max(54 * bs, by - bh - math.floor(5 * bs + 0.5))
+        end
+        local cr, cg, cb = (dst_pid == 1) and 76 or 255, (dst_pid == 1) and 188 or 96, (dst_pid == 1) and 255 or 92
+        G.setColor(24, 16, 10, 232)
+        G.rectangle("fill", cb_x, cb_y, cw_btn, bh, 6 * bs, 6 * bs)
+        G.setLineWidth(1.6 * bs)
+        G.setColor(cr, cg, cb, 240)
+        G.rectangle("line", cb_x, cb_y, cw_btn, bh, 6 * bs, 6 * bs)
+        G.setColor(255, 244, 206, 255)
+        G.printf(lbl, cb_x, math.floor(cb_y + (bh - mfh) * 0.5 + 0.5), cw_btn, "center")
+        M._cede_btn_rect = { x = cb_x, y = cb_y, w = cw_btn, h = bh, eid = sel.id }
+    end
     if badge_font then G.setFont(badge_font) end
+end
+
+local function norm_screen_xy(x, y)
+    if x >= 0 and x <= 1 and y >= 0 and y <= 1 and love and love.graphics then
+        return x * (love.graphics.getWidth() or 1), y * (love.graphics.getHeight() or 1)
+    end
+    return x, y
+end
+
+function M.is_point_over(x, y)
+    local r = M._cede_btn_rect
+    if not r then return false end
+    x, y = norm_screen_xy(x, y)
+    local pad = proto.is_android() and 8 or 0
+    return x >= r.x - pad and x <= r.x + r.w + pad and y >= r.y - pad and y <= r.y + r.h + pad
+end
+
+function M.mousepressed(coop, x, y, button, istouch)
+    if button ~= 1 then return false end
+    local r = M._cede_btn_rect
+    if not (r and coop and coop:is_active() and coop.tower_mode == "owned") then return false end
+    x, y = norm_screen_xy(x, y)
+    local pad = (istouch or proto.is_android()) and 8 or 0
+    if x < r.x - pad or x > r.x + r.w + pad or y < r.y - pad or y > r.y + r.h + pad then
+        return false
+    end
+    M._cede_consumed_down = true
+    local now = now_sec()
+    if (now - _last_cede_ts) < CEDE_COOLDOWN_SEC then return true end
+    _last_cede_ts = now
+    local cmds = get_commands()
+    if cmds and cmds.cede_tower then
+        local ok = cmds.cede_tower(r.eid)
+        if ok then
+            M._cede_btn_rect = nil
+            local ok_s, S = pcall(require, "sound_db")
+            if ok_s and S and S.queue then
+                prng:enter_visual()
+                pcall(S.queue, S, "GUIButtonCommon")
+                prng:exit_visual()
+            end
+            if game and game.game_gui and game.game_gui.deselect_entity then
+                pcall(game.game_gui.deselect_entity, game.game_gui)
+            end
+        end
+    end
+    return true
+end
+
+function M.mousereleased(_, _, button)
+    if M._cede_consumed_down and button == 1 then
+        M._cede_consumed_down = false
+        return true
+    end
+    return false
 end
 
 return M

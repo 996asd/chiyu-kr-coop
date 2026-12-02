@@ -336,35 +336,21 @@ function chat:open_input(ctx_override, opts)
             end
         end
     end
-    self.input_open = true
-    self.input_context = ctx
-    self.unread = 0
-    self.ime_text = ""
-    self.ime_start = 0
-    self.ime_len = 0
-    self.ime_candidates = nil
-    self._ime_poll_accum = 0
-    self._ime_rect_key = nil
+    self.input_open, self.input_context = true, ctx
+    self.unread, self.scroll_offset = 0, 0
+    self.ime_text, self.ime_start, self.ime_len, self.ime_candidates = "", 0, 0, nil
+    self._ime_poll_accum, self._ime_rect_key = 0, nil
     ui.play_sfx("open")
     return true
 end
 
 function chat:close_input(silent)
     local was_open = self.input_open
-    self.input_open = false
-    self.input_context = nil
-    self.ime_text = ""
-    self.ime_start = 0
-    self.ime_len = 0
-    self.ime_candidates = nil
-    self._ime_poll_accum = 0
-    self._ime_rect_key = nil
-    self._defer_textinput = false
-    self._swallow_open_char = nil
-    self._swallow_open_until = 0
-    self._panel_rect = nil
-    self._buttons = {}
-    self._consumed_down = false
+    self.input_open, self.input_context, self.scroll_offset = false, nil, 0
+    self.ime_text, self.ime_start, self.ime_len, self.ime_candidates = "", 0, 0, nil
+    self._ime_poll_accum, self._ime_rect_key, self._defer_textinput = 0, nil, false
+    self._swallow_open_char, self._swallow_open_until = nil, 0
+    self._panel_rect, self._buttons, self._consumed_down = nil, {}, false
     if was_open then
         ime_win.clear_composition()
     end
@@ -402,6 +388,7 @@ function chat:push_message(pid, text, is_self)
     while #self.messages > MAX_HISTORY do
         table.remove(self.messages, 1)
     end
+    self.scroll_offset = 0
     if not is_self then
         if not self.input_open then
             self.unread = math.min(99, (self.unread or 0) + 1)
@@ -693,13 +680,20 @@ function chat:mousereleased(x, y, button)
     return false
 end
 
+function chat:wheelmoved(_, dy)
+    if not self.input_open or not dy or dy == 0 then return false end
+    local cap = math.max(0, tonumber(self._max_scroll) or math.max(0, #self.messages * 2))
+    self.scroll_offset = math.max(0, math.min(cap, (self.scroll_offset or 0) + ((dy > 0) and 2 or -2)))
+    return true
+end
+
 -- === Rendering ===
 
 local function wrap_lines(font, text, max_w, scale)
+    if ui.wrap_lines_cached then return ui.wrap_lines_cached(font, text, max_w, scale) end
     if not font or not font.getWrap then return { text } end
     local _, lines = font:getWrap(text, math.max(40, math.floor(max_w * (scale or 1))))
-    if type(lines) ~= "table" or #lines == 0 then return { text } end
-    return lines
+    return (type(lines) == "table" and #lines > 0) and lines or { text }
 end
 
 local function draw_passive_feed(self, G, T, fm, scale, px, bottom_y, max_w, now)
@@ -781,8 +775,7 @@ local function draw_chat_history(self, G, T, fm, scale, hist_x, hist_y, hist_w, 
         return
     end
     local render_rows = {}
-    local start_idx = math.max(1, #self.messages - 12)
-    for i = start_idx, #self.messages do
+    for i = 1, #self.messages do
         local m = self.messages[i]
         local lines = wrap_lines(fm.tiny, m.text, text_max_w, scale)
         for li = 1, #lines do
@@ -791,9 +784,13 @@ local function draw_chat_history(self, G, T, fm, scale, hist_x, hist_y, hist_w, 
     end
     local line_step = math.max(14, math.ceil(fh + 2))
     local max_rows = math.max(1, math.floor((hist_h - 8) / line_step))
-    local first_row = math.max(1, #render_rows - max_rows + 1)
+    local max_scroll = math.max(0, #render_rows - max_rows)
+    self._max_scroll = max_scroll
+    self.scroll_offset = math.max(0, math.min(max_scroll, math.floor(tonumber(self.scroll_offset) or 0)))
+    local last_row = math.max(1, #render_rows - self.scroll_offset)
+    local first_row = math.max(1, last_row - max_rows + 1)
     local draw_y = hist_y + 4
-    for ri = first_row, #render_rows do
+    for ri = first_row, last_row do
         local row = render_rows[ri]
         local is_p1 = (row.pid == 1)
         if row.is_first then
@@ -806,6 +803,9 @@ local function draw_chat_history(self, G, T, fm, scale, hist_x, hist_y, hist_w, 
         ui.text(row.line, hist_x + 5 + badge_w + 5, draw_y,
             is_p1 and { 220, 240, 255, 250 } or { 255, 232, 224, 250 }, fm.tiny)
         draw_y = draw_y + line_step
+    end
+    if self.scroll_offset > 0 then
+        ui.text("↑历史", hist_x + hist_w - 40, hist_y + 2, T.gold_bright, fm.tiny, 36, "right")
     end
 end
 

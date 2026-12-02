@@ -238,13 +238,17 @@ local encoded = proto.encode(rep)
 check(encoded:sub(1, 13) == '{"_summary":{', "proto.encode places _summary at byte 0 (before blackbox!)")
 check(rep._summary ~= nil and rep._summary.severity == "critical", "_summary marks DESYNC severity=critical")
 check(rep._summary.desync_first_sub == "enemy", "_summary pinpoints enemy as first diverging subsystem")
-check(rep._summary.fingerprint == "DESYNC:L59:enemy", "fingerprint clusters DESYNC by level+subsystem (" .. tostring(rep._summary.fingerprint) .. ")")
+check(rep._summary.env_noise == true, "_summary marks peer version mismatch as env_noise=true")
+check(rep._summary.fingerprint == "ENV_NOISE:DESYNC_XARCH:L59:enemy",
+    "fingerprint isolates env_noise + cross-arch DESYNC (" .. tostring(rep._summary.fingerprint) .. ")")
 check(rep._summary.skill_mismatch ~= nil and rep._summary.skill_mismatch:find("solar_stones", 1, true) ~= nil,
     "auto-triage catches runtime hero skill mismatch (want=0, live=2)")
 
 local tag_set = {}
 for _, t in ipairs(rep._summary.tags or {}) do tag_set[t] = true end
 check(tag_set.PEER_VERSION_MISMATCH == true, "auto-triage tags PEER_VERSION_MISMATCH")
+check(tag_set.ENV_NOISE == true, "auto-triage tags ENV_NOISE")
+check(tag_set.CROSS_ARCH == true, "auto-triage tags CROSS_ARCH for Windows vs Android")
 check(tag_set.DESYNC_DETECTED == true and tag_set.DESYNC_SUB_ENEMY == true, "auto-triage tags DESYNC_SUB_ENEMY")
 check(tag_set.HERO_SKILL_MISMATCH == true, "auto-triage tags HERO_SKILL_MISMATCH")
 check(tag_set.NET_JITTER_EXCEEDS_BUFFER == true, "auto-triage tags NET_JITTER_EXCEEDS_BUFFER")
@@ -271,8 +275,155 @@ check(type(live_hint) == "string" and live_hint:find("版本不同", 1, true) ~=
 
 -- Save two peer reports so inspect_report.py can be verified on real Diagnostics 2.0 JSON if needed
 local clip = diagnostics:build_clipboard_summary(rep, "test.json")
-check(clip:find("自动归因：DESYNC:L59:enemy", 1, true) ~= nil and clip:find("首分叉子系统=enemy", 1, true) ~= nil,
+check(clip:find("自动归因：ENV_NOISE:DESYNC_XARCH:L59:enemy", 1, true) ~= nil and clip:find("首分叉子系统=enemy", 1, true) ~= nil,
     "clipboard summary includes auto-triage fingerprint & first diverging subsystem")
+
+-- 6. Sentry-grade fingerprint stability, line stripping, crash_loc, SKILL:, DESYNC_XARCH: & ENV_NOISE:
+local function make_clean_report(over)
+    local r = {
+        format = "kr-mp-report-v1",
+        reason = "manual",
+        env = { mod_version = "2.5.13", os = "Windows", is_android = false },
+        integrity = { status = "clean", ok_count = 40, modified = {}, missing = {} },
+        network = { mode = "sakura", peer_mod_ver = "2.5.13", peer_os = "Windows" },
+        match = { level_idx = 59, level_name = "L59", last_tick = 1200 },
+    }
+    for k, v in pairs(over or {}) do r[k] = v end
+    return r
+end
+
+-- 6A. Crash fingerprint skips boot.lua / hooks.lua / xpcall, strips line numbers, preserves crash_loc
+local tb_v1 = table.concat({
+    "kr_mp/hooks_sim.lua:412: attempt to index field 'health' (a nil value)",
+    "stack traceback:",
+    "\tkr_mp/boot.lua:218: in function <kr_mp/boot.lua:205>",
+    "\t[C]: in function 'xpcall'",
+    "\tkr_mp/hooks.lua:94: in function 'update'",
+    "\tkr_mp/hooks_sim.lua:412: in function 'do_tick'",
+    "\tall/simulation.lua:120: in function 'update'",
+}, "\n")
+local tb_v2_shifted = table.concat({
+    "kr_mp/hooks_sim.lua:467: attempt to index field 'health' (a nil value)",
+    "stack traceback:",
+    "\tkr_mp/boot.lua:240: in function <kr_mp/boot.lua:225>",
+    "\t[C]: in function 'xpcall'",
+    "\tkr_mp/hooks.lua:110: in function 'update'",
+    "\tkr_mp/hooks_sim.lua:467: in function 'do_tick'",
+    "\tall/simulation.lua:120: in function 'update'",
+}, "\n")
+local s_c1 = telemetry.build_summary(make_clean_report({ reason = "crash", crash = { traceback = tb_v1 } }))
+local s_c2 = telemetry.build_summary(make_clean_report({ reason = "crash", crash = { traceback = tb_v2_shifted } }))
+check(s_c1.fingerprint == s_c2.fingerprint and s_c1.fp_hash == s_c2.fp_hash,
+    "crash fingerprint stays identical when line numbers shift (" .. tostring(s_c1.fingerprint) .. " vs " .. tostring(s_c2.fingerprint) .. ")")
+check(s_c1.fingerprint:find("412", 1, true) == nil and s_c1.fingerprint:find("boot.lua", 1, true) == nil,
+    "crash fingerprint strips line numbers and boot.lua wrapper")
+check(s_c1.crash_loc == "hooks_sim.lua:412" and s_c2.crash_loc == "hooks_sim.lua:467",
+    "crash_loc preserves exact file:line separately (" .. tostring(s_c1.crash_loc) .. ", " .. tostring(s_c2.crash_loc) .. ")")
+check(s_c1.env_noise == false, "clean crash report has env_noise=false")
+
+local tb_wrapped = table.concat({
+    '[string "kr_mp/hooks.lua"]:88: bad argument #1 to \'pairs\' (table expected, got nil)',
+    "stack traceback:",
+    "\t[C]: in function 'pairs'",
+    "\tkr_mp/hooks.lua:88: in function 'wrap_fn'",
+    "\t[C]: in function 'xpcall'",
+    "\tkr_mp/coop.lua:519: in function 'on_tick_begin'",
+}, "\n")
+local s_cw = telemetry.build_summary(make_clean_report({ reason = "crash", crash = { traceback = tb_wrapped } }))
+check(s_cw.crash_loc == "coop.lua:519", "wrapper-originated crash resolves crash_loc to app frame coop.lua:519 (" .. tostring(s_cw.crash_loc) .. ")")
+check(s_cw.fingerprint == "CRASH:coop.lua:on_tick_begin:bad_arg:pairs",
+    "wrapper-originated crash skips hooks.lua/xpcall (" .. tostring(s_cw.fingerprint) .. ")")
+
+local tb_dyn1 = "kr_mp/commands.lua:310: invalid entity #14285 at 0x02a4f9c0 (gold=1250)\nstack traceback:\n\tkr_mp/commands.lua:310: in function 'exec_turn'"
+local tb_dyn2 = "kr_mp/commands.lua:342: invalid entity #99999 at 0xdeadbeef (gold=50)\nstack traceback:\n\tkr_mp/commands.lua:342: in function 'exec_turn'"
+local s_d1 = telemetry.build_summary(make_clean_report({ reason = "crash", crash = { traceback = tb_dyn1 } }))
+local s_d2 = telemetry.build_summary(make_clean_report({ reason = "crash", crash = { traceback = tb_dyn2 } }))
+check(s_d1.fingerprint == s_d2.fingerprint and s_d1.fp_hash == s_d2.fp_hash,
+    "crash fingerprint normalizes dynamic hex addresses, entity IDs, and numbers")
+
+local tb_boot_only = "kr_mp/boot.lua:812: attempt to index field 'overlay' (a nil value)\nstack traceback:\n\tkr_mp/boot.lua:812: in function 'draw'"
+local s_cb = telemetry.build_summary(make_clean_report({ reason = "crash", crash = { traceback = tb_boot_only } }))
+check(s_cb.crash_loc == "boot.lua:812" and s_cb.fingerprint == "CRASH:boot.lua:draw:nil_index:overlay",
+    "boot-only crash falls back to boot.lua without line number (" .. tostring(s_cb.fingerprint) .. ")")
+
+-- 6B. SKILL: fingerprint strips dynamic stage number, player id & want/live numbers
+local s_sk1 = telemetry.build_summary(make_clean_report({
+    match = { level_idx = 59, level_name = "L59", last_tick = 500 },
+    blackbox = { cfg = { hero_skills = { p2 = { mode = "custom", levels = { solar_stones = 0 } } } } },
+    runtime_snapshot = { heroes = { { pid = 2, tpl = "hero_dragon_sun", skills = { solar_stones = { lv = 2 } } } } },
+}))
+local s_sk2 = telemetry.build_summary(make_clean_report({
+    match = { level_idx = 12, level_name = "L12", last_tick = 900 },
+    blackbox = { cfg = { hero_skills = { p1 = { mode = "custom", levels = { solar_stones = 1 } } } } },
+    runtime_snapshot = { heroes = { { pid = 1, tpl = "hero_dragon_sun", skills = { solar_stones = { lv = 3 } } } } },
+}))
+check(s_sk1.fingerprint == "SKILL:hero_dragon_sun.solar_stones" and s_sk1.fingerprint == s_sk2.fingerprint,
+    "SKILL: fingerprint strips dynamic stage/player/level numbers (" .. tostring(s_sk1.fingerprint) .. ")")
+check(s_sk1.skill_mismatch == "P2:hero_dragon_sun.solar_stones(want=0,live=2)",
+    "skill_mismatch retains exact debug details")
+
+-- 6C. DESYNC: (same arch) vs DESYNC_XARCH: (known different arch) vs unknown peer arch
+local desync_obj = { tick = 1200, local_sub = base_h.sub, remote_sub = enemy_h.sub }
+local s_same_arch = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    env = { mod_version = "2.5.13", os = "Windows", is_android = false },
+    network = { mode = "sakura", peer_mod_ver = "2.5.13", peer_os = "Windows" },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_same_arch.fingerprint == "DESYNC:L59:enemy" and s_same_arch.env_noise == false,
+    "same-arch clean DESYNC uses DESYNC: prefix (" .. tostring(s_same_arch.fingerprint) .. ")")
+
+local s_xarch = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    env = { mod_version = "2.5.13", os = "Windows", is_android = false },
+    network = { mode = "online", peer_mod_ver = "2.5.13", peer_os = "Android" },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_xarch.fingerprint == "DESYNC_XARCH:L59:enemy" and s_xarch.env_noise == false,
+    "cross-arch clean DESYNC uses DESYNC_XARCH: prefix (" .. tostring(s_xarch.fingerprint) .. ")")
+check(s_xarch.arch == "x86_64" and s_xarch.peer_arch == "arm64", "summary exposes inferred arch & peer_arch")
+
+local s_unknown_arch = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    env = { mod_version = "2.5.13", os = "Windows", is_android = false },
+    network = { mode = "online", peer_mod_ver = "2.5.13", peer_os = "Linux" },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_unknown_arch.fingerprint == "DESYNC:L59:enemy",
+    "unknown peer arch does NOT falsely mark DESYNC_XARCH: (" .. tostring(s_unknown_arch.fingerprint) .. ")")
+
+-- 6D. ENV_NOISE: isolation (modified core file, missing file, explicit modified, vs UH.lua-only)
+local s_mod_core = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    integrity = { status = "modified", modified = { "kr_mp/coop.lua(ABCDEF1234)" }, missing = {} },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_mod_core.env_noise == true and s_mod_core.fingerprint == "ENV_NOISE:DESYNC:L59:enemy",
+    "modified kr_mp file triggers env_noise=true and ENV_NOISE: prefix")
+
+local s_mod_missing = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    integrity = { status = "modified", modified = {}, missing = { "kr_mp/hooks_sim.lua" } },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_mod_missing.env_noise == true and s_mod_missing.fingerprint == "ENV_NOISE:DESYNC:L59:enemy",
+    "missing kr_mp file triggers env_noise=true and ENV_NOISE: prefix")
+
+local s_mod_explicit = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    integrity = { status = "modified" },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_mod_explicit.env_noise == true and s_mod_explicit.fingerprint == "ENV_NOISE:DESYNC:L59:enemy",
+    "explicit status=modified without file list triggers env_noise=true")
+
+local s_mod_uh_only = telemetry.build_summary(make_clean_report({
+    reason = "desync",
+    integrity = { status = "modified", modified = { "UH.lua(1122334455)" }, missing = {} },
+    match = { level_idx = 59, level_name = "L59", desync = desync_obj },
+}))
+check(s_mod_uh_only.env_noise == false and s_mod_uh_only.fingerprint == "DESYNC:L59:enemy",
+    "UH.lua-only loader edit does not hide real DESYNC behind ENV_NOISE:")
 
 os.execute('powershell -NoProfile -Command "if (Test-Path \'' .. tmp_root .. '\') { Remove-Item -Recurse -Force \'' .. tmp_root .. '\' }"')
 print(string.format("VERIFY_DIAGNOSTICS_V2: PASS=%d FAIL=%d", pass, fail))
