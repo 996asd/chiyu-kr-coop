@@ -430,8 +430,10 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
         self.peer_connected = peer_ok
         self.local_ready = true
         self.peer_ready = peer_ok
+        if self.chat then self.chat:close_input(true) end
         self.open = false
         self.sub_modal = nil
+        if self.set_focus then self:set_focus(nil) end
         self:save_prefs()
         if peer_ok and self.clear_selftest_ui then self:clear_selftest_ui() end
         if peer_ok and self:is_room_link_alive() then
@@ -474,6 +476,7 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
     self.view = "room"
     self.sub_modal = nil
     self.open = true
+    if self.set_focus then self:set_focus(nil) end
     if self.role == "host" and not self.transport:is_online() then
         self:broadcast_room_state()
     end
@@ -611,6 +614,7 @@ function M.host_start_match(self, is_chain)
         if self.chat then self.chat:close_input(true) end
         self.open = false
         self.sub_modal = nil
+        if self.set_focus then self:set_focus(nil) end
         self.coop:prepare_match(1, cfg)
     end
     return true

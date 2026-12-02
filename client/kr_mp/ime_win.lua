@@ -19,7 +19,11 @@ local M = {
     _sdl2 = nil,
     _ui_mgr = nil,
     _guids = nil,
+    _saved_himcs = {},   -- hwnd_key -> { hwnd = ptr, himc = ptr } for Win32 IMM32 detach/restore
+    _desired_enabled = nil, -- nil | true | false (single source of truth for text-input state)
+    _sdl_ime_primed = false, -- true once SDL2's lazy IME_Init ran with keyboard focus + valid HIMC
     _mock_provider = nil, -- optional test hook: fn() -> { candidates={...}, selection=1, page=1, page_count=1, reading="" }
+    _mock_win_ime = nil,  -- optional test hook for headless Win32 HIMC / SDL focus unit tests
 }
 
 local MAX_SHOW_CANDIDATES = 9
@@ -110,11 +114,15 @@ local CDEFS = {
     "void SysFreeString(uint16_t* bstrString);",
     "void* GetActiveWindow(void);",
     "void* GetFocus(void);",
+    "int32_t IsWindow(void* hWnd);",
     "void* ImmGetContext(void* hWnd);",
     "int32_t ImmReleaseContext(void* hWnd, void* hIMC);",
+    "void* ImmAssociateContext(void* hWnd, void* hIMC);",
+    "int32_t ImmAssociateContextEx(void* hWnd, void* hIMC, uint32_t dwFlags);",
     "uint32_t ImmGetCandidateListW(void* hIMC, uint32_t deIndex, void* lpCandList, uint32_t dwBufLen);",
     "int32_t ImmNotifyIME(void* hIMC, uint32_t dwAction, uint32_t dwIndex, uint32_t dwValue);",
     "void SDL_ClearComposition(void);",
+    "void* SDL_GetKeyboardFocus(void);",
     "const char* SDL_GetHint(const char* name);",
 }
 
@@ -379,7 +387,142 @@ function M.poll_candidates()
     return nil
 end
 
+local NI_CLOSECANDIDATE = 0x0011
+local NI_COMPOSITIONSTR = 0x0015
+local CPS_CANCEL = 0x0004
+local IACE_DEFAULT = 0x0010
+
+local function resolve_win_hwnd()
+    local mk = M._mock_win_ime
+    if type(mk) == "table" and type(mk.get_hwnd) == "function" then
+        return mk.get_hwnd()
+    end
+    if not M.init() or not M._user32 then return nil end
+    local ok, hwnd = pcall(function()
+        local h = M._user32.GetFocus()
+        if h == nil then h = M._user32.GetActiveWindow() end
+        return h
+    end)
+    return ok and hwnd or nil
+end
+
+local function has_sdl_keyboard_focus()
+    local mk = M._mock_win_ime
+    if type(mk) == "table" and type(mk.has_sdl_focus) == "function" then
+        return mk.has_sdl_focus() == true
+    end
+    if not M.init() or not M._sdl2 then return false end
+    local ok, kf = pcall(function() return M._sdl2.SDL_GetKeyboardFocus() end)
+    return ok and kf ~= nil
+end
+
+local function prune_dead_himcs()
+    if type(M._mock_win_ime) == "table" then return end
+    if not M._user32 then return end
+    for k, rec in pairs(M._saved_himcs) do
+        if type(rec) ~= "table" or rec.hwnd == nil then
+            M._saved_himcs[k] = nil
+        else
+            local ok, alive = pcall(function() return M._user32.IsWindow(rec.hwnd) end)
+            if ok and alive == 0 then
+                M._saved_himcs[k] = nil
+            end
+        end
+    end
+end
+
+local function detach_win_ime(hwnd)
+    if hwnd == nil then return false end
+    local key = tostring(hwnd)
+    local mk = M._mock_win_ime
+    if type(mk) == "table" then
+        local cur = mk.get_himc and mk.get_himc(hwnd) or nil
+        if cur == nil then return false end
+        if mk.cancel_comp then mk.cancel_comp(cur) end
+        M._saved_himcs[key] = { hwnd = hwnd, himc = cur }
+        local prev = mk.associate and mk.associate(hwnd, nil) or nil
+        if prev ~= nil then M._saved_himcs[key] = { hwnd = hwnd, himc = prev } end
+        return true
+    end
+    if not M._imm32 then return false end
+    local changed = false
+    pcall(function()
+        local cur = M._imm32.ImmGetContext(hwnd)
+        if cur == nil then return end
+        M._imm32.ImmNotifyIME(cur, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+        M._imm32.ImmNotifyIME(cur, NI_CLOSECANDIDATE, 0, 0)
+        M._imm32.ImmReleaseContext(hwnd, cur)
+        prune_dead_himcs()
+        M._saved_himcs[key] = { hwnd = hwnd, himc = cur }
+        local prev = M._imm32.ImmAssociateContext(hwnd, nil)
+        if prev ~= nil then M._saved_himcs[key] = { hwnd = hwnd, himc = prev } end
+        changed = true
+    end)
+    return changed
+end
+
+local function attach_win_ime(hwnd)
+    if hwnd == nil then return false end
+    local key = tostring(hwnd)
+    local mk = M._mock_win_ime
+    if type(mk) == "table" then
+        local cur = mk.get_himc and mk.get_himc(hwnd) or nil
+        if cur ~= nil then return false end
+        local rec = M._saved_himcs[key]
+        if rec and rec.himc ~= nil and mk.associate then
+            mk.associate(hwnd, rec.himc)
+            if mk.get_himc and mk.get_himc(hwnd) ~= nil then return true end
+        end
+        if mk.associate_default then
+            mk.associate_default(hwnd)
+            return true
+        end
+        return false
+    end
+    if not M._imm32 then return false end
+    local changed = false
+    pcall(function()
+        local cur = M._imm32.ImmGetContext(hwnd)
+        if cur ~= nil then
+            M._imm32.ImmReleaseContext(hwnd, cur)
+            return
+        end
+        local rec = M._saved_himcs[key]
+        if rec and rec.himc ~= nil then
+            M._imm32.ImmAssociateContext(hwnd, rec.himc)
+            local chk = M._imm32.ImmGetContext(hwnd)
+            if chk ~= nil then
+                M._imm32.ImmReleaseContext(hwnd, chk)
+                changed = true
+                return
+            end
+        end
+        M._imm32.ImmAssociateContextEx(hwnd, nil, IACE_DEFAULT)
+        changed = true
+    end)
+    return changed
+end
+
+local function sync_win_ime(want)
+    if type(M._mock_win_ime) ~= "table" and not win_util.is_windows() then
+        return false
+    end
+    local hwnd = resolve_win_hwnd()
+    if hwnd == nil then return false end
+    if want then
+        return attach_win_ime(hwnd)
+    end
+    return detach_win_ime(hwnd)
+end
+
 function M.clear_composition()
+    local mk = M._mock_win_ime
+    if type(mk) == "table" then
+        local hwnd = mk.get_hwnd and mk.get_hwnd() or nil
+        local himc = hwnd and mk.get_himc and mk.get_himc(hwnd) or nil
+        if himc ~= nil and mk.cancel_comp then mk.cancel_comp(himc) end
+        return
+    end
     if not M.init() then return end
     if M._sdl2 then
         pcall(function() M._sdl2.SDL_ClearComposition() end)
@@ -391,13 +534,80 @@ function M.clear_composition()
             if hwnd ~= nil then
                 local himc = M._imm32.ImmGetContext(hwnd)
                 if himc ~= nil then
-                    -- NI_COMPOSITIONSTR = 0x0015, CPS_CANCEL = 0x0004
-                    M._imm32.ImmNotifyIME(himc, 0x0015, 0x0004, 0)
+                    M._imm32.ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                    M._imm32.ImmNotifyIME(himc, NI_CLOSECANDIDATE, 0, 0)
                     M._imm32.ImmReleaseContext(hwnd, himc)
                 end
             end
         end)
     end
+end
+
+-- Single source of truth for enabling/disabling LÖVE text input + Windows IMM32 context isolation.
+-- Works around two SDL 2.28.5 Windows bugs that left the OS Default IME white box stuck at (0,0):
+--   1. WIN_StopTextInput skips IME_Disable when SDL_GetKeyboardFocus()==NULL (e.g. during boot:init).
+--   2. After FL 8.2.0's screen_settings -> load_director setMode() recreates HWND #2, SDL's
+--      IME_Enable/IME_Disable stay locked to destroyed HWND #1 and never detach HWND #2's HIMC.
+function M.set_text_input(enabled, x, y, w, h)
+    local want = (enabled == true)
+    M._desired_enabled = want
+    if want then
+        -- Restore Win32 HIMC BEFORE SDL_StartTextInput so SDL's lazy IME_Init sees a valid HIMC.
+        sync_win_ime(true)
+        if love and love.keyboard and love.keyboard.setTextInput then
+            if x ~= nil and y ~= nil and w ~= nil and h ~= nil then
+                pcall(love.keyboard.setTextInput, true, x, y, w, h)
+            else
+                pcall(love.keyboard.setTextInput, true)
+            end
+        end
+        sync_win_ime(true)
+        if has_sdl_keyboard_focus() then
+            M._sdl_ime_primed = true
+        end
+        return
+    end
+
+    M.clear_composition()
+    local sdl_focused = has_sdl_keyboard_focus()
+    -- If SDL's lazy IME_Init hasn't run while focused yet, ensure HIMC is present during
+    -- SDL_StopTextInput so IME_Init records a valid ime_himc (never poisoning ime_available=false).
+    if sdl_focused and not M._sdl_ime_primed then
+        sync_win_ime(true)
+    end
+    if love and love.keyboard and love.keyboard.setTextInput then
+        pcall(love.keyboard.setTextInput, false)
+    end
+    if sdl_focused then
+        M._sdl_ime_primed = true
+    end
+    -- Guarantee current HWND has HIMC detached even when SDL skipped IME_Disable or targeted HWND #1.
+    sync_win_ime(false)
+end
+
+-- Lightweight self-healing guard for focus gain, initial post-boot frames, setMode(), and stray IME events.
+function M.enforce_state(want, force_sdl)
+    local desired = (want == true)
+    local prev = M._desired_enabled
+    M._desired_enabled = desired
+    if desired then
+        if force_sdl or prev ~= true then
+            M.set_text_input(true)
+            return true
+        end
+        return sync_win_ime(true)
+    end
+    local sdl_active = false
+    if love and love.keyboard and love.keyboard.hasTextInput then
+        local ok_h, v = pcall(love.keyboard.hasTextInput)
+        if ok_h and v == true then sdl_active = true end
+    end
+    local need_prime = (not M._sdl_ime_primed) and has_sdl_keyboard_focus()
+    if force_sdl or sdl_active or prev ~= false or need_prime then
+        M.set_text_input(false)
+        return true
+    end
+    return sync_win_ime(false)
 end
 
 function M.draw_candidate_bar(G, T, ui, fm, info, anchor_x, anchor_y, max_w, opts)
@@ -529,6 +739,11 @@ function M.compute_android_lobby_oy(default_oy, scale, sh, focused_field, focus_
 end
 
 function M.shutdown()
+    -- Restore any detached HIMC on active valid window before process teardown
+    sync_win_ime(true)
+    M._saved_himcs = {}
+    M._desired_enabled = nil
+    M._sdl_ime_primed = false
     if M._ui_mgr ~= nil and M._ffi then
         release_com(M._ffi, M._ui_mgr)
         M._ui_mgr = nil

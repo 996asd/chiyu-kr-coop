@@ -42,6 +42,7 @@ function M.exit_dead_online_room(self, reason_toast)
     self.online_token = nil
     self.view = "home"
     self.sub_modal = nil
+    if self.set_focus then self:set_focus(nil) end
     if self.clear_banner then self:clear_banner() end
     if self.sakura and self.sakura.clear_host_selftest then self.sakura:clear_host_selftest() end
     if self.server_connected and self.transport and self.transport:is_connected() then
@@ -105,6 +106,7 @@ function M.host_lan_room(self)
     self.peer_os = nil
     self.view = "room"
     self.sub_modal = nil
+    if self.set_focus then self:set_focus(nil) end
     self.direct_auto_retry = nil
     self._pending_session_reconnect = false
     if self.clear_banner then self:clear_banner() end
@@ -207,6 +209,7 @@ function M.on_lan_connected(self, target_ip, target_port)
     self.peer_name = "房主 (" .. tostring(target_ip) .. ")"
     self.view = "room"
     self.sub_modal = nil
+    if self.set_focus then self:set_focus(nil) end
     if self.clear_banner then self:clear_banner() end
     self.clipboard_invite = nil
     lobby_prefs.record_recent_addr(self, tostring(target_ip) .. ":" .. tostring(target_port))
@@ -522,6 +525,7 @@ function M.leave_room(self)
     self.online_token = nil
     self.view = "home"
     self.sub_modal = nil
+    if self.set_focus then self:set_focus(nil) end
     if self.clear_banner then self:clear_banner() end
     if self.sakura and self.sakura.clear_host_selftest then self.sakura:clear_host_selftest() end
 
@@ -734,6 +738,7 @@ function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
         self.role = "none"
         self.view = "home"
         self.sub_modal = nil
+        if self.set_focus then self:set_focus(nil) end
         self.transport:close()
         if self.open and self.net_tab == "lan" then self.transport:start_lan_scan() end
         if was_early then

@@ -450,7 +450,6 @@ end
 
 local function update_lobby_ime_rect(lobby, scale, ox, oy)
     if not (lobby.open and lobby.focused_field and lobby._focus_rect_logical) then return end
-    if not (love and love.keyboard and love.keyboard.setTextInput) then return end
     local fr = lobby._focus_rect_logical
     local ix = math.max(0, math.floor(ox + fr.x * scale + 0.5))
     local iy = math.max(0, math.floor(oy + fr.y * scale + 0.5))
@@ -459,7 +458,7 @@ local function update_lobby_ime_rect(lobby, scale, ox, oy)
     local key = string.format("%d,%d,%d,%d", ix, iy, iw, ih)
     if lobby._ime_rect_key ~= key then
         lobby._ime_rect_key = key
-        pcall(love.keyboard.setTextInput, true, ix, iy, iw, ih)
+        ime_win.set_text_input(true, ix, iy, iw, ih)
     end
 end
 

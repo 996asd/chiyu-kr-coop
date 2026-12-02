@@ -4,6 +4,7 @@ local proto = require("kr_mp.proto")
 local fonts = require("kr_mp.fonts")
 local diagnostics = require("kr_mp.diagnostics")
 local win_util = require("kr_mp.win_util")
+local ime_win = require("kr_mp.ime_win")
 
 local boot = {
     initialized = false,
@@ -174,6 +175,10 @@ local function wrap_keyboard_callbacks(self)
         if self.lobby and self.lobby.textedited and self.lobby:textedited(text, start, length) then
             return
         end
+        if (not self:wants_text_input()) and type(text) == "string" and #text > 0 then
+            ime_win.enforce_state(false, true)
+            return
+        end
         if orig_textedited then
             return orig_textedited(text, start, length, ...)
         end
@@ -293,9 +298,13 @@ end
 local function wrap_lifecycle_callbacks(self)
     local orig_focus = love.focus
     love.focus = function(focused, ...)
-        if focused == true and self.lobby and self.lobby.open and self.lobby.view == "home"
-            and self.lobby.check_clipboard_invite then
-            pcall(self.lobby.check_clipboard_invite, self.lobby)
+        if focused == true then
+            local want_ti = self:wants_text_input()
+            ime_win.enforce_state(want_ti, not want_ti)
+            if self.lobby and self.lobby.open and self.lobby.view == "home"
+                and self.lobby.check_clipboard_invite then
+                pcall(self.lobby.check_clipboard_invite, self.lobby)
+            end
         end
         if orig_focus then return orig_focus(focused, ...) end
     end
@@ -307,6 +316,7 @@ local function wrap_lifecycle_callbacks(self)
         if self.server_host then self.server_host:shutdown() end
         if self.voice then self.voice:shutdown() end
         if self.chat and self.chat.shutdown then self.chat:shutdown() end
+        ime_win.shutdown()
         if self.diagnostics and self.diagnostics.shutdown then self.diagnostics:shutdown() end
         -- Do NOT send LEAVE_ROOM on window close so Online matches retain their 300s reconnect window!
         if self.transport then self.transport:close() end
@@ -362,7 +372,23 @@ function boot:is_healthy()
     return self.boot_healthy == true, self.core_errors
 end
 
+function boot:wants_text_input()
+    if self.chat and self.chat:is_typing() then
+        return not (self.chat._defer_textinput == true)
+    end
+    return (self.lobby ~= nil and self.lobby.open == true and self.lobby.focused_field ~= nil)
+end
+
 function boot:on_update(dt)
+    if not self:wants_text_input() then
+        self._ime_guard_accum = (self._ime_guard_accum or 0) + (tonumber(dt) or 0)
+        if (not ime_win._sdl_ime_primed) or self._ime_guard_accum >= 0.25 then
+            self._ime_guard_accum = 0
+            ime_win.enforce_state(false, false)
+        end
+    else
+        self._ime_guard_accum = 0
+    end
     if self.boot_healthy and not self._ota_confirmed then
         self._ota_confirm_frames = (self._ota_confirm_frames or 0) + 1
         if self._ota_confirm_frames >= 30 then
@@ -559,6 +585,9 @@ function boot:on_keypressed(key, isrepeat)
                 return true
             end
         end
+    end
+    if not self:wants_text_input() and not (self.chat and self.chat:is_typing()) then
+        ime_win.enforce_state(false, false)
     end
     return false
 end
@@ -812,8 +841,8 @@ function boot:init(source)
         self:on_hud_action(action_id, arg)
     end)
     self:check_luasocket()
-    -- Disable SDL2's default desktop text-input until an input box focuses (prevents IME hijacking hotkeys).
-    if love and love.keyboard and love.keyboard.setTextInput then pcall(love.keyboard.setTextInput, false) end
+    -- Disable SDL2's default desktop text-input + Win32 IMM32 context until an input box focuses.
+    ime_win.set_text_input(false)
 
     local function record_core_error(tag, err)
         local entry = string.format("%s: %s", tostring(tag), tostring(err))

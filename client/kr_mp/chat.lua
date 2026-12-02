@@ -236,8 +236,8 @@ end
 local function activate_deferred_textinput(self)
     if not self._defer_textinput then return end
     self._defer_textinput = false
-    if self.input_open and love and love.keyboard and love.keyboard.setTextInput then
-        pcall(love.keyboard.setTextInput, true)
+    if self.input_open then
+        ime_win.set_text_input(true)
         self._ime_rect_key = nil
     end
 end
@@ -279,7 +279,7 @@ function chat:shutdown()
 end
 
 local function update_ime_rect(self, sx, sy, sw, sh)
-    if not self.input_open or self._defer_textinput or not love or not love.keyboard or not love.keyboard.setTextInput then
+    if not self.input_open or self._defer_textinput then
         return
     end
     local ix = math.max(0, math.floor(sx + 0.5))
@@ -289,7 +289,7 @@ local function update_ime_rect(self, sx, sy, sw, sh)
     local key = string.format("%d,%d,%d,%d", ix, iy, iw, ih)
     if self._ime_rect_key ~= key then
         self._ime_rect_key = key
-        pcall(love.keyboard.setTextInput, true, ix, iy, iw, ih)
+        ime_win.set_text_input(true, ix, iy, iw, ih)
     end
 end
 
@@ -331,9 +331,7 @@ function chat:open_input(ctx_override, opts)
             self._defer_textinput = false
             self._swallow_open_char = nil
             self._swallow_open_until = 0
-            if love.keyboard.setTextInput then
-                pcall(love.keyboard.setTextInput, true)
-            end
+            ime_win.set_text_input(true)
         end
     end
     self.input_open, self.input_context = true, ctx
@@ -352,16 +350,15 @@ function chat:close_input(silent)
     self._swallow_open_char, self._swallow_open_until = nil, 0
     self._panel_rect, self._buttons, self._consumed_down = nil, {}, false
     if was_open then
-        ime_win.clear_composition()
-    end
-    if was_open and love and love.keyboard then
-        if self._prev_key_repeat ~= nil and love.keyboard.setKeyRepeat then
+        local keep_text_input = (self.lobby and self.lobby.open and self.lobby.focused_field ~= nil)
+        if love and love.keyboard and self._prev_key_repeat ~= nil and love.keyboard.setKeyRepeat then
             pcall(love.keyboard.setKeyRepeat, self._prev_key_repeat)
         end
         self._prev_key_repeat = nil
-        local keep_text_input = (self.lobby and self.lobby.open and self.lobby.focused_field ~= nil)
-        if not keep_text_input and love.keyboard.setTextInput then
-            pcall(love.keyboard.setTextInput, false)
+        if keep_text_input then
+            ime_win.clear_composition()
+        else
+            ime_win.set_text_input(false)
         end
         if not silent then ui.play_sfx("close") end
     end
@@ -656,10 +653,8 @@ function chat:mousepressed(x, y, button)
                         self:close_input(true)
                     end
                 elseif b.id == "chat_input" then
-                    if love and love.keyboard and love.keyboard.setTextInput then
-                        self._ime_rect_key = nil
-                        update_ime_rect(self, b.x, b.y, b.w, b.h)
-                    end
+                    self._ime_rect_key = nil
+                    update_ime_rect(self, b.x, b.y, b.w, b.h)
                 end
                 return true
             end

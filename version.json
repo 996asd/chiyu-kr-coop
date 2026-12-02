@@ -1,10 +1,10 @@
 {
-  "version": "2.6.1",
+  "version": "2.6.2",
   "server_version": "2.6.0",
   "protocol": 3,
   "fl_version": "8.2.0",
   "released_at": "2026-12-02",
-  "notes": "v2.6.1 客户端热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：修复樱花联机三跳自检误报问题（#R-WWBC）——1) 解决樱花建房或 2P 队友已进房后触发「第 1 跳未响应探针」误报的问题，队友进房/重连/开局时自动清除旧自检横幅；2) 优化刚启动隧道时的探针时序，消除隧道尚未就绪导致的抢跑误报。",
+  "notes": "v2.6.2 客户端热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：彻底修复 Windows 未开聊天按键盘左上角弹出原生输入法白框问题（#R-QEKW）——1) 绕开 SDL 2.28.5 双窗口/失焦场景下输入法上下文锁死缺陷，在非输入态彻底抑制原生 IMM32 候选白框弹出；2) 统一战桌弹窗关闭、开局切换与队聊收起时的输入焦点清理，保持中文正常打字与安卓端完整兼容。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "874C05A560AA2B80E595AEB00C7A1A99EF6002B59D80D5C2483E624A62AB1DD8",

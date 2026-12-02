@@ -71,10 +71,12 @@ end
 local BTN_HANDLERS = {}
 
 function BTN_HANDLERS.close(lobby)
+    if lobby.chat and lobby.chat:is_typing() then lobby.chat:close_input(true) end
     lobby.open = false
     lobby.sub_modal = nil
     lobby.prefs_panel_open = false
     lobby._active_slider = nil
+    if lobby.set_focus then lobby:set_focus(nil) end
     if lobby.overlay then lobby.overlay:clear_toast() end
 end
 

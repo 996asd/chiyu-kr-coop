@@ -249,11 +249,12 @@ function lobby:set_focus(field)
         self.ime_text, self.ime_start, self.ime_len, self.ime_candidates = "", 0, 0, nil
         self._ime_rect_key, self._select_all_field = nil, nil
         if field == nil then self._focus_rect_logical = nil end
-        if had_ime and field == nil then ime_win.clear_composition() end
+        if had_ime then ime_win.clear_composition() end
     end
     if field ~= nil and self.chat and self.chat:is_typing() then self.chat:close_input(true) end
+    local want = (field ~= nil and self.open == true)
+        or (self.chat ~= nil and self.chat:is_typing() and not self.chat._defer_textinput)
     if love and love.keyboard then
-        local want = (field ~= nil and self.open == true) or (self.chat ~= nil and self.chat:is_typing())
         if field ~= nil and self.open == true then
             if self._prev_key_repeat == nil and love.keyboard.hasKeyRepeat then
                 local ok_kr, cur_kr = pcall(love.keyboard.hasKeyRepeat)
@@ -264,7 +265,11 @@ function lobby:set_focus(field)
             if love.keyboard.setKeyRepeat then pcall(love.keyboard.setKeyRepeat, self._prev_key_repeat) end
             self._prev_key_repeat = nil
         end
-        if love.keyboard.setTextInput then pcall(love.keyboard.setTextInput, want) end
+    end
+    if want or prev ~= field then
+        ime_win.set_text_input(want)
+    else
+        ime_win.enforce_state(false, false)
     end
 end
 
@@ -503,6 +508,7 @@ function MSG_HANDLERS.ROOM_CREATED(self, msg)
     self.peer_os = nil
     self.view = "room"
     self.sub_modal = nil
+    self:set_focus(nil)
     self.clipboard_invite = nil
     self:clear_banner()
     self:save_session(msg.code, 1, msg.token)
@@ -524,6 +530,7 @@ function MSG_HANDLERS.ROOM_JOINED(self, msg)
     self.peer_name = tostring(msg.host_name or "1P 房主")
     self.view = "room"
     self.sub_modal = nil
+    self:set_focus(nil)
     self.clipboard_invite = nil
     self:clear_banner()
     self:save_session(msg.code, self.local_pid, msg.token)
@@ -585,7 +592,7 @@ function MSG_HANDLERS.ROOM_REJOINED(self, msg)
     if msg.room then self.room = msg.room; ensure_room_defaults(self.room) end
     if self.role == "host" and msg.guest_name then self.peer_name = msg.guest_name
     elseif self.role == "client" and msg.host_name then self.peer_name = msg.host_name end
-    self.view = "room"
+    self.view = "room"; self:set_focus(nil)
     self:save_session(self.online_room_code, self.local_pid, self.online_token)
     self.boot:log("[LOBBY] Auto-rejoined online room #%s as P%d (peer=%s)",
         tostring(self.online_room_code), self.local_pid, tostring(self.peer_connected))
@@ -615,7 +622,7 @@ function MSG_HANDLERS.ROOM_CLOSED(self, msg)
     self.online_token = nil
     self.view = "home"
     self.sub_modal = nil
-    self.open = true
+    self.open = true; self:set_focus(nil)
     self:refresh_online_rooms()
     self.overlay:show_toast("房间已关闭：" .. tostring(msg.reason or "房主退出"), 5)
 end
@@ -642,7 +649,7 @@ function MSG_HANDLERS.RECONNECT_STATE(self, msg)
     end
     if self.chat then self.chat:close_input(true) end
     self.open = false
-    self.sub_modal = nil
+    self.sub_modal = nil; self:set_focus(nil)
     self.coop:prepare_match(self.local_pid, msg.cfg, msg)
 end
 
@@ -792,7 +799,7 @@ function MSG_HANDLERS.WELCOME(self, msg)
     self.local_ready = true
     self.view = "room"
     self.sub_modal = nil
-    self.open = true
+    self.open = true; self:set_focus(nil)
     self.clipboard_invite = nil
     self:clear_banner()
     local ver_warn = record_peer_telemetry(self, msg, "direct_host")
@@ -896,7 +903,7 @@ function MSG_HANDLERS.START_MATCH(self, msg)
     end
     if self.chat then self.chat:close_input(true) end
     self.open = false
-    self.sub_modal = nil
+    self.sub_modal = nil; self:set_focus(nil)
     self.coop:prepare_match(self.local_pid, msg.cfg)
 end
 
