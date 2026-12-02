@@ -1,6 +1,6 @@
 -- KR-MP SakuraFrp Background Worker Threads & Log Parsers (Isolated from 60Hz Sim)
 -- Contains three self-contained love.thread worker scripts + pure log diagnostic helpers:
---   1. PROBE_WORKER_CODE     : Concurrent 3-line TCP latency probe (Default / dx. / yd.)
+--   1. PROBE_WORKER_CODE     : Concurrent 4-line TCP + PROBE_OK latency probe (Default / dx. / yd. / lt.)
 --   2. API_WORKER_CODE       : Opt-in Official OpenAPI v4 client (WinINet / LuaHTTPS)
 --   3. INSTALLER_WORKER_CODE : Official SakuraLauncher.exe & standalone frpc downloader (progress + RFC-1321 MD5)
 local M = {}
@@ -18,6 +18,7 @@ local targets = {
     { id = "default", host = base },
     { id = "dx",      host = "dx." .. base },
     { id = "yd",      host = "yd." .. base },
+    { id = "lt",      host = "lt." .. base },
 }
 
 local function probe_one_blocking(host, p)
@@ -29,14 +30,33 @@ local function probe_one_blocking(host, p)
     local t0 = socket.gettime()
     local ok, cerr = s:connect(ip, p)
     local ms = math.max(1, math.floor((socket.gettime() - t0) * 1000 + 0.5))
-    pcall(s.close, s)
-    if ok == 1 then
-        return { ok = true, ms = ms, host = host }
-    elseif cerr == "timeout" then
-        return { ok = false, err = "timeout" }
-    else
-        return { ok = false, err = "refused" }
+    if ok ~= 1 then
+        pcall(s.close, s)
+        return { ok = false, err = (cerr == "timeout") and "timeout" or "refused" }
     end
+    local host_ready, app_status, host_ver = nil, "legacy_or_busy", nil
+    if type(s.send) == "function" and type(s.receive) == "function" then
+        s:settimeout(1.0)
+        local sent_ok = s:send('{"t":"PROBE"}\n')
+        if sent_ok then
+            local line, rerr, partial = s:receive("*l")
+            local raw = line or partial or ""
+            local b1 = (#raw > 0) and raw:byte(1) or nil
+            if raw:find('"PROBE_OK"', 1, true) then
+                host_ready = (raw:find('"ready":false', 1, true) == nil)
+                app_status = host_ready and "ready" or "busy"
+                host_ver = raw:match('"ver":"([^"]+)"')
+            elseif b1 == 0x15 or b1 == 0x16 or raw:sub(1, 5) == "HTTP/" or raw:find("<html", 1, true) then
+                host_ready = false
+                app_status = "tls_or_http"
+            elseif rerr == "closed" then
+                host_ready = false
+                app_status = "host_not_ready"
+            end
+        end
+    end
+    pcall(s.close, s)
+    return { ok = true, ms = ms, host = host, host_ready = host_ready, app_status = app_status, host_ver = host_ver }
 end
 
 local SUB_PROBE_CODE = [[
@@ -61,14 +81,33 @@ s:settimeout(2.2)
 local t0 = sock_mod.gettime()
 local ok, cerr = s:connect(ip, p)
 local ms = math.max(1, math.floor((sock_mod.gettime() - t0) * 1000 + 0.5))
-pcall(s.close, s)
-if ok == 1 then
-    sch:push({ id = tid, res = { ok = true, ms = ms, host = host } })
-elseif cerr == "timeout" then
-    sch:push({ id = tid, res = { ok = false, err = "timeout" } })
-else
-    sch:push({ id = tid, res = { ok = false, err = "refused" } })
+if ok ~= 1 then
+    pcall(s.close, s)
+    sch:push({ id = tid, res = { ok = false, err = (cerr == "timeout") and "timeout" or "refused" } })
+    return
 end
+local host_ready, app_status, host_ver = nil, "legacy_or_busy", nil
+if type(s.send) == "function" and type(s.receive) == "function" then
+    s:settimeout(1.0)
+    if s:send('{"t":"PROBE"}\n') then
+        local line, rerr, partial = s:receive("*l")
+        local raw = line or partial or ""
+        local b1 = (#raw > 0) and raw:byte(1) or nil
+        if raw:find('"PROBE_OK"', 1, true) then
+            host_ready = (raw:find('"ready":false', 1, true) == nil)
+            app_status = host_ready and "ready" or "busy"
+            host_ver = raw:match('"ver":"([^"]+)"')
+        elseif b1 == 0x15 or b1 == 0x16 or raw:sub(1, 5) == "HTTP/" or raw:find("<html", 1, true) then
+            host_ready = false
+            app_status = "tls_or_http"
+        elseif rerr == "closed" then
+            host_ready = false
+            app_status = "host_not_ready"
+        end
+    end
+end
+pcall(s.close, s)
+sch:push({ id = tid, res = { ok = true, ms = ms, host = host, host_ready = host_ready, app_status = app_status, host_ver = host_ver } })
 ]]
 
 local results = {}
@@ -92,7 +131,7 @@ if can_sub then
         end
     end
     local got = 0
-    local deadline = socket.gettime() + 2.8
+    local deadline = socket.gettime() + 3.6
     while got < launched and socket.gettime() < deadline do
         local ev = sub_ch:pop()
         if type(ev) == "table" and ev.id and type(ev.res) == "table" then
@@ -114,11 +153,28 @@ else
     end
 end
 
+local order = { "default", "dx", "yd", "lt" }
 local best_id, best_ms, best_host = nil, 999999, nil
-for _, id in ipairs({ "default", "dx", "yd" }) do
+local any_ready, any_not_ready, any_tls = false, false, false
+for _, id in ipairs(order) do
     local r = results[id]
-    if r and r.ok and r.ms < best_ms then
-        best_id, best_ms, best_host = id, r.ms, r.host
+    if r and r.ok then
+        if r.host_ready == true then
+            any_ready = true
+            if r.ms < best_ms then best_id, best_ms, best_host = id, r.ms, r.host end
+        elseif r.app_status == "tls_or_http" then
+            any_tls = true
+        elseif r.app_status == "host_not_ready" then
+            any_not_ready = true
+        end
+    end
+end
+if not best_id then
+    for _, id in ipairs(order) do
+        local r = results[id]
+        if r and r.ok and r.app_status ~= "tls_or_http" and r.ms < best_ms then
+            best_id, best_ms, best_host = id, r.ms, r.host
+        end
     end
 end
 
@@ -131,6 +187,9 @@ ch:push({
     best = best_id,
     best_ms = best_ms,
     best_addr = best_host and (best_host .. ":" .. tostring(port)) or nil,
+    any_ready = any_ready,
+    any_not_ready = any_not_ready,
+    any_tls = any_tls,
 })
 ]===]
 
@@ -740,6 +799,7 @@ function M.parse_sakura_log_tail(text, default_name)
                 tunnels[tname] = {
                     name = tname, alive = false, is_http = false,
                     addr = nil, p2p = nil, speed = nil, last_seen = 0,
+                    local_ip = nil, local_port = nil,
                     warn_msg = nil, warn_kind = nil, warn_ts = 0,
                 }
             end
@@ -750,11 +810,19 @@ function M.parse_sakura_log_tail(text, default_name)
             end
             if line:find("自动 HTTPS 已被禁用", 1, true) then
                 t.is_http = false
-            elseif line:find("自动 HTTPS", 1, true) or line:find("加载证书", 1, true) or line:find("生成自签证书", 1, true) then
+            elseif line:find("自动 HTTPS", 1, true) or line:find("加载证书", 1, true) or line:find("生成自签证书", 1, true)
+                or line:find("强制 TLS", 1, true) then
                 t.is_http = true
             end
             if line:find("TCP 隧道启动成功", 1, true) or line:find("隧道启动成功", 1, true) then
                 t.alive = true
+            end
+            local lip, lport = line:match("(%d+%.%d+%.%d+%.%d+):(%d+)")
+            if lip and lport and (line:find("本地", 1, true) or line:find("映射", 1, true) or line:find("127.0.0.1:", 1, true) or line:find("->", 1, true)) then
+                if not (line:find("端口导出", 1, true) or line:find("NAT 开放", 1, true)) then
+                    t.local_ip = lip
+                    t.local_port = tonumber(lport)
+                end
             end
             local spd = line:match("限速已更新:%s*([%w%./%s]+)")
             if spd then t.speed = spd:gsub("%s+$", "") end

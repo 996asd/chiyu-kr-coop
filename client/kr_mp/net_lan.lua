@@ -24,6 +24,8 @@ function net_lan.new(boot)
     self.connect_fallback_addr = nil
     self.connected_at_ts = 0
     self.ever_received_app_msg = false
+    self._peer_connected_emitted = false
+    self._got_probe_msg = false
     self.dns_channel = (love and love.thread and love.thread.getChannel)
         and love.thread.getChannel("kr_mp_lan_dns") or nil
     self.connect_silent = false
@@ -45,6 +47,48 @@ function net_lan.new(boot)
     self.pending_disconnect_reason = nil
     self.rtt_ms = 0
     self.accept_enabled = true
+    -- Pre-allocated hot-path callbacks (zero per-frame closures/tables at 60Hz)
+    self._on_send_err = function(err)
+        self:log("TCP send error: %s", tostring(err))
+        self:handle_peer_disconnect(err)
+    end
+    self._get_peer_sock = function()
+        return self.peer
+    end
+    self._pump_opts = {
+        classify_eof = function(t_now)
+            if self.role == "host" and not self.ever_received_app_msg then
+                return "probe_closed"
+            end
+            local early = (self.role == "client" and not self.ever_received_app_msg
+                and self.connected_at_ts > 0 and (t_now - self.connected_at_ts) < 1.8)
+            return early and "early_eof_refused" or "closed"
+        end,
+        on_closed = function(reason)
+            self:log("Peer disconnected (%s)", reason)
+            self:handle_peer_disconnect(reason)
+        end,
+        on_msg_decoded = function(msg)
+            if self.role == "host" and not self.ever_received_app_msg and type(msg) == "table" and msg.t == "PROBE" then
+                self._got_probe_msg = true
+                return
+            end
+            self.ever_received_app_msg = true
+        end,
+        on_malformed = function(derr, count)
+            self:log("Malformed msg: %s", tostring(derr))
+            if self.role == "host" and not self.ever_received_app_msg and (count or 1) >= 2 then
+                self:log("Dropping non-KR-MP probe from %s (%s, bad_lines=%d)",
+                    tostring(self.peer_ip), tostring(derr), count or 1)
+                self:handle_peer_disconnect("invalid_probe")
+                return true
+            end
+        end,
+        on_watchdog = function(elapsed)
+            self:log("Dead-link watchdog timeout (%.1fs without inbound bytes); closing socket", elapsed)
+            self:handle_peer_disconnect("watchdog_timeout")
+        end,
+    }
     return self
 end
 
@@ -75,6 +119,8 @@ function net_lan:close()
     self.connect_fallback_addr = nil
     self.connected_at_ts = 0
     self.ever_received_app_msg = false
+    self._peer_connected_emitted = false
+    self._got_probe_msg = false
     tcp_stream.reset_io_buffers(self)
     self.last_recv_ts = 0
     self.pending_disconnect_reason = nil
@@ -96,7 +142,7 @@ function net_lan:start_host(port, room_advert)
         end
         local ok, berr = s:bind("0.0.0.0", p)
         if ok then
-            local lok, lerr = s:listen(4)
+            local lok, lerr = s:listen(8)
             if lok then
                 s:settimeout(0)
                 srv = s
@@ -280,17 +326,11 @@ function net_lan:is_lockstep_waiting()
 end
 
 function net_lan:send(msg)
-    return tcp_stream.send(self, self.peer, msg, function(err)
-        self:log("TCP send error: %s", tostring(err))
-        self:handle_peer_disconnect(err)
-    end)
+    return tcp_stream.send(self, self.peer, msg, self._on_send_err)
 end
 
 function net_lan:flush_send()
-    tcp_stream.flush_send(self, self.peer, function(err)
-        self:log("TCP send error: %s", tostring(err))
-        self:handle_peer_disconnect(err)
-    end)
+    tcp_stream.flush_send(self, self.peer, self._on_send_err)
 end
 
 function net_lan:handle_peer_disconnect(reason)
@@ -302,6 +342,8 @@ function net_lan:handle_peer_disconnect(reason)
     tcp_stream.reset_io_buffers(self)
     self.last_recv_ts = 0
     self.peer_ip = nil
+    self._peer_connected_emitted = false
+    self._got_probe_msg = false
     self.state = (self.role == "host" and self.server) and "listening" or "closed"
     self.last_error = "Disconnected: " .. tostring(reason)
     if was_connected then
@@ -380,13 +422,13 @@ function net_lan:_poll_udp_discovery(now)
     end
 end
 
-function net_lan:_poll_host_accept(now, events)
-    if self.role ~= "host" or not self.server or self.peer then return end
+function net_lan:_poll_host_accept(now)
+    if self.role ~= "host" or not self.server or self.peer then return false end
     local client = self.server:accept()
-    if not client then return end
+    if not client then return false end
     if self.accept_enabled == false then
         pcall(client.close, client)
-        return
+        return false
     end
     tcp_stream.configure_socket(client)
     local cip = select(1, client:getpeername()) or "?"
@@ -396,10 +438,41 @@ function net_lan:_poll_host_accept(now, events)
     tcp_stream.reset_io_buffers(self)
     self.connected_at_ts = now
     self.ever_received_app_msg = false
+    self._peer_connected_emitted = false
+    self._got_probe_msg = false
     self.last_ping_ts = now
     self.last_recv_ts = now
-    self:log("Guest connected from %s", tostring(cip))
-    events[#events + 1] = { type = "peer_connected", ip = cip }
+    return true
+end
+
+function net_lan:_finish_host_probe(events)
+    self._got_probe_msg = false
+    for i = #events, 1, -1 do
+        local ev = events[i]
+        if ev and ev.type == "msg" and type(ev.msg) == "table" and ev.msg.t == "PROBE" then
+            table.remove(events, i)
+        end
+    end
+    if self.peer then
+        local reply = proto.encode({
+            t = "PROBE_OK",
+            ver = proto.MOD_VERSION,
+            proto = proto.PROTOCOL_VER,
+            port = self.port,
+            ready = (self.accept_enabled ~= false),
+        })
+        pcall(self.peer.send, self.peer, reply)
+        pcall(self.peer.close, self.peer)
+        self.peer = nil
+    end
+    tcp_stream.reset_io_buffers(self)
+    self.peer_ip = nil
+    self.last_recv_ts = 0
+    self.connected_at_ts = 0
+    self.ever_received_app_msg = false
+    self._peer_connected_emitted = false
+    self.pending_disconnect_reason = nil
+    self.state = self.server and "listening" or "closed"
 end
 
 function net_lan:poll()
@@ -443,9 +516,13 @@ function net_lan:poll()
     end
 
     self:_poll_udp_discovery(now)
-    self:_poll_host_accept(now, events)
 
-    if self.peer and self.state == "connected" then
+    -- Loop up to 5 times so burst carrier/self-test PROBE connections are answered immediately without occupying the 2P seat
+    for _ = 1, 5 do
+        self:_poll_host_accept(now)
+        if not (self.peer and self.state == "connected") then
+            break
+        end
         self:flush_send()
         if not self.peer or self.state ~= "connected" then
             local r = self.pending_disconnect_reason or self.last_error or "send_failed"
@@ -453,45 +530,31 @@ function net_lan:poll()
             events[#events + 1] = { type = "peer_disconnected", reason = r }
             return events
         end
-        local disc = tcp_stream.pump_connected(self, function() return self.peer end, now, events, {
-            classify_eof = function(t_now)
-                if self.role == "host" and not self.ever_received_app_msg then
-                    return "probe_closed"
-                end
-                local early = (self.role == "client" and not self.ever_received_app_msg
-                    and self.connected_at_ts > 0 and (t_now - self.connected_at_ts) < 1.8)
-                return early and "early_eof_refused" or "closed"
-            end,
-            on_closed = function(reason)
-                self:log("Peer disconnected (%s)", reason)
-                self:handle_peer_disconnect(reason)
-            end,
-            on_msg_decoded = function() self.ever_received_app_msg = true end,
-            on_malformed = function(derr, count)
-                self:log("Malformed msg: %s", tostring(derr))
-                if self.role == "host" and not self.ever_received_app_msg and (count or 1) >= 2 then
-                    self:log("Dropping non-KR-MP probe from %s (%s, bad_lines=%d)",
-                        tostring(self.peer_ip), tostring(derr), count or 1)
-                    self:handle_peer_disconnect("invalid_probe")
-                    return true
-                end
-            end,
-            on_watchdog = function(elapsed)
-                self:log("Dead-link watchdog timeout (%.1fs without inbound bytes); closing socket", elapsed)
-                self:handle_peer_disconnect("watchdog_timeout")
-            end,
-        })
-        if not disc and self.peer and self.state == "connected" and self.role == "host"
-            and not self.ever_received_app_msg and (self.connected_at_ts or 0) > 0
-            and (now - self.connected_at_ts) >= 6.0 then
-            self:log("Dropping unauthenticated probe from %s (no KR-MP handshake in %.1fs)",
-                tostring(self.peer_ip), now - self.connected_at_ts)
-            self:handle_peer_disconnect("invalid_probe")
-            self.pending_disconnect_reason = nil
-            disc = "invalid_probe"
-        end
-        if disc then
-            events[#events + 1] = { type = "peer_disconnected", reason = disc }
+        local ev_before = #events
+        local disc = tcp_stream.pump_connected(self, self._get_peer_sock, now, events, self._pump_opts)
+        if self._got_probe_msg then
+            self:_finish_host_probe(events)
+            -- Serve next queued connection (e.g. concurrent 4-line probe or real 2P guest) in this same poll
+        else
+            if self.role == "host" and self.ever_received_app_msg and not self._peer_connected_emitted then
+                self._peer_connected_emitted = true
+                local cip = self.peer_ip or "?"
+                self:log("Guest connected from %s", tostring(cip))
+                table.insert(events, ev_before + 1, { type = "peer_connected", ip = cip })
+            end
+            if not disc and self.peer and self.state == "connected" and self.role == "host"
+                and not self.ever_received_app_msg and (self.connected_at_ts or 0) > 0
+                and (now - self.connected_at_ts) >= 6.0 then
+                self:log("Dropping unauthenticated probe from %s (no KR-MP handshake in %.1fs)",
+                    tostring(self.peer_ip), now - self.connected_at_ts)
+                self:handle_peer_disconnect("invalid_probe")
+                self.pending_disconnect_reason = nil
+                disc = "invalid_probe"
+            end
+            if disc then
+                events[#events + 1] = { type = "peer_disconnected", reason = disc }
+            end
+            break
         end
     end
 

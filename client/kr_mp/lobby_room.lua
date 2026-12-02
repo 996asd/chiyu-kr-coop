@@ -59,6 +59,71 @@ function M.copy_array(t)
     return out
 end
 
+local function unwrap_room(target)
+    if type(target) == "table" and type(target.room) == "table" and target.level_idx == nil then
+        return target.room, target
+    end
+    return target, nil
+end
+
+function M.get_level_mode(room)
+    local r = unwrap_room(room)
+    if type(r) ~= "table" then return 1 end
+    local lvl = tonumber(r.level_idx) or catalog.DEFAULT_LEVEL or 101
+    return catalog.sanitize_level_mode(lvl, r.level_mode)
+end
+
+function M.get_level_mode_label(room)
+    local r = unwrap_room(room)
+    local lvl = (type(r) == "table" and tonumber(r.level_idx)) or catalog.DEFAULT_LEVEL or 101
+    local m = M.get_level_mode(r)
+    return catalog.get_mode_label(lvl, m)
+end
+
+function M.cycle_level_mode(target, maybe_lobby)
+    local r, lobby = unwrap_room(target)
+    if maybe_lobby then lobby = maybe_lobby end
+    if type(r) ~= "table" then return 1, "战役" end
+    if not lobby then
+        local loaded_lb = package.loaded["kr_mp.lobby_ui"]
+        if type(loaded_lb) == "table" and loaded_lb.room == r then
+            lobby = loaded_lb
+        end
+    end
+    M.ensure_room_defaults(r)
+    local modes = catalog.get_supported_modes(r.level_idx)
+    if #modes <= 1 then
+        r.level_mode = 1
+        local lbl = (modes[1] and modes[1].label) or "战役"
+        if lobby and lobby.overlay and lobby.overlay.show_toast then
+            lobby.overlay:show_toast("当前关卡仅支持【" .. lbl .. "】模式。", 2.2)
+        end
+        return 1, lbl
+    end
+    local cur = M.get_level_mode(r)
+    local cur_i = 1
+    for i = 1, #modes do
+        if modes[i].id == cur then
+            cur_i = i
+            break
+        end
+    end
+    local nxt = modes[(cur_i % #modes) + 1]
+    r.level_mode = nxt.id
+    local lbl = nxt.label or catalog.get_mode_label(r.level_idx, nxt.id)
+    if lobby then
+        local msg = "已切换关卡模式：【" .. lbl .. "】"
+        if lobby.role == "host" then
+            if lobby.save_prefs then lobby:save_prefs() end
+            if lobby.broadcast_room_state then lobby:broadcast_room_state() end
+            if lobby.overlay and lobby.overlay.show_toast then lobby.overlay:show_toast(msg, 2.2) end
+        elseif lobby.role == "client" then
+            M.send_guest_room_patch(lobby, { level_mode = nxt.id }, msg)
+        end
+    end
+    return nxt.id, lbl
+end
+
 function M.ensure_room_defaults(r)
     if not r then return end
     if not r.heroes then r.heroes = { catalog.DEFAULT_HERO_1 or 53, catalog.DEFAULT_HERO_2 or 54 } end
@@ -68,7 +133,7 @@ function M.ensure_room_defaults(r)
         r.towers = M.copy_array(catalog.DEFAULT_TOWERS)
     end
     r.level_idx = tonumber(r.level_idx) or 101
-    r.level_mode = tonumber(r.level_mode) or 1
+    r.level_mode = catalog.sanitize_level_mode(r.level_idx, r.level_mode)
     local d = tonumber(r.level_difficulty) or 2
     if d < 1 or d > 4 then d = 2 end
     r.level_difficulty = math.floor(d)
@@ -149,8 +214,17 @@ function M.apply_guest_patch(lobby, patch)
     if tonumber(patch.level_idx) then
         local lv = math.floor(tonumber(patch.level_idx))
         if lv >= 1 and lv <= 999 and lv ~= r.level_idx then
-            r.level_idx = lv; changed = true
+            r.level_idx = lv
+            r.level_mode = catalog.sanitize_level_mode(lv, r.level_mode)
+            changed = true
             toast = "2P 队友已切换关卡：" .. catalog.get_stage_label(lv)
+        end
+    end
+    if tonumber(patch.level_mode) then
+        local lm = catalog.sanitize_level_mode(r.level_idx, tonumber(patch.level_mode))
+        if lm ~= r.level_mode then
+            r.level_mode = lm; changed = true
+            toast = "2P 队友已切换模式：【" .. catalog.get_mode_label(r.level_idx, lm) .. "】"
         end
     end
     if tonumber(patch.level_difficulty) then
@@ -223,6 +297,7 @@ function M.apply_guest_stage(lobby, req_lvl)
         local lvl = math.floor(tonumber(req_lvl) or 0)
         if lvl >= 1 and lvl <= 999 and lvl ~= lobby.room.level_idx then
             lobby.room.level_idx = lvl
+            lobby.room.level_mode = catalog.sanitize_level_mode(lvl, lobby.room.level_mode)
             lobby:save_prefs()
             lobby:broadcast_room_state()
             lobby.overlay:show_toast("2P 队友已切换关卡：" .. catalog.get_stage_label(lvl), 2.5)
@@ -272,6 +347,8 @@ end
 
 function M.on_return_lobby(self, by_pid, room_data, msg)
     self.direct_auto_retry = nil
+    self.online_match_auto_retry = nil
+    self._pending_online_hot_resume = false
     self.online_reconnecting_room = false
     self._pending_lobby_reconnect = false
     if self.overlay then self.overlay.voice_panel_open = false end
@@ -280,6 +357,7 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
         self._pending_chain_stage = nil
         if room_data then self.room = room_data; M.ensure_room_defaults(self.room) end
         self.room.level_idx = pending.level_idx
+        self.room.level_mode = catalog.sanitize_level_mode(pending.level_idx, pending.level_mode or self.room.level_mode)
         M.ensure_room_defaults(self.room)
         local peer_ok = (msg == nil or msg.peer_connected == nil) and true or (msg.peer_connected == true)
         self.peer_connected = peer_ok
@@ -328,7 +406,7 @@ function M.on_return_lobby(self, by_pid, room_data, msg)
     self.overlay:show_toast(string.format("%dP 返回战桌（连接保持不断），可直接换关或再次出征！", tonumber(by_pid) or 0), 3.0)
 end
 
-function M.launch_chain_stage(self, target_level_idx, reason, requested_by_pid)
+function M.launch_chain_stage(self, target_level_idx, reason, requested_by_pid, target_level_mode)
     if self.role ~= "host" then return false end
     local target = math.floor(tonumber(target_level_idx) or 0)
     if target < 1 or target > 999 then return false end
@@ -341,20 +419,38 @@ function M.launch_chain_stage(self, target_level_idx, reason, requested_by_pid)
         return false
     end
     M.ensure_room_defaults(self.room)
+    local req_mode = tonumber(target_level_mode)
+        or (self.coop and self.coop.cfg and tonumber(self.coop.cfg.level_mode))
+        or self.room.level_mode or 1
+    local safe_mode = catalog.sanitize_level_mode(target, req_mode)
     self.room.level_idx = target
+    self.room.level_mode = safe_mode
     local label = catalog.get_stage_label(target)
+    if safe_mode > 1 then
+        label = label .. "【" .. catalog.get_mode_label(target, safe_mode) .. "】"
+    end
     local prefix = (reason == "restart") and "正在原地重开：" or "正在自动进入下一关："
     if self.overlay then self.overlay:show_toast(prefix .. label, 2.5) end
     if self.transport:is_online() and self.server_direct_next_ok ~= true then
-        self._pending_chain_stage = { level_idx = target, reason = reason or "next" }
-        self.boot:log("[LOBBY] Old online server -> silent chain bounce to level=%d (reason=%s)", target, tostring(reason))
+        self._pending_chain_stage = { level_idx = target, level_mode = safe_mode, reason = reason or "next" }
+        self.boot:log("[LOBBY] Old online server -> silent chain bounce to level=%d mode=%d (reason=%s)", target, safe_mode, tostring(reason))
         local sent = self.transport:send({ t = "RETURN_LOBBY", pid = 1 })
         if not sent then self._pending_chain_stage = nil; return false end
         return true
     end
-    self.boot:log("[LOBBY] Direct chaining to level=%d (reason=%s, by=P%d, online=%s)",
-        target, tostring(reason), tonumber(requested_by_pid) or 1, tostring(self.transport:is_online()))
+    self.boot:log("[LOBBY] Direct chaining to level=%d mode=%d (reason=%s, by=P%d, online=%s)",
+        target, safe_mode, tostring(reason), tonumber(requested_by_pid) or 1, tostring(self.transport:is_online()))
     return self:host_start_match(true)
+end
+
+-- Read Jacobson/Karels smoothed SRTT & jitter from active transport backend, falling back cleanly to get_rtt_ms().
+function M.get_smoothed_rtt(tr)
+    local b = tr and tr.backend
+    if b and (b.rtt_samples or 0) > 0 and b.srtt_ms ~= nil then
+        return b.srtt_ms, b.rttvar_ms or 0, b.rtt_ms or b.srtt_ms, b.rtt_samples
+    end
+    local raw = (tr and tr.get_rtt_ms and tr:get_rtt_ms()) or 0
+    return raw, 0, raw, (raw > 0) and 1 or 0
 end
 
 function M.host_start_match(self, is_chain)
@@ -377,7 +473,9 @@ function M.host_start_match(self, is_chain)
     local match_id = string.format("%06d-%06d", os.time() % 1000000, math.random(100000, 999999))
     local slot_snap = self.coop:build_host_slot_snapshot(self.room.heroes, self.room.towers, self.room)
     local delay_turns = M.normalize_delay_turns(self.room.input_delay_turns)
-    local measured_rtt = (self.transport and self.transport:get_rtt_ms()) or 0
+    local user_floor_delay = delay_turns
+    local srtt, rttvar, raw_rtt, samples = M.get_smoothed_rtt(self.transport)
+    local measured_rtt = (samples > 0) and math.floor(srtt + 2.0 * rttvar + 0.5) or raw_rtt
     if not autotest:is_active() then
         if delay_turns < 9 and measured_rtt >= 220 then
             delay_turns = 9
@@ -394,15 +492,20 @@ function M.host_start_match(self, is_chain)
         end
     end
     local turn_ticks, match_delay_turns, weak_net = M.resolve_match_timing(delay_turns)
+    local _, floor_match_delay = M.resolve_match_timing(user_floor_delay)
+    if turn_ticks >= 6 and user_floor_delay < 9 then
+        floor_match_delay = 2
+    end
     local cfg = {
         match_id = match_id,
         level_idx = self.room.level_idx,
-        level_mode = self.room.level_mode or 1,
+        level_mode = M.get_level_mode(self.room),
         level_difficulty = self.room.level_difficulty or 2,
         seed = seed,
         tick_len = 1 / 60,
         turn_ticks = turn_ticks,
         input_delay_turns = match_delay_turns,
+        floor_delay_turns = floor_match_delay,
         weak_net = weak_net,
         econ_mode = self.room.econ_mode,
         tower_mode = self.room.tower_mode,

@@ -334,24 +334,37 @@ local function wrap_main_script_system(hooks, S_sys, E)
     end)
 end
 
+local CATCHUP_BUDGET_SEC = 0.012 -- 12ms wall-clock budget per render frame for headless catch-up
+local CATCHUP_MIN_STEPS = 4
+local CATCHUP_MAX_STEPS = 120
+
 local function step_mp_update(hooks, self_sim, d, dt)
     if hooks.lockstep:is_catching_up() then
         if main and main.handler and main.handler.active_item ~= game then
             return
         end
-        local max_step = 30
+        local min_step = CATCHUP_MIN_STEPS
+        local max_step = CATCHUP_MAX_STEPS
         if hooks.lockstep.blackbox_replay then
             local env_sp = tonumber(os.getenv("KR_MP_BLACKBOX_SPEED"))
             if env_sp and env_sp >= 1 then
-                max_step = math.min(60, math.floor(env_sp))
+                max_step = math.min(CATCHUP_MAX_STEPS, math.floor(env_sp))
+                min_step = math.min(min_step, max_step)
             end
         end
-        for _ = 1, max_step do
+        local get_time = love and love.timer and love.timer.getTime -- lint:allow (frame budget pacing, never affects sim state)
+        local t_start = get_time and get_time() or 0
+        local stepped = 0
+        while stepped < max_step do
             if d.paused or not hooks.lockstep:is_catching_up() then break end
             if not hooks.lockstep:can_step_tick((d.tick or 0) + 1) then break end
             d.dt = TICK_LENGTH
             d.to = 0
             self_sim:do_tick()
+            stepped = stepped + 1
+            if stepped >= min_step and get_time and (get_time() - t_start) >= CATCHUP_BUDGET_SEC then
+                break
+            end
         end
         d.step = false
         return
@@ -697,16 +710,20 @@ local function run_do_tick_body(hooks, self_sim, d)
     end
 
     -- 3. Run all simulation systems in exact order; isolate visual systems & account Co-op gold deltas
+    local headless_catchup = mp_on and hooks.lockstep ~= nil
+        and hooks.lockstep:is_catching_up() and not hooks.lockstep.blackbox_replay
     local sys_cnt = self_sim.systems_on_update_count or #self_sim.systems_on_update
     for i = 1, sys_cnt do
         local sys = self_sim.systems_on_update[i]
         if hooks.VISUAL_SYSTEMS[sys.name] then
-            hooks.local_entity_depth = hooks.local_entity_depth + 1
-            prng:enter_visual()
-            local ok_vs, err_vs = pcall(sys.on_update, sys, tl, d.tick_ts, d)
-            prng:exit_visual()
-            hooks.local_entity_depth = hooks.local_entity_depth - 1
-            if not ok_vs then error(err_vs) end
+            if not (headless_catchup and (sys.name == "sound_events" or sys.name == "texts")) then
+                hooks.local_entity_depth = hooks.local_entity_depth + 1
+                prng:enter_visual()
+                local ok_vs, err_vs = pcall(sys.on_update, sys, tl, d.tick_ts, d)
+                prng:exit_visual()
+                hooks.local_entity_depth = hooks.local_entity_depth - 1
+                if not ok_vs then error(err_vs) end
+            end
         elseif mp_on and sys.name == "tower_upgrade" then
             hooks.coop:before_tower_upgrade(d)
             sys:on_update(tl, d.tick_ts, d)
@@ -769,6 +786,28 @@ local function install_sim_tick_hooks(hooks, sim, km)
     end)
 end
 
+local function install_catchup_audio_guard(hooks, sound_db_ref)
+    local S_db = sound_db_ref
+    if not S_db then
+        local ok_s, loaded = pcall(require, "sound_db")
+        if ok_s then S_db = loaded end
+    end
+    if type(S_db) ~= "table" then return false end
+    return hooks.wrap_once(S_db, "queue", "catchup_mute", function(orig_queue)
+        return function(self_s, id, options)
+            if hooks.lockstep and hooks.lockstep:is_catching_up() and not hooks.lockstep.blackbox_replay then
+                -- Keep looping BGM intact; drop transient SFX bursts during fast-forward catch-up
+                local keep_bgm = (type(id) == "string" and id:sub(1, 5) == "Music")
+                    or (type(options) == "table" and options.loop == true)
+                if not keep_bgm then
+                    return
+                end
+            end
+            return orig_queue(self_s, id, options)
+        end
+    end)
+end
+
 function M.install_simulation(hooks)
     local sim = require("simulation")
     if not sim then return end
@@ -777,6 +816,7 @@ function M.install_simulation(hooks)
     local E = require("entity_db")
 
     if not install_sim_init_hook(hooks, sim, E) then return end
+    install_catchup_audio_guard(hooks)
     if hooks.register_runtime_refresher then
         hooks:register_runtime_refresher("cross_arch", compat.install_cross_arch_determinism_guards)
         hooks:register_runtime_refresher("reinf_drag", compat.wrap_reinf_drag_script_utils)
@@ -854,5 +894,12 @@ function M.install_game(hooks, g)
 
     hooks.boot:log("Game hooks installed successfully (lazy).")
 end
+
+M.CATCHUP_BUDGET_SEC = CATCHUP_BUDGET_SEC
+M.CATCHUP_MIN_STEPS = CATCHUP_MIN_STEPS
+M.CATCHUP_MAX_STEPS = CATCHUP_MAX_STEPS
+M.install_catchup_audio_guard = install_catchup_audio_guard
+M._step_mp_update = step_mp_update
+M._run_do_tick_body = run_do_tick_body
 
 return M

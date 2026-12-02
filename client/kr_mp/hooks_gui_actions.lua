@@ -3,6 +3,7 @@
 -- map pings, clickable props, wave calls, hotkeys) into deterministic lockstep commands.
 local commands = require("kr_mp.commands")
 local prng = require("kr_mp.prng")
+local coop_hud = require("kr_mp.coop_hud")
 
 local M = {}
 
@@ -167,7 +168,9 @@ local function install_power_and_hero_hooks(hooks, game_gui)
                         end
                     end
                     game_gui:set_mode()
-                    hooks:submit_command({ op = "POWER_FIRE", idx = idx, wx = wx, wy = wy })
+                    if hooks:submit_command({ op = "POWER_FIRE", idx = idx, wx = wx, wy = wy }) then
+                        coop_hud.notify_local_action(hooks, "cast", wx, wy)
+                    end
                 end
             end)
 
@@ -204,7 +207,9 @@ local function install_power_and_hero_hooks(hooks, game_gui)
                     end
                 end
                 game_gui:set_mode()
-                hooks:submit_command({ op = "POWER_FIRE", idx = slot, wx = wx, wy = wy })
+                if hooks:submit_command({ op = "POWER_FIRE", idx = slot, wx = wx, wy = wy }) then
+                    coop_hud.notify_local_action(hooks, "cast", wx, wy)
+                end
             end
         end)
 
@@ -280,7 +285,7 @@ local function install_rally_hooks(hooks, game_gui, deps)
 
             if fx and fy then
                 S:queue("GUIPlaceRallyPoint")
-                hooks:submit_command({ op = "TW_RALLY", id = e.id, wx = fx, wy = fy })
+                if hooks:submit_command({ op = "TW_RALLY", id = e.id, wx = fx, wy = fy }) then coop_hud.notify_local_action(hooks, "rally", fx, fy) end
                 if game_gui.g2u then
                     local ux, uy = game_gui:g2u({ x = fx, y = fy })
                     game_gui:show_rally_flag(ux, uy)
@@ -333,7 +338,7 @@ local function install_rally_hooks(hooks, game_gui, deps)
             end
             local fx, fy = clamp_line_search(e.pos.x, e.pos.y, wx, wy, steps, make_nav_rally_check(e))
             if fx and fy then
-                hooks:submit_command({ op = "HERO_RALLY", id = e.id, wx = fx, wy = fy })
+                if hooks:submit_command({ op = "HERO_RALLY", id = e.id, wx = fx, wy = fy }) then coop_hud.notify_local_action(hooks, "move", fx, fy) end
                 game_gui:show_point_confirm(x, y)
                 game_gui:deselect_entity()
                 return true
@@ -359,13 +364,13 @@ local function install_rally_hooks(hooks, game_gui, deps)
 
             local fx, fy = clamp_line_search(e.pos.x, e.pos.y, wx, wy, 200, make_nav_rally_check(e))
             if fx and fy then
-                hooks:submit_command({
+                if hooks:submit_command({
                     op = "REINF_RALLY",
                     id = e.id,
                     sid = e.reinforcement.squad_id,
                     wx = fx,
                     wy = fy,
-                })
+                }) then coop_hud.notify_local_action(hooks, "rally", fx, fy) end
                 if game_gui.g2u then
                     local ux, uy = game_gui:g2u({ x = fx, y = fy })
                     game_gui:show_point_confirm(ux, uy)
@@ -395,7 +400,7 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                 wx, wy = commands.quantize(wx), commands.quantize(wy)
                 local st = game_gui.game and game_gui.game.store
                 if commands.can_place_free_holder(st, wx, wy) then
-                    hooks:submit_command({ op = "TW_FREE_HOLDER", wx = wx, wy = wy })
+                    if hooks:submit_command({ op = "TW_FREE_HOLDER", wx = wx, wy = wy }) then coop_hud.notify_local_action(hooks, "build", wx, wy) end
                     game_gui:show_point_confirm(x, y)
                     game_gui:set_mode()
                     S:queue("GUIPlaceRallyPoint")
@@ -413,7 +418,7 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                         game_gui:show_invalid_point_cross(x, y)
                         return true
                     end
-                    hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "point_confirm", wx = wx, wy = wy })
+                    if hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "point_confirm", wx = wx, wy = wy }) then coop_hud.notify_local_action(hooks, "cast", wx, wy) end
                     game_gui:deselect_entity()
                     return true
                 end
@@ -519,7 +524,9 @@ end
 local TOWER_MENU_HANDLERS = {}
 
 local function handle_tw_upgrade(ctx)
-    ctx.hooks:submit_command({ op = "TW_UPGRADE", id = ctx.entity.id, arg = ctx.item.action_arg })
+    if ctx.hooks:submit_command({ op = "TW_UPGRADE", id = ctx.entity.id, arg = ctx.item.action_arg }) then
+        coop_hud.notify_local_action(ctx.hooks, "build", ctx.entity.pos and ctx.entity.pos.x, ctx.entity.pos and ctx.entity.pos.y)
+    end
     ctx.game_gui:deselect_entity()
 end
 TOWER_MENU_HANDLERS.tw_upgrade = handle_tw_upgrade
@@ -547,6 +554,7 @@ function TOWER_MENU_HANDLERS.upgrade_power(ctx)
     local avail = raw_avail - get_pending_power_gold()
     if avail < cost then
         ctx.inhibit_sounds = true
+        coop_hud.try_request_gold_gap(hooks, ctx.btn, entity, item, cost)
         return
     end
     pending_power_ops[#pending_power_ops + 1] = {
@@ -665,7 +673,11 @@ local function install_tower_menu_hooks(hooks, game_gui, deps)
                 return orig_tmb_click(self_btn)
             end
             if hooks.replay and hooks.replay:is_replaying() then return end
-            if not self_btn.parent or self_btn.parent.tweening or self_btn.click_disabled then return end
+            if not self_btn.parent or self_btn.parent.tweening then return end
+            if self_btn.click_disabled then
+                coop_hud.try_request_gold_gap(hooks, self_btn, self_btn.entity, self_btn.item)
+                return
+            end
 
             local item, entity = self_btn.item, self_btn.entity
             if not item or not entity then

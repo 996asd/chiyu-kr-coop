@@ -5,7 +5,6 @@
 --   Card 2    : Opt-in Official OpenAPI v4 token bar (1-click paste & login), real-name check, 多线 compliance toggle
 --   Bottom    : Either the 4-step interactive onboarding wizard (for new hosts) OR split view (My TCP Tunnels + Paginated Low-Load Nodes)
 local proto = require("kr_mp.proto")
-local proto = require("kr_mp.proto")
 local lobby_prefs = require("kr_mp.lobby_prefs")
 local ui = require("kr_mp.ui_assets")
 
@@ -169,8 +168,11 @@ local function draw_tunnels_and_nodes(ctx, y, tray_h, pub_on)
                 border_w = t.is_krmp and 1.6 or 1.0,
             })
             local st_tag = is_mine and (sk.managed_proc.confirmed and "[独立frpc]" or "[连接中]") or (t.online and "[在线]" or "[离线]")
-            ui.text(string.format("%s %s (:%d)%s", st_tag, t.name, t.local_port, t.p2p_addr and " P2P" or ""),
-                cx + 14, ty + 4, online_now and { 32, 108, 48, 255 } or T.ink_text, fm.tiny_bold, lw - 144, "left")
+            local lip_bad = type(t.local_ip) == "string" and #t.local_ip > 0
+                and t.local_ip:lower() ~= "127.0.0.1" and t.local_ip:lower() ~= "localhost"
+            local lip_tag = lip_bad and (" [IP:" .. t.local_ip .. "!]") or ""
+            ui.text(string.format("%s %s (:%d)%s%s", st_tag, t.name, t.local_port, t.p2p_addr and " P2P" or "", lip_tag),
+                cx + 14, ty + 4, lip_bad and { 166, 46, 36, 255 } or (online_now and { 32, 108, 48, 255 } or T.ink_text), fm.tiny_bold, lw - 144, "left")
             local sub
             if t.addr then
                 sub = format_display_addr(lobby, t.addr)
@@ -324,9 +326,16 @@ function M.draw(ctx)
 
     local sk_managed_err = sk and (sk.managed_last_error or sk.frpc_dl_error) or nil
     local sk_warn = (sk and sk.get_active_warning) and sk:get_active_warning(lobby) or nil
+    local st_res = sk and sk.selftest_result or nil
     if sk_managed_err then
         ui.text("独立版 frpc：" .. tostring(sk_managed_err) .. "（也可点顶部「打开官方樱花」手动开启）",
             cx + 12, y + 51, { 166, 46, 36, 255 }, fm.tiny, cw - 176, "left")
+    elseif st_res and not st_res.ok then
+        ui.text("三跳自检异常：" .. tostring(st_res.summary or st_res.detail or ""),
+            cx + 12, y + 51, { 166, 46, 36, 255 }, fm.tiny_bold, cw - 176, "left")
+    elseif st_res and st_res.ok then
+        ui.text("三跳自检：" .. tostring(st_res.summary),
+            cx + 12, y + 51, { 34, 108, 48, 255 }, fm.tiny_bold, cw - 176, "left")
     elseif sk_warn then
         ui.text(sk_warn, cx + 12, y + 51, { 166, 46, 36, 255 }, fm.tiny, cw - 176, "left")
     else
@@ -397,13 +406,22 @@ function H.sakura_carrier(lobby, btn)
         lobby.ip_input = next_addr
         lobby_prefs.record_recent_addr(lobby, next_addr)
         lobby:save_prefs()
-        local names = { default = "默认线", dx = "电信专线 (dx.)", yd = "移动专线 (yd.)" }
+        local names = { default = "默认线", dx = "电信专线 (dx.)", yd = "移动专线 (yd.)", lt = "联通专线 (lt.)" }
         local shown = (lobby.privacy_mask and lobby.sakura) and lobby.sakura.mask_addr(next_addr) or next_addr
         lobby.overlay:show_toast("已切至樱花" .. (names[btn.carrier] or "默认线") .. "：" .. shown, 2.5)
     end
 end
 function H.sakura_probe(lobby)
     if lobby.sakura then lobby.sakura:start_carrier_probe(lobby.sakura_ip_input or "") end
+end
+function H.sakura_host_selftest(lobby)
+    if not lobby.sakura then return end
+    lobby.sakura:scan_local(true)
+    local port = (lobby.role == "host" and lobby.transport and lobby.transport.get_port and lobby.transport:get_port()) or proto.DEFAULT_TCP_PORT
+    local disp, copy = lobby.sakura:get_host_share_addr(port)
+    if lobby.sakura.start_host_selftest then
+        lobby.sakura:start_host_selftest(lobby, port, copy or disp, { silent = false })
+    end
 end
 function H.open_sakura(lobby)
     if lobby.overlay then lobby.overlay:clear_toast() end

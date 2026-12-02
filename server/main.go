@@ -17,8 +17,11 @@ import (
 )
 
 const (
-	maxFrameBytes = 4 * 1024 * 1024 // Hard 4 MB upper bound per JSON line (anti-OOM)
-	maxMsgsPerSec = 200             // Per-client message rate limit (ample for 60Hz turns + voice + ping)
+	maxFrameBytes      = 4 * 1024 * 1024  // Hard 4 MB upper bound per JSON line (anti-OOM)
+	maxMsgsPerSec      = 200              // Per-client message rate limit (ample for 60Hz turns + voice + ping)
+	clientReadTimeout  = 30 * time.Second // Tightened from 60s to 30s (safely covers client 22s weak-net watchdog)
+	clientWriteTimeout = 15 * time.Second
+	maxWriteCoalesce   = 16 * 1024        // 16 KB application-layer TCP write coalescing cap
 )
 
 var errFrameTooLarge = errors.New("frame exceeds maximum size")
@@ -151,16 +154,74 @@ func (c *Client) Close() {
 }
 
 func (c *Client) writeLoop() {
+	var batch []byte
+	var pending []byte
 	for {
 		select {
 		case <-c.done:
 			return
-		case line := <-c.sendCh:
-			_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			if _, err := c.conn.Write(line); err != nil {
+		default:
+		}
+		var first []byte
+		if pending != nil {
+			first = pending
+			pending = nil
+		} else {
+			select {
+			case <-c.done:
+				return
+			case first = <-c.sendCh:
+			}
+		}
+
+		// Large frame (>= 16 KB) or single ready frame: write directly with zero extra copy.
+		if len(first) >= maxWriteCoalesce {
+			_ = c.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+			if _, err := c.conn.Write(first); err != nil {
 				c.Close()
 				return
 			}
+			continue
+		}
+		var second []byte
+		select {
+		case second = <-c.sendCh:
+		default:
+		}
+		if second == nil {
+			_ = c.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+			if _, err := c.conn.Write(first); err != nil {
+				c.Close()
+				return
+			}
+			continue
+		}
+
+		// Coalesce multiple queued short frames into one <= 16 KB TCP Write syscall (TCP_NODELAY + Write Coalescing).
+		batch = append(batch[:0], first...)
+		if len(batch)+len(second) <= maxWriteCoalesce {
+			batch = append(batch, second...)
+			for len(batch) < maxWriteCoalesce {
+				select {
+				case next := <-c.sendCh:
+					if len(batch)+len(next) <= maxWriteCoalesce {
+						batch = append(batch, next...)
+					} else {
+						pending = next
+						goto flushBatch
+					}
+				default:
+					goto flushBatch
+				}
+			}
+		} else {
+			pending = second
+		}
+	flushBatch:
+		_ = c.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+		if _, err := c.conn.Write(batch); err != nil {
+			c.Close()
+			return
 		}
 	}
 }
@@ -174,7 +235,7 @@ func (c *Client) readLoop() {
 	// Allow large START_MATCH / slot_snapshot / RECONNECT_STATE payloads up to 4 MB per line (strictly bounded)
 	reader := bufio.NewReaderSize(c.conn, 64*1024)
 	for {
-		_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		_ = c.conn.SetReadDeadline(time.Now().Add(clientReadTimeout))
 		line, err := readLineLimited(reader, maxFrameBytes)
 		if err != nil {
 			if errors.Is(err, errFrameTooLarge) {

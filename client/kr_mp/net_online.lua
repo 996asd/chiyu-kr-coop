@@ -35,6 +35,25 @@ function net_online.new(boot, dns_channel_name)
     self.last_poll_ts = 0
     self.pending_disconnect_reason = nil
     self.rtt_ms = 0
+    -- Pre-allocated hot-path callbacks (zero per-frame closures/tables at 60Hz)
+    self._on_send_err = function(err)
+        self:log("TCP send error: %s", tostring(err))
+        self:handle_disconnect(err)
+    end
+    self._get_sock = function()
+        return self.sock
+    end
+    self._pump_opts = {
+        on_closed = function()
+            self:log("Online server connection closed")
+            self:handle_disconnect("closed")
+        end,
+        on_malformed = function(derr) self:log("Malformed server msg: %s", tostring(derr)) end,
+        on_watchdog = function(elapsed)
+            self:log("Dead-link watchdog timeout (%.1fs without inbound bytes); closing server socket", elapsed)
+            self:handle_disconnect("watchdog_timeout")
+        end,
+    }
     return self
 end
 
@@ -142,17 +161,11 @@ function net_online:is_lockstep_waiting()
 end
 
 function net_online:send(msg)
-    return tcp_stream.send(self, self.sock, msg, function(err)
-        self:log("TCP send error: %s", tostring(err))
-        self:handle_disconnect(err)
-    end)
+    return tcp_stream.send(self, self.sock, msg, self._on_send_err)
 end
 
 function net_online:flush_send()
-    tcp_stream.flush_send(self, self.sock, function(err)
-        self:log("TCP send error: %s", tostring(err))
-        self:handle_disconnect(err)
-    end)
+    tcp_stream.flush_send(self, self.sock, self._on_send_err)
 end
 
 function net_online:handle_disconnect(reason)
@@ -241,17 +254,7 @@ function net_online:poll()
         return events
     end
 
-    local disc = tcp_stream.pump_connected(self, function() return self.sock end, now, events, {
-        on_closed = function()
-            self:log("Online server connection closed")
-            self:handle_disconnect("closed")
-        end,
-        on_malformed = function(derr) self:log("Malformed server msg: %s", tostring(derr)) end,
-        on_watchdog = function(elapsed)
-            self:log("Dead-link watchdog timeout (%.1fs without inbound bytes); closing server socket", elapsed)
-            self:handle_disconnect("watchdog_timeout")
-        end,
-    })
+    local disc = tcp_stream.pump_connected(self, self._get_sock, now, events, self._pump_opts)
     if disc then
         events[#events + 1] = { type = "server_disconnected", reason = disc }
     end

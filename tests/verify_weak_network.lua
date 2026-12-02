@@ -217,33 +217,30 @@ check(ls_toasts[#ls_toasts] and ls_toasts[#ls_toasts]:find("弱网", 1, true) ~=
     "2x speed shows gentle weak-net warning toast")
 
 -- ============================================================================
--- 3. Host Auto-Bump Anti-Stall Protection & Cooldown
+-- 3. Host Auto-Bump Anti-Stall Protection & Cooldown (P1-2 fast-up: 2 stalls >=180ms in 20s, 25s cooldown)
 -- ============================================================================
 lockstep:begin_loading(1, { match_id = "m-auto", seed = 3, level_idx = 101, turn_ticks = 3, input_delay_turns = 4 })
 lockstep.phase = "RUNNING"
 lockstep._allow_auto_bump_in_test = true
 lockstep.local_cmd_buf = {}
 
-check(ls_reconnect.on_net_stall_ended(lockstep, 10.0, 350) == false, "Stall <400ms ignored")
-check(ls_reconnect.on_net_stall_ended(lockstep, 11.0, 450) == false, "1st stall >=400ms does not bump yet")
-check(ls_reconnect.on_net_stall_ended(lockstep, 18.0, 520) == false, "2nd stall >=400ms does not bump yet")
-check(ls_reconnect.on_net_stall_ended(lockstep, 25.0, 610) == true, "3rd stall >=400ms within 30s triggers auto-bump!")
+check(ls_reconnect.on_net_stall_ended(lockstep, 10.0, 150) == false, "Stall <180ms ignored")
+check(ls_reconnect.on_net_stall_ended(lockstep, 11.0, 220) == false, "1st stall >=180ms does not bump yet")
+check(ls_reconnect.on_net_stall_ended(lockstep, 18.0, 260) == true, "2nd stall >=180ms within 20s triggers fast auto-bump!")
 check(#lockstep.local_cmd_buf == 1 and lockstep.local_cmd_buf[1].op == "SYNC_DELAY"
     and lockstep.local_cmd_buf[1].delay == 6 and lockstep.local_cmd_buf[1].auto == true,
     "Auto-bump queues deterministic SYNC_DELAY 4 -> 6 with auto=true")
 
--- Simulate execution of auto-bump & verify 45s cooldown blocks immediate re-bump
+-- Simulate execution of auto-bump & verify 25s cooldown blocks immediate re-bump
 lockstep:on_sync_delay_exec(6, 1, true)
 lockstep.local_cmd_buf = {}
-check(ls_reconnect.on_net_stall_ended(lockstep, 35.0, 500) == false, "Cooldown stall #1 blocked")
-check(ls_reconnect.on_net_stall_ended(lockstep, 40.0, 500) == false, "Cooldown stall #2 blocked")
-check(ls_reconnect.on_net_stall_ended(lockstep, 50.0, 500) == false, "3rd stall within 45s cooldown blocked")
+check(ls_reconnect.on_net_stall_ended(lockstep, 25.0, 300) == false, "Cooldown stall #1 blocked")
+check(ls_reconnect.on_net_stall_ended(lockstep, 35.0, 300) == false, "2nd stall within 25s cooldown blocked")
 
--- After 45s cooldown (25 + 45 = 70s), next 3 stalls bump 6 -> 9
+-- After 25s cooldown (18 + 25 = 43s), next 2 stalls bump 6 -> 9
 lockstep._stall_ring = {}
-ls_reconnect.on_net_stall_ended(lockstep, 75.0, 500)
-ls_reconnect.on_net_stall_ended(lockstep, 80.0, 500)
-check(ls_reconnect.on_net_stall_ended(lockstep, 85.0, 500) == true, "After 45s cooldown, 3 stalls bump 6 -> 9")
+ls_reconnect.on_net_stall_ended(lockstep, 50.0, 250)
+check(ls_reconnect.on_net_stall_ended(lockstep, 55.0, 250) == true, "After 25s cooldown, 2 stalls bump 6 -> 9")
 check(lockstep.local_cmd_buf[1] and lockstep.local_cmd_buf[1].delay == 9, "Auto-bump advances 6 -> 9")
 
 -- Never wraps back to 2 at max tier (12)
@@ -251,9 +248,8 @@ lockstep.input_delay_turns = 12
 lockstep._last_auto_bump_ts = -999
 lockstep._stall_ring = {}
 lockstep.local_cmd_buf = {}
-ls_reconnect.on_net_stall_ended(lockstep, 200.0, 500)
-ls_reconnect.on_net_stall_ended(lockstep, 205.0, 500)
-check(ls_reconnect.on_net_stall_ended(lockstep, 210.0, 500) == false and #lockstep.local_cmd_buf == 0,
+ls_reconnect.on_net_stall_ended(lockstep, 200.0, 300)
+check(ls_reconnect.on_net_stall_ended(lockstep, 205.0, 300) == false and #lockstep.local_cmd_buf == 0,
     "Auto-bump never wraps down from max tier 12")
 
 -- Guest (P2) never triggers auto-bump
@@ -261,9 +257,8 @@ lockstep.local_pid = 2
 lockstep.input_delay_turns = 2
 lockstep._last_auto_bump_ts = -999
 lockstep._stall_ring = {}
-ls_reconnect.on_net_stall_ended(lockstep, 300.0, 500)
-ls_reconnect.on_net_stall_ended(lockstep, 305.0, 500)
-check(ls_reconnect.on_net_stall_ended(lockstep, 310.0, 500) == false, "P2 guest never initiates auto-bump")
+ls_reconnect.on_net_stall_ended(lockstep, 300.0, 300)
+check(ls_reconnect.on_net_stall_ended(lockstep, 305.0, 300) == false, "P2 guest never initiates auto-bump")
 
 -- ============================================================================
 -- 4. Dynamic 22s Watchdog & Weak-Net Voice QoS (tcp_stream.lua)

@@ -24,6 +24,63 @@ function M.mask_if_private(lobby, addr)
     return tostring(addr or "")
 end
 
+function M.draw_inline_banner(ctx, y, h_override)
+    local lobby, T, cx, cw, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.font_map, ctx.add_btn
+    local b = lobby.last_banner
+    local bh = h_override or 28
+    if type(b) == "table" and type(b.text) == "string" and #b.text > 0 then
+        local sev = b.severity or "warn"
+        local top_c, bot_c, brd_c, fg_c
+        if sev == "error" then
+            top_c, bot_c, brd_c, fg_c = { 255, 232, 226, 252 }, { 246, 210, 202, 252 }, T.p2_border, { 154, 28, 24, 255 }
+        elseif sev == "ok" then
+            top_c, bot_c, brd_c, fg_c = { 230, 248, 232, 252 }, { 212, 238, 216, 252 }, { 42, 132, 64, 240 }, { 24, 98, 42, 255 }
+        else
+            top_c, bot_c, brd_c, fg_c = { 255, 244, 214, 252 }, { 244, 226, 182, 252 }, { 176, 118, 28, 240 }, { 126, 68, 14, 255 }
+        end
+        ui.draw_parchment_card(cx, y, cw, bh, { top = top_c, bot = bot_c, border = brd_c, border_w = 1.6, radius = 6 })
+        local right_x = cx + cw - 6
+        local btn_h = bh - 6
+        local btn_y = y + 3
+        add_btn("banner_dismiss", "×", right_x - 22, btn_y, 22, btn_h, "parchment", { tiny = true })
+        right_x = right_x - 26
+        local acts = type(b.actions) == "table" and b.actions or {}
+        for i = math.min(#acts, 2), 1, -1 do
+            local a = acts[i]
+            if a and a.label then
+                local aw = math.max(66, math.min(126, math.ceil(ui.font_w(fm.tiny_bold, a.label) + 18)))
+                add_btn("banner_action", a.label, right_x - aw, btn_y, aw, btn_h, a.style or "azure", {
+                    tiny = true, act = a.act, arg = a.arg,
+                })
+                right_x = right_x - aw - 5
+            end
+        end
+        local txt_w = math.max(80, right_x - (cx + 12))
+        local shown = ui.utf8_trunc_head(b.text, math.max(24, math.floor(txt_w / 6.2)), "..")
+        ui.text(shown, cx + 10, y + math.floor((bh - ui.font_h(fm.tiny_bold)) * 0.5), fg_c, fm.tiny_bold, txt_w, "left")
+        return y + bh + 6, true
+    end
+
+    local inv = (lobby.view == "home") and lobby.clipboard_invite or nil
+    if type(inv) == "table" and type(inv.label) == "string" and #inv.label > 0 then
+        ui.draw_parchment_card(cx, y, cw, bh, {
+            top = { 230, 246, 255, 252 }, bot = { 210, 232, 248, 252 },
+            border = T.p1_border, border_w = 1.6, radius = 6,
+        })
+        local disp = (inv.kind == "sakura_addr") and M.mask_if_private(lobby, inv.addr)
+            or (lobby.privacy_mask and ("#" .. tostring(inv.code) .. " @ ***") or inv.label)
+        local btn_h, btn_y = bh - 6, y + 3
+        add_btn("banner_clip_dismiss", "忽略", cx + cw - 48, btn_y, 42, btn_h, "parchment", { tiny = true })
+        add_btn("banner_clip_join", "一键加入", cx + cw - 128, btn_y, 74, btn_h, "battle", { tiny = true })
+        local txt = "检测到剪贴板好友联机口令：" .. disp
+        local txt_w = cw - 144
+        ui.text(ui.utf8_trunc_head(txt, math.max(24, math.floor(txt_w / 6.2)), ".."),
+            cx + 10, y + math.floor((bh - ui.font_h(fm.tiny_bold)) * 0.5), T.p1_border, fm.tiny_bold, txt_w, "left")
+        return y + bh + 6, true
+    end
+    return y, false
+end
+
 local function draw_direct_reconnect_banner(ctx, y)
     local lobby, cx, cw, add_btn = ctx.lobby, ctx.cx, ctx.cw, ctx.add_btn
     if lobby.saved_session ~= nil and lobby.saved_session.mode == "direct" then
@@ -37,13 +94,14 @@ local function draw_direct_reconnect_banner(ctx, y)
     return y, false
 end
 
-local function draw_sakura_host_guest_cards(ctx, y, has_direct_rc, sk_disp, sk_p2p)
+local function draw_sakura_host_guest_cards(ctx, y, compact, sk_disp, sk_p2p)
     local lobby, T, cx, cw, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.font_map, ctx.add_btn
     local sk = lobby.sakura
+    local is_mob = proto.is_android()
     local card_w = math.floor((cw - 14) / 2)
-    local card_h = has_direct_rc and 144 or 154
-    local main_btn_h = has_direct_rc and 31 or 32
-    local main_btn_y = y + card_h - (has_direct_rc and 38 or 40)
+    local card_h = compact and 138 or 154
+    local main_btn_h = compact and 29 or 32
+    local main_btn_y = y + card_h - (compact and 35 or 40)
 
     -- Left Contract: 1P Host
     ui.draw_parchment_card(cx, y, card_w, card_h, {
@@ -51,13 +109,16 @@ local function draw_sakura_host_guest_cards(ctx, y, has_direct_rc, sk_disp, sk_p
         border = T.p1_border, border_w = 2, thumbtack = true,
     })
     ui.draw_pill(cx + 14, y + 10, 142, 20, "1P 房主 · 蓝方旗帜", T.p1_top, T.p1_border, { 242, 250, 255, 255 }, fm.tiny_bold)
-    if sk_disp then
+    if (not is_mob) and sk_disp then
         ui.draw_pill(cx + card_w - 110, y + 10, 96, 20, "已识别隧道 √", { 38, 128, 62, 240 }, { 26, 86, 40, 255 }, { 248, 255, 244, 255 }, fm.tiny_bold)
     else
         ui.draw_pill(cx + card_w - 102, y + 10, 88, 20, "180s 热续传", { 72, 54, 34, 215 }, { 148, 114, 62, 200 }, T.gold_bright, fm.tiny_bold)
     end
-    ui.text("设立樱花直连战桌", cx + 14, y + 35, T.ink_text, fm.hero)
-    if sk_disp then
+    ui.text(is_mob and "手机跨端联机 / 开房" or "设立樱花直连战桌", cx + 14, y + 35, T.ink_text, fm.hero)
+    if is_mob then
+        ui.text("手机作为 2P 可直接在右侧粘贴电脑房主的樱花地址跨端开黑；若手机建房推荐切「公网服务器」或同 Wi-Fi 局域网。",
+            cx + 14, y + 58, T.ink_sub, fm.tiny, card_w - 28, "left")
+    elseif sk_disp then
         local s_line = "已自动抓取隧道：" .. M.mask_if_private(lobby, sk_disp)
         if #s_line > 34 then s_line = ui.utf8_trunc_head(s_line, 33, "..") end
         ui.text(s_line, cx + 14, y + 59, { 34, 108, 48, 255 }, fm.small_bold, card_w - 28, "left")
@@ -68,7 +129,7 @@ local function draw_sakura_host_guest_cards(ctx, y, has_direct_rc, sk_disp, sk_p
         ui.text("在下方启动樱花并开启 TCP 17777 隧道，再点下方建房；内置 180 秒闪断无感热续传与追帧重连。",
             cx + 14, y + 58, T.ink_sub, fm.tiny, card_w - 28, "left")
     end
-    add_btn("host_lan", "创建樱花房间并备战", cx + 14, main_btn_y, card_w - 28, main_btn_h, "battle", { small = false })
+    add_btn("host_lan", is_mob and "创建局域网 / 直连房" or "创建樱花房间并备战", cx + 14, main_btn_y, card_w - 28, main_btn_h, "battle", { small = false })
 
     -- Right Contract: 2P Guest
     local rx = cx + card_w + 14
@@ -95,39 +156,99 @@ local function draw_sakura_host_guest_cards(ctx, y, has_direct_rc, sk_disp, sk_p
 
     if lobby_prefs.supports_sakura_carrier(sk_raw_in) then
         local cur_c = lobby_prefs.get_sakura_carrier(sk_raw_in)
-        local cw4 = math.floor((card_w - 28 - 15) / 4)
-        local cy4 = y + 82
+        local inner_w = card_w - 28
+        local gap5 = 4
+        local cw5 = math.floor((inner_w - gap5 * 4) / 5)
+        local cy5 = y + 82
         local carriers = {
-            { id = "default", lbl = "默认线" },
-            { id = "dx",      lbl = "电信dx" },
-            { id = "yd",      lbl = "移动yd" },
+            { id = "default", lbl = "默认" },
+            { id = "dx",      lbl = "电信" },
+            { id = "yd",      lbl = "移动" },
+            { id = "lt",      lbl = "联通" },
         }
         for ci, cinfo in ipairs(carriers) do
             local act = (cur_c == cinfo.id)
             local lbl = sk and sk:get_probe_label(sk_raw_in, cinfo.id, cinfo.lbl) or cinfo.lbl
-            add_btn("sakura_carrier", lbl, rx + 14 + (ci - 1) * (cw4 + 5), cy4, cw4, 20,
+            add_btn("sakura_carrier", lbl, rx + 14 + (ci - 1) * (cw5 + gap5), cy5, cw5, 20,
                 act and "azure" or "parchment", { tiny = true, carrier = cinfo.id })
         end
-        local pb_lbl = (sk and sk.probe_running) and "测速中.." or "三线测速"
-        add_btn("sakura_probe", pb_lbl, rx + 14 + 3 * (cw4 + 5), cy4, (card_w - 28) - 3 * (cw4 + 5), 20,
+        local pb_lbl = (sk and sk.probe_running) and "测速.." or "四线测速"
+        add_btn("sakura_probe", pb_lbl, rx + 14 + 4 * (cw5 + gap5), cy5, inner_w - 4 * (cw5 + gap5), 20,
             (sk and sk.probe_running) and "wood" or "battle", { tiny = true })
     elseif select(2, proto.split_fallback_addr(sk_raw_in)) ~= nil then
         ui.text("已识别 P2P + 樱花中继双地址：优先直连，不通自动切中继！", rx + 14, y + 84, { 34, 108, 48, 255 }, fm.tiny, card_w - 28, "left")
     elseif lobby_prefs.is_sakura_addr(sk_raw_in) then
         ui.text("已识别樱花免费子域 (.nyat.app)，支持 180 秒热续传与追帧！", rx + 14, y + 84, { 34, 108, 48, 255 }, fm.tiny, card_w - 28, "left")
     else
-        ui.text("整行樱花日志点「粘贴」自动提取，识别后可一键三线测速！", rx + 14, y + 84, T.ink_muted, fm.tiny, card_w - 28, "left")
+        ui.text("整行樱花日志点「粘贴」自动提取，识别后可一键四线测速！", rx + 14, y + 84, T.ink_muted, fm.tiny, card_w - 28, "left")
     end
 
     local lan_connecting = (not lobby.transport:is_online()) and lobby.transport:is_connecting()
     add_btn("join_sakura_ip", lan_connecting and "正在连接房主..." or "立即直连房主战桌", rx + 14, main_btn_y, card_w - 28, main_btn_h, "crimson", { small = false })
-    return y + card_h + 10
+    return y + card_h + 8
 end
 
-local function draw_sakura_control_tray(ctx, y, has_direct_rc, sk_disp, sk_copy, sk_p2p)
+local function draw_sakura_mobile_tray(ctx, y, tray_h)
+    local lobby, T, cx, cw, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.font_map, ctx.add_btn
+    ui.draw_armory_tray(cx, y, cw, tray_h, 9)
+    ui.draw_ping_dot(cx + 18, y + 17, 20, true)
+    ui.print_shadow("手机跨端直连指南（免安装樱花软件）", cx + 30, y + 10, T.gold_bright, nil, nil, nil, fm.small_bold)
+    add_btn("tab_lan", "同Wi-Fi局域网→", cx + cw - 236, y + 6, 108, 22, "parchment", { tiny = true })
+    add_btn("tab_online", "公网房间大厅→", cx + cw - 122, y + 6, 110, 22, "azure", { tiny = true })
+
+    local r2_y = y + 34
+    local rec = lobby.recent_addrs or {}
+    if #rec > 0 then
+        ui.print_shadow("最近联机地址（点击一键直连）：", cx + 14, r2_y, { 238, 214, 168, 235 }, nil, nil, nil, fm.tiny_bold)
+        local chip_y = r2_y + 20
+        local chip_h = math.min(72, math.max(38, (y + tray_h - 12) - chip_y))
+        local count = math.min(#rec, 3)
+        local gap = 8
+        local chip_w = math.floor((cw - 24 - (count - 1) * gap) / count)
+        for ri = 1, count do
+            local addr = rec[ri]
+            local rx_c = cx + 12 + (ri - 1) * (chip_w + gap)
+            local shown = M.mask_if_private(lobby, addr)
+            local disp = (#shown > 24) and ui.utf8_trunc_tail(shown, 21, "...") or shown
+            local tag = lobby_prefs.is_sakura_addr(addr) and "樱花专线" or "直连地址"
+            add_btn("use_recent_addr", tag .. "\n" .. disp, rx_c, chip_y, chip_w, chip_h, "wood", {
+                small = true, addr = addr,
+            })
+        end
+    else
+        local step_h = math.max(66, (y + tray_h - 12) - r2_y)
+        local gap = 10
+        local sw2 = math.floor((cw - 24 - gap) / 2)
+        local cards = {
+            {
+                badge = "1. 复制好友口令或樱花地址", bg = T.p1_top, rim = T.p1_border,
+                body = "电脑房主开好樱花隧道或公网房后，把地址/邀请口令发到微信或 QQ，复制后回到游戏会自动弹出「一键加入」！",
+            },
+            {
+                badge = "2. 四线测速 · 触屏信号轮盘", bg = T.p2_top, rim = T.p2_border,
+                body = "支持默认/电信/移动/联通四线测速自动挑最快线路；战中点顶栏「信号」即可在地图划出四向信号喊救场！",
+            },
+        }
+        for ci, st in ipairs(cards) do
+            local sx = cx + 12 + (ci - 1) * (sw2 + gap)
+            ui.draw_parchment_card(sx, r2_y, sw2, step_h, {
+                top = { 246, 236, 208, 246 }, bot = { 232, 214, 174, 246 },
+                border = { 132, 94, 48, 220 }, border_w = 1.4, radius = 7,
+            })
+            ui.draw_pill(sx + 10, r2_y + 8, sw2 - 20, 20, st.badge, st.bg, st.rim, { 255, 252, 240, 255 }, fm.tiny_bold)
+            ui.text(st.body, sx + 10, r2_y + 34, T.ink_sub, fm.tiny, sw2 - 20, "left")
+        end
+    end
+end
+
+local function draw_sakura_control_tray(ctx, y, compact, sk_disp, sk_copy, sk_p2p)
     local lobby, T, cx, cw, py, ph, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.py, ctx.ph, ctx.font_map, ctx.add_btn
-    local sk = lobby.sakura
     local tray_h = (py + ph - 36) - y
+    if proto.is_android() then
+        draw_sakura_mobile_tray(ctx, y, tray_h)
+        return
+    end
+    local sk = lobby.sakura
     ui.draw_armory_tray(cx, y, cw, tray_h, 9)
     local sk_alive = (sk ~= nil and (sk.managed_proc ~= nil or sk.frpc_running == true))
     ui.draw_ping_dot(cx + 18, y + 17, sk_alive and 15 or 999, sk_alive)
@@ -188,12 +309,13 @@ local function draw_sakura_control_tray(ctx, y, has_direct_rc, sk_disp, sk_copy,
         add_btn("sakura_download_official", "一键装樱花", cx + cw - 114, st_y + 11, 92, 26, "battle", { tiny = true })
     end
 
-    local r2_y = st_y + st_h + 10
+    local r2_y = st_y + st_h + 8
+    local rem_h = (y + tray_h - 10) - r2_y
     local rec = lobby.recent_addrs or {}
-    if #rec > 0 then
+    if #rec > 0 and rem_h >= 46 then
         ui.print_shadow("最近联机樱花地址（点击直接直连）：", cx + 14, r2_y, { 238, 214, 168, 235 }, nil, nil, nil, fm.tiny_bold)
-        local chip_y = r2_y + 20
-        local chip_h = math.min(68, math.max(40, (y + tray_h - 12) - chip_y))
+        local chip_y = r2_y + 18
+        local chip_h = math.min(68, math.max(32, (y + tray_h - 10) - chip_y))
         local count = math.min(#rec, 3)
         local gap = 8
         local chip_w = math.floor((cw - 24 - (count - 1) * gap) / count)
@@ -207,28 +329,28 @@ local function draw_sakura_control_tray(ctx, y, has_direct_rc, sk_disp, sk_copy,
                 tiny = true, addr = addr,
             })
         end
-    else
-        local step_h = math.min(106, math.max(70, (y + tray_h - 12) - r2_y))
+    elseif rem_h >= 62 then
+        local step_h = math.min(106, math.max(62, rem_h))
         local gap = 8
         local sw3 = math.floor((cw - 24 - gap * 2) / 3)
         local steps = {
             {
                 badge = "1. 房主开隧道建房", bg = T.p1_top, rim = T.p1_border,
-                body = has_direct_rc
+                body = compact
                     and "开 TCP 17777 隧道后建房，设置请关「强制TLS」。"
                     or "在樱花开 TCP 17777 隧道后点上方建房；建议关「强制TLS」和「自动HTTPS」降延迟。",
             },
             {
-                badge = "2. 自动识别一键复制", bg = { 38, 128, 62, 245 }, rim = { 26, 86, 40, 255 },
-                body = has_direct_rc
-                    and "自动抓活跃地址；直播开防窥并选「多线」节点。"
-                    or "本机自动抓取活跃隧道地址，点复制发给队友；直播/大群招人请开防窥并选「多线」节点。",
+                badge = "2. 自动识别三跳自检", bg = { 38, 128, 62, 245 }, rim = { 26, 86, 40, 255 },
+                body = compact
+                    and "自动抓取并三跳实测外网通畅；直播请开防窥选多线。"
+                    or "本机自动抓取地址并做三跳外网自检，点复制发给队友；直播/大群招人请开防窥并选「多线」节点。",
             },
             {
-                badge = "3. 队友粘贴三线测速", bg = T.p2_top, rim = T.p2_border,
-                body = has_direct_rc
-                    and "点粘贴自动提取，三线测速选最快线，180s 热续传。"
-                    or "队友复制整行日志点「粘贴」自动提取，可三线测速挑最快线，闪断享 180 秒无感热续传。",
+                badge = "3. 队友粘贴四线测速", bg = T.p2_top, rim = T.p2_border,
+                body = compact
+                    and "点粘贴自动提取，四线测速选最快线，180s 热续传。"
+                    or "队友复制口令或日志点「粘贴」自动提取，可四线测速挑最快线，闪断享 180 秒无感热续传。",
             },
         }
         for si, st in ipairs(steps) do
@@ -237,31 +359,33 @@ local function draw_sakura_control_tray(ctx, y, has_direct_rc, sk_disp, sk_copy,
                 top = { 246, 236, 208, 246 }, bot = { 232, 214, 174, 246 },
                 border = { 132, 94, 48, 220 }, border_w = 1.4, radius = 7,
             })
-            ui.draw_pill(sx + 10, r2_y + 8, sw3 - 20, 20, st.badge, st.bg, st.rim, { 255, 252, 240, 255 }, fm.tiny_bold)
-            ui.text(st.body, sx + 10, r2_y + 34, T.ink_sub, fm.tiny, sw3 - 20, "left")
+            ui.draw_pill(sx + 10, r2_y + 7, sw3 - 20, 19, st.badge, st.bg, st.rim, { 255, 252, 240, 255 }, fm.tiny_bold)
+            ui.text(st.body, sx + 10, r2_y + 30, T.ink_sub, fm.tiny, sw3 - 20, "left")
         end
     end
 end
 
-local function draw_home_sakura(ctx, y)
+local function draw_home_sakura(ctx, y, has_banner)
     local sk = ctx.lobby.sakura
     local has_direct_rc
     y, has_direct_rc = draw_direct_reconnect_banner(ctx, y)
     local sk_disp, sk_copy, sk_p2p = nil, nil, false
     if sk then sk_disp, sk_copy, sk_p2p = sk:get_host_share_addr(proto.DEFAULT_TCP_PORT) end
-    y = draw_sakura_host_guest_cards(ctx, y, has_direct_rc, sk_disp, sk_p2p)
-    draw_sakura_control_tray(ctx, y, has_direct_rc, sk_disp, sk_copy, sk_p2p)
+    local compact = (has_direct_rc or has_banner)
+    y = draw_sakura_host_guest_cards(ctx, y, compact, sk_disp, sk_p2p)
+    draw_sakura_control_tray(ctx, y, compact, sk_disp, sk_copy, sk_p2p)
 end
 
-local function draw_home_lan(ctx, y)
+local function draw_home_lan(ctx, y, has_banner)
     local lobby, T, cx, cw, py, ph, fm, add_btn = ctx.lobby, ctx.T, ctx.cx, ctx.cw, ctx.py, ctx.ph, ctx.font_map, ctx.add_btn
     local has_direct_rc
     y, has_direct_rc = draw_direct_reconnect_banner(ctx, y)
+    local compact = (has_direct_rc or has_banner)
 
     local card_w = math.floor((cw - 14) / 2)
-    local card_h = has_direct_rc and 144 or 154
-    local main_btn_h = has_direct_rc and 31 or 32
-    local main_btn_y = y + card_h - (has_direct_rc and 38 or 40)
+    local card_h = compact and 138 or 154
+    local main_btn_h = compact and 29 or 32
+    local main_btn_y = y + card_h - (compact and 35 or 40)
 
     ui.draw_parchment_card(cx, y, card_w, card_h, {
         top = { 236, 240, 232, 250 }, bot = { 228, 214, 178, 250 },
@@ -383,16 +507,20 @@ local function draw_home_online(ctx, y)
     ui.draw_ping_dot(cx + 18, y + 17, lobby.transport:get_rtt_ms(), lobby.server_connected)
     ui.print_shadow(string.format("公开在线房间大厅 (%d 个房间)", #lobby.online_rooms), cx + 30, y + 10, T.gold_bright, nil, nil, nil, fm.small_bold)
     local sh = lobby.server_host
-    local srv_btn_lbl = (sh and sh.running) and "本机服运行中 √ (管理)" or "一键自建公网服"
-    local srv_btn_w = (sh and sh.running) and 142 or 116
-    add_btn("open_server_host", srv_btn_lbl, cx + cw - srv_btn_w - 10, y + 6, srv_btn_w, 22, "battle", { tiny = true })
+    if not proto.is_android() then
+        local srv_btn_lbl = (sh and sh.running) and "本机服运行中 √ (管理)" or "一键自建公网服"
+        local srv_btn_w = (sh and sh.running) and 142 or 116
+        add_btn("open_server_host", srv_btn_lbl, cx + cw - srv_btn_w - 10, y + 6, srv_btn_w, 22, "battle", { tiny = true })
+    end
 
     if is_connecting then
         ui.text("正在连接并校验公网中继服协议（不卡界面），也可直接修改上方地址后点「连接」。",
             cx + 22, y + math.floor(tray_h * 0.44), { 246, 224, 174, 225 }, fm.small, cw - 44, "center")
     elseif not lobby.server_connected then
-        ui.text("尚未连接公网中继服 · 樱花 17777 直连请切回「樱花联机」页；想零成本自建水友大厅请点右上绿色「一键自建公网服」！",
-            cx + 22, y + math.floor(tray_h * 0.44), { 232, 206, 158, 220 }, fm.small, cw - 44, "center")
+        local empty_tip = proto.is_android()
+            and "尚未连接公网中继服 · 输入群服/朋友公网服地址后点「连接」，或复制好友 KRMP# 邀请口令一键进房！"
+            or "尚未连接公网中继服 · 樱花 17777 直连请切回「樱花联机」页；想零成本自建水友大厅请点右上绿色「一键自建公网服」！"
+        ui.text(empty_tip, cx + 22, y + math.floor(tray_h * 0.44), { 232, 206, 158, 220 }, fm.small, cw - 44, "center")
     elseif #lobby.online_rooms == 0 then
         ui.text("已连接服务器！当前暂无公开房间，可点左上「创建公网房间」或「刷新」。",
             cx + 22, y + math.floor(tray_h * 0.46), { 232, 206, 158, 220 }, fm.small, cw - 44, "center")
@@ -475,10 +603,13 @@ function M.draw_home(ctx)
     G.line(cx, y, cx + cw, y)
     y = y + 10
 
+    local has_banner
+    y, has_banner = M.draw_inline_banner(ctx, y)
+
     if is_sakura then
-        draw_home_sakura(ctx, y)
+        draw_home_sakura(ctx, y, has_banner)
     elseif is_lan then
-        draw_home_lan(ctx, y)
+        draw_home_lan(ctx, y, has_banner)
     else
         draw_home_online(ctx, y)
     end

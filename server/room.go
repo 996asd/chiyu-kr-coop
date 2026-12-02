@@ -70,6 +70,7 @@ type Room struct {
 	History             []SparseTurn        // Archived non-empty finalized turns (<= HighestCompleteTurn)
 	HistoryBytes        int                 // Cumulative byte size of History (capped at maxRoomHistoryBytes)
 	HistoryCapped       bool                // True once History hit maxRoomHistoryBytes
+	HistoryCappedAtTurn int                 // First finalized turn omitted due to maxRoomHistoryBytes (-1 if uncapped)
 	HighestCompleteTurn int
 	Paused              bool
 	GameSpeed           int

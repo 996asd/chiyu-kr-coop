@@ -198,7 +198,7 @@ local mock_hooks = {
         get_tick_reserved_gold = function() return 0 end,
         on_power_fired = function() end,
     },
-    lockstep = { is_active = function() return true end, is_running = function() return true end },
+    lockstep = { is_active = function() return true end, is_running = function() return true end, is_catching_up = function() return false end },
     is_mp_active = function(self) return true end,
     is_sync_active = function(self) return true end,
     ensure_game_and_gui_hooks = function() end,

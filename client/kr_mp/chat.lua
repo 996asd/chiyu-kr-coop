@@ -910,7 +910,7 @@ local function draw_chat_drawer(self, G, T, fm, scale, ox, oy, x, y, w, h, ctx_m
         end
     end
     local cand_max_w = math.min(440, math.max(w - 20, ((love.graphics.getWidth() - ox) / scale) - in_x - 10))
-    ime_win.draw_candidate_bar(G, T, ui, fm, self.ime_candidates, in_x, in_y, cand_max_w)
+    ime_win.draw_candidate_bar(G, T, ui, fm, self.ime_candidates, in_x, in_y, cand_max_w, { input_h = input_h })
     self._buttons = screen_btns
     update_ime_rect(self, ox + in_x * scale, oy + in_y * scale, in_w * scale, input_h * scale)
 end
@@ -957,7 +957,7 @@ function chat:draw(lobby, coop)
         ui.begin_transform(scale, ox, oy)
         if self.input_open then
             local dw, dh = 418, 212
-            local dx, dy = 26, 486 - 58 - dh
+            local dx, dy = 26, ime_win.compute_android_chat_drawer_y("lobby", 486 - 58 - dh, dh, 486)
             draw_chat_drawer(self, G, T, fm, scale, ox, oy, dx, dy, dw, dh, "lobby", mx, my, now)
         else
             self._panel_rect = nil
@@ -975,7 +975,7 @@ function chat:draw(lobby, coop)
         if self.input_open then
             local dw = math.min(324, math.max(240, math.floor(vsw - 24)))
             local dh = math.min(198, math.max(150, bottom_y - 62))
-            local dx, dy = 12, bottom_y - dh
+            local dx, dy = 12, ime_win.compute_android_chat_drawer_y("battle", bottom_y - dh, dh, vsh)
             draw_chat_drawer(self, G, T, fm, scale, 0, 0, dx, dy, dw, dh, "battle", mx, my, now)
         else
             self._panel_rect = nil

@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -808,5 +810,434 @@ func TestTurnBoundsPayloadLimitsAndHistoryCap(t *testing.T) {
 	hub.HandleMessage(guest2, &IncomingMsg{Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken})
 	if msgs := drain(guest2); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
 		t.Fatalf("expected ERROR on cold reconnect when HistoryCapped=true, got %#v", msgs)
+	}
+}
+
+func TestOnlineHotResumeSparseHistoryAndInFlight(t *testing.T) {
+	if clientReadTimeout != 30*time.Second {
+		t.Fatalf("expected tightened clientReadTimeout=30s, got %v", clientReadTimeout)
+	}
+
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	mkClient := func() *Client {
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 256), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case b := <-c.sendCh:
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+
+	// 1. SERVER_HELLO advertises hot_resume_ok=true
+	hub.HandleMessage(host, &IncomingMsg{Type: "HELLO", Proto: ProtocolVer})
+	hello := drain(host)
+	if len(hello) == 0 || hello[0]["t"] != "SERVER_HELLO" || hello[0]["hot_resume_ok"] != true {
+		t.Fatalf("expected SERVER_HELLO with hot_resume_ok=true, got %#v", hello)
+	}
+
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "CREATE_ROOM",
+		Name: "HotRoom",
+		Room: json.RawMessage(`{"name":"HotRoom","level_idx":101}`),
+	})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	r := hub.rooms[code]
+	hostToken := r.Seats[1].Token
+	guestToken := r.Seats[2].Token
+
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "START_MATCH",
+		Cfg:  json.RawMessage(`{"match_id":"hr1","level_idx":101,"seed":999,"turn_ticks":3,"input_delay_turns":2}`),
+	})
+	hub.HandleMessage(host, &IncomingMsg{Type: "LOAD_DONE", Pid: 1, MatchID: "hr1"})
+	hub.HandleMessage(guest, &IncomingMsg{Type: "LOAD_DONE", Pid: 2, MatchID: "hr1"})
+	drain(host)
+	drain(guest)
+
+	// Run turns 2..201 with sparse commands (only 10, 196, 200 non-empty; 195, 197, 198, 199, 201 are empty no-ops!)
+	for turn := 2; turn <= 201; turn++ {
+		c1 := json.RawMessage(`[]`)
+		c2 := json.RawMessage(`[]`)
+		if turn == 10 {
+			c1 = json.RawMessage(`[{"op":"early"}]`)
+		} else if turn == 196 {
+			c1 = json.RawMessage(`[{"op":"p1_196"}]`)
+		} else if turn == 200 {
+			c2 = json.RawMessage(`[{"op":"p2_200"}]`)
+		}
+		tid := turn
+		hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &tid, Cmds: c1})
+		hub.HandleMessage(guest, &IncomingMsg{Type: "TURN", Pid: 2, Turn: &tid, Cmds: c2})
+		if turn%40 == 0 {
+			drain(host)
+			drain(guest)
+		}
+	}
+	drain(host)
+	drain(guest)
+
+	// Host also submits in-flight turns 202 and 203 before guest drops
+	t202, t203 := 202, 203
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &t202, Cmds: json.RawMessage(`[{"op":"p1_202"}]`)})
+	hub.HandleMessage(host, &IncomingMsg{Type: "TURN", Pid: 1, Turn: &t203, Cmds: json.RawMessage(`[{"op":"p1_203"}]`)})
+	drain(host)
+	drain(guest)
+
+	// Guest drops unexpectedly -> server enters waiting_reconnect
+	hub.UnregisterClient(guest)
+	if r.Status != "waiting_reconnect" {
+		t.Fatalf("expected waiting_reconnect after guest drop, got %s", r.Status)
+	}
+	drain(host)
+
+	// 2. Guest hot-resumes from want_from_turn=195 and supplies its locally-buffered turn 202
+	guest2 := mkClient()
+	wantFrom := 195
+	hub.HandleMessage(guest2, &IncomingMsg{
+		Type:         "RECONNECT",
+		Code:         code,
+		Pid:          2,
+		Token:        guestToken,
+		HotResume:    true,
+		MatchID:      "hr1",
+		WantFromTurn: &wantFrom,
+		MyTurns: []HotResumeTurn{
+			{Turn: 202, Cmds: json.RawMessage(`[{"op":"p2_202"}]`)},
+		},
+	})
+	gMsgs := drain(guest2)
+	if len(gMsgs) < 2 || gMsgs[0]["t"] != "RECONNECT_STATE" || gMsgs[0]["hot_resume"] != true {
+		t.Fatalf("expected compact hot-resume RECONNECT_STATE + PEER_RECONNECTED, got %#v", gMsgs)
+	}
+	rs := gMsgs[0]
+	if rs["cfg"] != nil {
+		t.Fatalf("hot-resume RECONNECT_STATE must omit heavy cfg/slot_snapshot")
+	}
+	if int(rs["want_from_turn"].(float64)) != 195 || int(rs["highest_complete_turn"].(float64)) != 202 {
+		t.Fatalf("unexpected hot-resume range: want_from=%v highest=%v", rs["want_from_turn"], rs["highest_complete_turn"])
+	}
+	// Joint scan of r.History (>=195) must yield turns 196, 200, 202 (NOT turn 10!)
+	turnsSlice := rs["turns"].([]any)
+	if len(turnsSlice) != 3 {
+		t.Fatalf("expected 3 sparse turns >=195 (196, 200, 202), got %d: %#v", len(turnsSlice), turnsSlice)
+	}
+	if int(turnsSlice[0].(map[string]any)["turn"].(float64)) != 196 ||
+		int(turnsSlice[1].(map[string]any)["turn"].(float64)) != 200 ||
+		int(turnsSlice[2].(map[string]any)["turn"].(float64)) != 202 {
+		t.Fatalf("unexpected sparse hot-resume turns: %#v", turnsSlice)
+	}
+	// Joint scan of in-flight r.Turns (>=195) must yield turn 203 from P1
+	extraSlice := rs["extra_turns"].([]any)
+	if len(extraSlice) != 1 || int(extraSlice[0].(map[string]any)["turn"].(float64)) != 203 {
+		t.Fatalf("expected 1 in-flight extra_turn (turn 203), got %#v", extraSlice)
+	}
+	if gMsgs[1]["t"] != "PEER_RECONNECTED" || gMsgs[1]["hot_resume"] != true {
+		t.Fatalf("expected PEER_RECONNECTED(hot_resume=true) for guest2, got %#v", gMsgs[1])
+	}
+	// Host must receive relayed P2 turn 202 AND PEER_RECONNECTED(hot_resume=true)
+	hMsgs := drain(host)
+	var sawTurn202, sawPeerReconnected bool
+	for _, m := range hMsgs {
+		if m["t"] == "TURN" && int(m["turn"].(float64)) == 202 && int(m["pid"].(float64)) == 2 {
+			sawTurn202 = true
+		}
+		if m["t"] == "PEER_RECONNECTED" && m["hot_resume"] == true {
+			sawPeerReconnected = true
+		}
+	}
+	if !sawTurn202 || !sawPeerReconnected || r.Status != "running" {
+		t.Fatalf("host missing turn202 (%v) or PEER_RECONNECTED (%v), status=%s", sawTurn202, sawPeerReconnected, r.Status)
+	}
+
+	// 3. Mismatched match_id with hot_resume=true MUST gracefully degrade to full cold RECONNECT_STATE (with cfg)
+	hub.UnregisterClient(guest2)
+	drain(host)
+	guest3 := mkClient()
+	wf3 := 195
+	hub.HandleMessage(guest3, &IncomingMsg{
+		Type:         "RECONNECT",
+		Code:         code,
+		Pid:          2,
+		Token:        guestToken,
+		HotResume:    true,
+		MatchID:      "stale_old_match",
+		WantFromTurn: &wf3,
+	})
+	g3Msgs := drain(guest3)
+	if len(g3Msgs) == 0 || g3Msgs[0]["t"] != "RECONNECT_STATE" || g3Msgs[0]["hot_resume"] == true || g3Msgs[0]["cfg"] == nil {
+		t.Fatalf("expected cold RECONNECT_STATE fallback with cfg on match_id mismatch, got %#v", g3Msgs)
+	}
+	hub.HandleMessage(guest3, &IncomingMsg{Type: "RECONNECT_DONE", Pid: 2, Tick: 609, Hash: "AABBCCDD"})
+	drain(host)
+	drain(guest3)
+
+	// 4. Both peers drop -> first peer waits (peer_ready=false), second peer resumes both!
+	hub.UnregisterClient(host)
+	hub.UnregisterClient(guest3)
+	host2 := mkClient()
+	wfBoth := 203
+	hub.HandleMessage(host2, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 1, Token: hostToken,
+		HotResume: true, MatchID: "hr1", WantFromTurn: &wfBoth,
+	})
+	h2Msgs := drain(host2)
+	if len(h2Msgs) != 1 || h2Msgs[0]["t"] != "RECONNECT_STATE" || h2Msgs[0]["hot_resume"] != true || h2Msgs[0]["peer_ready"] != false {
+		t.Fatalf("expected first reconnecting peer to receive hot RECONNECT_STATE with peer_ready=false only, got %#v", h2Msgs)
+	}
+	guest4 := mkClient()
+	hub.HandleMessage(guest4, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken,
+		HotResume: true, MatchID: "hr1", WantFromTurn: &wfBoth,
+	})
+	h2After := drain(host2)
+	g4After := drain(guest4)
+	if len(h2After) != 1 || h2After[0]["t"] != "PEER_RECONNECTED" || len(g4After) != 2 || g4After[1]["t"] != "PEER_RECONNECTED" {
+		t.Fatalf("expected both peers to resume when second reconnects: h2=%#v g4=%#v", h2After, g4After)
+	}
+
+	// 5. HistoryCapped guard: once HistoryCapped is true, hot-resume is rejected cleanly BEFORE mutating
+	//    seat.Client or deleting in-flight r.Turns (even when want_from_turn > HighestCompleteTurn).
+	r.HistoryCapped = true
+	r.HistoryCappedAtTurn = 150
+	r.Turns[203] = &TurnBucket{Cmds: [3]json.RawMessage{nil, json.RawMessage(`[{"op":"build"}]`), nil}}
+	hub.UnregisterClient(guest4)
+	guest5 := mkClient()
+	wfCapped := 200 // <= HighestCompleteTurn (202): truncated!
+	hub.HandleMessage(guest5, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken,
+		HotResume: true, MatchID: "hr1", WantFromTurn: &wfCapped,
+	})
+	if msgs := drain(guest5); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR when hot_resume want_from_turn <= HighestCompleteTurn under HistoryCapped, got %#v", msgs)
+	}
+	wfInFlightOnly := 203 // > HighestCompleteTurn (202), with MyTurns that would finalize turn 203!
+	hub.HandleMessage(guest5, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken,
+		HotResume: true, MatchID: "hr1", WantFromTurn: &wfInFlightOnly,
+		MyTurns: []HotResumeTurn{{Turn: 203, Cmds: json.RawMessage(`[{"op":"move"}]`)}},
+	})
+	if msgs := drain(guest5); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR when HistoryCapped=true even for want_from_turn > HighestCompleteTurn, got %#v", msgs)
+	}
+	if r.Seats[2].Client != nil || r.Seats[2].Connected || guest5.roomCode != "" || guest5.pid != 0 {
+		t.Fatalf("expected seat & client to remain detached after HistoryCapped rejection")
+	}
+	if r.Turns[203] == nil || r.HighestCompleteTurn != 202 {
+		t.Fatalf("expected in-flight turn 203 preserved when HistoryCapped hot-resume rejected (hct=%d)", r.HighestCompleteTurn)
+	}
+
+	// 6. Cap tripped mid-MyTurns ingestion: seat & client MUST be cleanly detached before returning ERROR.
+	r.HistoryCapped = false
+	r.HistoryCappedAtTurn = -1
+	r.HistoryBytes = maxRoomHistoryBytes - 10
+	guest6 := mkClient()
+	wfMidCap := 203
+	hub.HandleMessage(guest6, &IncomingMsg{
+		Type: "RECONNECT", Code: code, Pid: 2, Token: guestToken,
+		HotResume: true, MatchID: "hr1", WantFromTurn: &wfMidCap,
+		MyTurns: []HotResumeTurn{{Turn: 203, Cmds: json.RawMessage(`[{"op":"move","pad":"0123456789abcdef"}]`)}},
+	})
+	if msgs := drain(guest6); len(msgs) == 0 || msgs[0]["t"] != "ERROR" {
+		t.Fatalf("expected ERROR when MyTurns trips HistoryCapped mid-hot-resume, got %#v", msgs)
+	}
+	if r.Seats[2].Client != nil || r.Seats[2].Connected || guest6.roomCode != "" || guest6.pid != 0 || r.Status != "waiting_reconnect" {
+		t.Fatalf("expected seat & client cleanly detached (waiting_reconnect) when MyTurns trips HistoryCapped mid-hot-resume, status=%s", r.Status)
+	}
+}
+
+func TestGuestLevelModePatchAndMatchFlowRelay(t *testing.T) {
+	hub := NewHubWithLimits(10, 50, 10, 4, 60*time.Second)
+	mkClient := func() *Client {
+		c := &Client{remoteIP: "127.0.0.1", hub: hub, sendCh: make(chan []byte, 64), done: make(chan struct{})}
+		hub.TryRegisterClient(c)
+		return c
+	}
+	drain := func(c *Client) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case b := <-c.sendCh:
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+
+	host := mkClient()
+	guest := mkClient()
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "CREATE_ROOM",
+		Name: "ModeRoom",
+		Room: json.RawMessage(`{"name":"ModeRoom","level_idx":101,"level_mode":1,"level_difficulty":2}`),
+	})
+	code := host.roomCode
+	hub.HandleMessage(guest, &IncomingMsg{Type: "JOIN_ROOM", Code: code})
+	drain(host)
+	drain(guest)
+
+	// 1. Guest SET_GUEST room_patch.level_mode=2 (Heroic) updates RoomJSON & broadcasts ROOM_STATE
+	hub.HandleMessage(guest, &IncomingMsg{
+		Type:      "SET_GUEST",
+		RoomPatch: json.RawMessage(`{"level_mode":2}`),
+	})
+	r := hub.rooms[code]
+	var rm map[string]any
+	if err := json.Unmarshal(r.RoomJSON, &rm); err != nil {
+		t.Fatalf("unmarshal RoomJSON failed: %v", err)
+	}
+	if int(rm["level_mode"].(float64)) != 2 || r.Meta.LevelMode != 2 {
+		t.Fatalf("expected level_mode=2 after guest room_patch, got rm=%#v meta=%#v", rm, r.Meta)
+	}
+	gMsgs := drain(guest)
+	if len(gMsgs) == 0 || gMsgs[0]["t"] != "ROOM_STATE" {
+		t.Fatalf("expected ROOM_STATE broadcast to guest, got %#v", gMsgs)
+	}
+	drain(host)
+
+	// 2. Out-of-range level_mode (0 / 4) in room_patch MUST be rejected while keeping valid value 2
+	hub.HandleMessage(guest, &IncomingMsg{
+		Type:      "SET_GUEST",
+		RoomPatch: json.RawMessage(`{"level_mode":4}`),
+	})
+	_ = json.Unmarshal(r.RoomJSON, &rm)
+	if int(rm["level_mode"].(float64)) != 2 {
+		t.Fatalf("invalid level_mode=4 should be rejected, got %#v", rm["level_mode"])
+	}
+	drain(host)
+	drain(guest)
+
+	// 3. START_MATCH cfg.level_mode=3 (Iron) syncs RoomJSON["level_mode"] and r.Meta.LevelMode
+	hub.HandleMessage(host, &IncomingMsg{
+		Type: "START_MATCH",
+		Cfg:  json.RawMessage(`{"match_id":"lm1","level_idx":251,"level_mode":3,"seed":42,"turn_ticks":3,"input_delay_turns":2}`),
+	})
+	_ = json.Unmarshal(r.RoomJSON, &rm)
+	if int(rm["level_idx"].(float64)) != 251 || int(rm["level_mode"].(float64)) != 3 || r.Meta.LevelMode != 3 {
+		t.Fatalf("expected START_MATCH to sync level_idx=251 level_mode=3, got rm=%#v meta=%#v", rm, r.Meta)
+	}
+	drain(host)
+	drain(guest)
+
+	// 4. MATCH_FLOW relays valid level_mode (1..3) to peer and omits invalid values
+	lvNext, modeBlitz := 252, 2
+	hub.HandleMessage(guest, &IncomingMsg{
+		Type:      "MATCH_FLOW",
+		Action:    "next",
+		LevelIdx:  &lvNext,
+		LevelMode: &modeBlitz,
+	})
+	hMsgs := drain(host)
+	if len(hMsgs) != 1 || hMsgs[0]["t"] != "MATCH_FLOW" || int(hMsgs[0]["level_idx"].(float64)) != 252 || int(hMsgs[0]["level_mode"].(float64)) != 2 {
+		t.Fatalf("expected MATCH_FLOW with level_idx=252 level_mode=2 relayed to host, got %#v", hMsgs)
+	}
+
+	badMode := 9
+	hub.HandleMessage(guest, &IncomingMsg{
+		Type:      "MATCH_FLOW",
+		Action:    "restart",
+		LevelIdx:  &lvNext,
+		LevelMode: &badMode,
+	})
+	hMsgs2 := drain(host)
+	if len(hMsgs2) != 1 || hMsgs2[0]["t"] != "MATCH_FLOW" {
+		t.Fatalf("expected MATCH_FLOW restart relayed, got %#v", hMsgs2)
+	}
+	if _, exists := hMsgs2[0]["level_mode"]; exists {
+		t.Fatalf("invalid level_mode=9 must not be relayed in MATCH_FLOW, got %#v", hMsgs2[0])
+	}
+}
+
+type recordingConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (rc *recordingConn) Write(p []byte) (int, error) {
+	cp := make([]byte, len(p))
+	copy(cp, p)
+	rc.mu.Lock()
+	rc.writes = append(rc.writes, cp)
+	rc.mu.Unlock()
+	return rc.Conn.Write(p)
+}
+
+func TestWriteLoopCoalescing16KB(t *testing.T) {
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	rec := &recordingConn{Conn: srvConn}
+	c := &Client{
+		conn:   rec,
+		sendCh: make(chan []byte, 64),
+		done:   make(chan struct{}),
+	}
+
+	// Pre-fill 12 short frames (~40B each) plus 2 medium frames (~10KB each) to verify both coalescing and 16KB split
+	var expected bytes.Buffer
+	for i := 0; i < 12; i++ {
+		line := []byte(`{"t":"TURN","turn":1,"pid":1,"cmds":[]}` + "\n")
+		expected.Write(line)
+		c.sendCh <- line
+	}
+	med := []byte(`{"t":"PAD","d":"` + strings.Repeat("A", 10*1024) + `"}` + "\n")
+	expected.Write(med)
+	c.sendCh <- med
+	expected.Write(med)
+	c.sendCh <- med
+
+	readDone := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, expected.Len())
+		n := 0
+		for n < len(buf) {
+			k, err := cliConn.Read(buf[n:])
+			n += k
+			if err != nil {
+				break
+			}
+		}
+		readDone <- buf[:n]
+	}()
+
+	go c.writeLoop()
+	got := <-readDone
+	c.Close()
+
+	if !bytes.Equal(got, expected.Bytes()) {
+		t.Fatalf("coalesced byte stream mismatch: got %d bytes, want %d bytes", len(got), expected.Len())
+	}
+	rec.mu.Lock()
+	numWrites := len(rec.writes)
+	var maxSingle int
+	for _, w := range rec.writes {
+		if len(w) > maxSingle {
+			maxSingle = len(w)
+		}
+	}
+	rec.mu.Unlock()
+	if numWrites >= 14 {
+		t.Fatalf("expected 14 queued frames to coalesce into far fewer Write syscalls, got %d writes", numWrites)
+	}
+	if maxSingle > maxWriteCoalesce {
+		t.Fatalf("coalesced Write exceeded 16KB cap: %d > %d", maxSingle, maxWriteCoalesce)
 	}
 }

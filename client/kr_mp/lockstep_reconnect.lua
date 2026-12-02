@@ -1,12 +1,22 @@
--- KR-MP Lockstep Reconnect, SakuraFrp Hot-Resume & Offline Black-Box Catch-Up
--- Extracted from lockstep.lua to keep lockstep core <= 850 lines and cohesive.
+-- KR-MP Lockstep Reconnect, Hot-Resume, Bidirectional Hysteresis Pacing & Offline Black-Box Catch-Up
+-- Extracted from lockstep.lua to keep lockstep core <= 950 lines and cohesive.
 local proto = require("kr_mp.proto")
+local state_hash = require("kr_mp.state_hash")
+local prng = require("kr_mp.prng")
 local deep_copy = proto.deep_copy
 
 local M = {}
 
 local DELAY_TIERS_3 = { 2, 3, 4, 6, 9, 12 } -- 100/150/200/300/450/600ms @ 20Hz (turn_ticks=3)
 local DELAY_TIERS_6 = { 2, 3, 5, 6 }        -- 200/300/500/600ms @ 10Hz macro-turns (turn_ticks=6)
+
+M.STALL_UPSHIFT_MS = 180        -- Stall threshold counted toward fast upshift
+M.STALL_UPSHIFT_WINDOW = 20.0   -- Sliding window (s) for stall-driven upshift
+M.STALL_UPSHIFT_COUNT = 2       -- >= 2 notable stalls within 20s triggers upshift
+M.UPSHIFT_SUSTAIN_SEC = 6.0     -- Sustained srtt+3*rttvar >= 85% buffer before proactive upshift
+M.UPSHIFT_COOLDOWN_SEC = 25.0   -- Minimum interval between consecutive auto-upshifts
+M.DOWNSHIFT_STABLE_SEC = 30.0   -- Continuous zero-stall & low-RTT duration required to step down
+M.DOWNSHIFT_COOLDOWN_SEC = 30.0 -- At most 1 tier drop per 30s (anti-flapping guarantee)
 
 function M.clamp_delay_turns(v, turn_ticks)
     local tt = tonumber(turn_ticks) or proto.TURN_TICKS
@@ -25,6 +35,12 @@ function M.clamp_delay_turns(v, turn_ticks)
     return 2
 end
 
+function M.delay_turns_to_ms(delay_turns, turn_ticks)
+    local tt = tonumber(turn_ticks) or proto.TURN_TICKS
+    local d = M.clamp_delay_turns(delay_turns, tt)
+    return math.floor(d * tt * (1000 / 60) + 0.5)
+end
+
 function M.next_delay_turns(cur, turn_ticks, bump_only)
     local tt = tonumber(turn_ticks) or proto.TURN_TICKS
     local tiers = (tt >= 6) and DELAY_TIERS_6 or DELAY_TIERS_3
@@ -40,37 +56,184 @@ function M.next_delay_turns(cur, turn_ticks, bump_only)
     return bump_only and nil or tiers[1]
 end
 
--- Host-side automatic anti-stall protection: if >=3 net stalls (>=400ms) occur within 30s,
--- queue a deterministic SYNC_DELAY bump (45s cooldown) so both peers step up cleanly together.
-function M.on_net_stall_ended(self, now_t, stall_ms)
-    if not self or not self.active or self.phase ~= "RUNNING" or self.local_pid ~= 1 then
-        return false
+function M.prev_delay_turns(cur, turn_ticks)
+    local tt = tonumber(turn_ticks) or proto.TURN_TICKS
+    local tiers = (tt >= 6) and DELAY_TIERS_6 or DELAY_TIERS_3
+    local clamped = M.clamp_delay_turns(cur, tt)
+    for i = 1, #tiers do
+        if tiers[i] == clamped then
+            return (i > 1) and tiers[i - 1] or nil
+        end
     end
-    if (tonumber(stall_ms) or 0) < 400 then
+    return nil
+end
+
+function M.reset_pacing(self, floor_delay_turns)
+    self._stall_ring = {}
+    self._last_auto_bump_ts = -999
+    self._last_auto_drop_ts = -999
+    self._last_stall_ts = -999
+    self._pacing_srtt = nil
+    self._pacing_rttvar = 0
+    self._pacing_samples = 0
+    self._pacing_high_since = nil
+    self._pacing_stable_since = nil
+    self._last_backend_rtt_samples = 0
+    self._min_auto_delay_turns = M.clamp_delay_turns(
+        floor_delay_turns or self.input_delay_turns or proto.INPUT_DELAY_TURNS,
+        self.turn_ticks
+    )
+end
+
+local function is_auto_pacing_allowed(self)
+    if not self or not self.active or self.phase ~= "RUNNING" or self.local_pid ~= 1 then
         return false
     end
     if not self._allow_auto_bump_in_test
         and (os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA")) then
         return false
     end
+    return true
+end
+
+-- Jacobson/Karels EMA SRTT & RTTVAR feed (alpha=1/8, beta=1/4)
+function M.feed_rtt_sample(self, rtt_ms, now_t)
+    local r = tonumber(rtt_ms)
+    if not self or not r or r ~= r then return false end
+    if r < 0 then r = 0 end
+    local n = (self._pacing_samples or 0) + 1
+    self._pacing_samples = n
+    if n == 1 or self._pacing_srtt == nil then
+        self._pacing_srtt = r
+        self._pacing_rttvar = 0
+    else
+        local diff = math.abs(r - self._pacing_srtt)
+        self._pacing_rttvar = (self._pacing_rttvar or 0) * 0.75 + diff * 0.25
+        self._pacing_srtt = self._pacing_srtt * 0.875 + r * 0.125
+    end
+    if now_t ~= nil then
+        return M.evaluate_pacing(self, now_t)
+    end
+    return false
+end
+
+local function sync_pacing_from_transport(self)
+    local tr = self.transport
+    local b = tr and tr.backend
+    if not b then return end
+    local b_samples = b.rtt_samples or 0
+    if b_samples > 0 and b_samples ~= (self._last_backend_rtt_samples or 0) and b.srtt_ms ~= nil then
+        self._last_backend_rtt_samples = b_samples
+        self._pacing_srtt = b.srtt_ms
+        self._pacing_rttvar = b.rttvar_ms or 0
+        self._pacing_samples = b_samples
+    end
+end
+
+-- Asymmetric hysteresis bidirectional dynamic buffer controller (Host P1 authoritative):
+--   Fast-Up  : srtt + 3*rttvar >= 85% of current buffer continuously for 6s -> step up 1 tier (25s cooldown).
+--   Slow-Down: zero notable stalls for >=30s AND srtt + 3*rttvar <= 65% of next-lower tier (plus 4*rttvar <= 70%)
+--              continuously for 30s -> gently step down 1 tier (never below floor, max 1 drop per 30s).
+function M.evaluate_pacing(self, now_t)
+    if not is_auto_pacing_allowed(self) then
+        return false
+    end
+    sync_pacing_from_transport(self)
+    local samples = self._pacing_samples or 0
+    local srtt = self._pacing_srtt
+    if samples < 3 or srtt == nil then
+        return false
+    end
+    local rttvar = self._pacing_rttvar or 0
     local now = tonumber(now_t) or 0
+    local eff_ms = srtt + 3.0 * rttvar
+    local cur_ms = M.delay_turns_to_ms(self.input_delay_turns, self.turn_ticks)
+
+    -- 1. Proactive fast upshift when smoothed RTT + 3*jitter approaches current buffer ceiling
+    if eff_ms >= cur_ms * 0.85 then
+        self._pacing_stable_since = nil
+        if not self._pacing_high_since then
+            self._pacing_high_since = now
+        elseif (now - self._pacing_high_since) >= M.UPSHIFT_SUSTAIN_SEC
+            and (now - (self._last_auto_bump_ts or -999)) >= M.UPSHIFT_COOLDOWN_SEC then
+            local nxt = M.next_delay_turns(self.input_delay_turns, self.turn_ticks, true)
+            if nxt then
+                self._last_auto_bump_ts = now
+                self._last_auto_drop_ts = now
+                self._pacing_high_since = nil
+                self._pacing_stable_since = nil
+                self._stall_ring = {}
+                self:log("Host proactive auto-bump %d -> %d (srtt=%.1f rttvar=%.1f eff=%.1f >= 85%% of %dms)",
+                    self.input_delay_turns or 2, nxt, srtt, rttvar, eff_ms, cur_ms)
+                return self:queue_local_command({ op = "SYNC_DELAY", delay = nxt, auto = true })
+            end
+        end
+        return false
+    else
+        self._pacing_high_since = nil
+    end
+
+    -- 2. Gentle slow downshift with wide deadband (65% vs 85%) & 30s stability/cooldown gate
+    local floor_d = M.clamp_delay_turns(self._min_auto_delay_turns or self.input_delay_turns, self.turn_ticks)
+    local cur_d = M.clamp_delay_turns(self.input_delay_turns, self.turn_ticks)
+    local prev_d = M.prev_delay_turns(cur_d, self.turn_ticks)
+    if not prev_d or prev_d < floor_d or samples < 5 or self.waiting_for_peer then
+        self._pacing_stable_since = nil
+        return false
+    end
+    local prev_ms = M.delay_turns_to_ms(prev_d, self.turn_ticks)
+    local stall_quiet = (now - (self._last_stall_ts or -999)) >= M.DOWNSHIFT_STABLE_SEC
+    local clearly_below = (eff_ms <= prev_ms * 0.65) and ((srtt + 4.0 * rttvar) <= prev_ms * 0.70)
+    if stall_quiet and clearly_below then
+        if not self._pacing_stable_since then
+            self._pacing_stable_since = now
+        elseif (now - self._pacing_stable_since) >= M.DOWNSHIFT_STABLE_SEC
+            and (now - (self._last_auto_drop_ts or -999)) >= M.DOWNSHIFT_COOLDOWN_SEC
+            and (now - (self._last_auto_bump_ts or -999)) >= M.DOWNSHIFT_COOLDOWN_SEC then
+            self._last_auto_drop_ts = now
+            self._pacing_stable_since = nil
+            self:log("Host gentle auto-drop %d -> %d (srtt=%.1f rttvar=%.1f eff=%.1f <= 65%% of %dms for 30s)",
+                cur_d, prev_d, srtt, rttvar, eff_ms, prev_ms)
+            return self:queue_local_command({ op = "SYNC_DELAY", delay = prev_d, auto = true })
+        end
+    else
+        self._pacing_stable_since = nil
+    end
+    return false
+end
+
+-- Host-side automatic anti-stall protection: if >=2 notable stalls (>=180ms) occur within 20s,
+-- queue a deterministic SYNC_DELAY bump (25s cooldown) so both peers step up cleanly together.
+function M.on_net_stall_ended(self, now_t, stall_ms)
+    if not is_auto_pacing_allowed(self) then
+        return false
+    end
+    local ms = tonumber(stall_ms) or 0
+    if ms < M.STALL_UPSHIFT_MS then
+        return false
+    end
+    local now = tonumber(now_t) or 0
+    self._last_stall_ts = now
+    self._pacing_stable_since = nil
     local ring = self._stall_ring or {}
     local kept = {}
     for i = 1, #ring do
-        if (now - ring[i]) <= 30.0 then
+        if (now - ring[i]) <= M.STALL_UPSHIFT_WINDOW then
             kept[#kept + 1] = ring[i]
         end
     end
     kept[#kept + 1] = now
     self._stall_ring = kept
 
-    if #kept >= 3 and (now - (self._last_auto_bump_ts or -999)) >= 45.0 then
+    if #kept >= M.STALL_UPSHIFT_COUNT and (now - (self._last_auto_bump_ts or -999)) >= M.UPSHIFT_COOLDOWN_SEC then
         local nxt = M.next_delay_turns(self.input_delay_turns, self.turn_ticks, true)
         if nxt then
             self._last_auto_bump_ts = now
+            self._last_auto_drop_ts = now
+            self._pacing_high_since = nil
             self._stall_ring = {}
-            self:log("Host auto-bumping input_delay_turns %d -> %d (3 stalls >=400ms in 30s)",
-                self.input_delay_turns or 2, nxt)
+            self:log("Host auto-bumping input_delay_turns %d -> %d (%d stalls >=%dms in %.0fs)",
+                self.input_delay_turns or 2, nxt, #kept, M.STALL_UPSHIFT_MS, M.STALL_UPSHIFT_WINDOW)
             return self:queue_local_command({ op = "SYNC_DELAY", delay = nxt, auto = true })
         end
     end
@@ -133,7 +296,7 @@ function M.begin_reconnect(self, local_pid, cfg, rc)
         #(rc.turns or {}), #(rc.extra_turns or {}))
 end
 
-function M.finish_catchup(self, tick)
+function M.finish_catchup(self, tick, store)
     if self.blackbox_replay then
         self:log("BLACKBOX_REPLAY_COMPLETE tick=%d target=%d hash=%s matched=%d diffs=%d",
             tick, self.catchup_target_tick, tostring(self.last_hash_hex),
@@ -150,6 +313,22 @@ function M.finish_catchup(self, tick)
             love.event.quit()
         end
         return
+    end
+    -- Compute the authoritative final checkpoint hash once upon arriving at target_tick
+    -- (intermediate hashes during headless catch-up are intentionally skipped to save CPU & RAM).
+    local st = store or (game and game.store)
+    local already_logged_tick = (self.explicit_hash_log == true and self.hash_log_file ~= nil and tick > 0 and tick % 30 == 0 and self.local_hashes[tick] ~= nil)
+    if st and type(st.entities) == "table" then
+        local snap = already_logged_tick and self.local_hashes[tick] or state_hash.compute(st, prng, self.coop)
+        if snap and snap.hash then
+            self.last_hash_hex = snap.hash
+            if tick > 0 and tick % 30 == 0 then
+                self.local_hashes[tick] = snap
+            end
+            if self.hash_log_file and not already_logged_tick then
+                self.hash_log_file:write(state_hash.format_line(snap) .. "\n")
+            end
+        end
     end
     self:log("Fast-forward catch-up COMPLETE at tick=%d (target=%d) hash=%s! Flushing lookahead turns...",
         tick, self.catchup_target_tick, tostring(self.last_hash_hex))
@@ -262,6 +441,111 @@ function M.handle_hot_resume_req(self, msg)
     end
     if self.overlay then
         self.overlay:show_toast("2P 无感热续传成功（0 读条），恢复实时联机！", 3.5)
+    end
+    return true
+end
+
+function M.build_online_hot_resume_req(self, sess)
+    local want_from = self:get_first_missing_remote_turn()
+    return {
+        t = "RECONNECT",
+        code = sess and sess.code or nil,
+        pid = self.local_pid,
+        token = sess and sess.token or nil,
+        hot_resume = true,
+        match_id = self.match_id,
+        current_turn = self.current_turn,
+        want_from_turn = want_from,
+        my_turns = self:collect_local_turns_since(math.max(0, self.current_turn - 2)),
+        proto = proto.PROTOCOL_VER,
+        mod_ver = proto.MOD_VERSION,
+        os = proto.get_os_name(),
+        fl_ver = tostring(KR_FL_VERSION or "8.2.0"),
+        script_hash = proto.compute_script_hash(),
+        tick_len = TICK_LENGTH or (1 / 60),
+    }
+end
+
+-- Apply Go server 0-loading hot-resume delta (sparse finalized r.History + in-flight r.Turns).
+function M.handle_online_hot_resume_state(self, msg)
+    if not self.active or type(msg) ~= "table" or msg.hot_resume ~= true then
+        return false
+    end
+    if msg.match_id and self.match_id and msg.match_id ~= self.match_id then
+        return false
+    end
+    local want_from = math.max(0, tonumber(msg.want_from_turn) or self:get_first_missing_remote_turn())
+    local highest = tonumber(msg.highest_complete_turn) or tonumber(msg.target_turn) or -1
+
+    -- 1. Overlay sparse non-empty finalized turns in [want_from .. highest]
+    local sparse_n = 0
+    for _, ht in ipairs(msg.turns or {}) do
+        local tid = tonumber(ht.turn)
+        if tid and tid >= want_from and tid <= highest then
+            sparse_n = sparse_n + 1
+            self:record_turn(tid, 1, ht.c1 or {})
+            self:record_turn(tid, 2, ht.c2 or {})
+        end
+    end
+    -- 2. All omitted turns in [want_from .. highest] are deterministically double-empty ([], [])
+    for t = want_from, highest do
+        local b = self.turns_received[t]
+        if not b or b[1] == nil then
+            self:record_turn(t, 1, {})
+        end
+        b = self.turns_received[t]
+        if not b or b[2] == nil then
+            self:record_turn(t, 2, {})
+        end
+    end
+    -- 3. Overlay in-flight turns > highest from r.Turns
+    local extra_n = 0
+    for _, et in ipairs(msg.extra_turns or {}) do
+        local tid = tonumber(et.turn)
+        local ep = tonumber(et.pid)
+        if tid and ep then
+            extra_n = extra_n + 1
+            self:record_turn(tid, ep, et.cmds or {})
+        end
+    end
+    -- 4. Re-transmit any already-committed local turns the server missed before the drop
+    local mns = tonumber(msg.my_next_send_turn)
+    local resent_n = 0
+    if mns and mns < self.next_send_turn then
+        local resend = self:collect_local_turns_since(mns)
+        for i = 1, #resend do
+            resent_n = resent_n + 1
+            self.transport:send({ t = "TURN", turn = resend[i].turn, pid = self.local_pid, cmds = resend[i].cmds })
+        end
+    end
+
+    self.game_speed = (tonumber(msg.game_speed) == 2) and 2 or 1
+    local was_paused = (msg.paused == true)
+    if msg.peer_ready == true then
+        self.phase = was_paused and "PAUSED" or "RUNNING"
+        self.reconnect_deadline = 0
+        self.direct_reconnect = false
+        self.waiting_for_peer = false
+        self.hot_resume_count = (self.hot_resume_count or 0) + 1
+        self._just_online_hot_resumed = true
+        if game and game.store then game.store.paused = was_paused end
+        self:log("ONLINE HOT_RESUME complete (P%d)! range=[%d..%d] sparse=%d extra=%d resent=%d -> %s",
+            self.local_pid, want_from, highest, sparse_n, extra_n, resent_n, self.phase)
+        if self.boot and self.boot.diagnostics and self.boot.diagnostics.add_breadcrumb then
+            self.boot.diagnostics:add_breadcrumb("net",
+                string.format("online_hot_resume P%d [%d..%d] -> %s", self.local_pid, want_from, highest, self.phase),
+                (game and game.store and game.store.tick) or 0)
+        end
+        if self.overlay then
+            self.overlay:show_toast("公网无感热续传成功（0 读条），继续战斗！", 3.5)
+        end
+    else
+        self._just_online_hot_resumed = false
+        self:log("ONLINE HOT_RESUME synced delta [%d..%d] (sparse=%d extra=%d resent=%d); waiting for peer...",
+            want_from, highest, sparse_n, extra_n, resent_n)
+        if self.overlay then
+            self.overlay:show_toast("已重连公网服（0 读条补帧完成），等待队友重新接入...", 5.0)
+        end
     end
     return true
 end
@@ -402,7 +686,12 @@ function M.get_reconnect_remaining(self)
 end
 
 function M.update_timers(self, now)
-    if not self.active or self.phase ~= "WAIT_RECONNECT" then return end
+    if not self.active then return end
+    if self.phase == "RUNNING" then
+        M.evaluate_pacing(self, now)
+        return
+    end
+    if self.phase ~= "WAIT_RECONNECT" then return end
     if (self.reconnect_deadline or 0) > 0 and now >= self.reconnect_deadline then
         self.phase = "DISCONNECTED"
         self.reconnect_deadline = 0
@@ -419,7 +708,7 @@ function M.update_timers(self, now)
     end
 end
 
-function M.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_direct)
+function M.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_direct, is_online_self_drop)
     if not self.active then return end
     if self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
         local mode = (self.transport and self.transport:is_online()) and "online"
@@ -442,14 +731,16 @@ function M.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_dir
         if game and game.store then
             game.store.paused = true
         end
-        self:log("Peer dropped (%s); holding match in WAIT_RECONNECT (%ds grace, direct=%s)",
-            tostring(reason), grace, tostring(is_direct == true))
+        self:log("Peer dropped (%s); holding match in WAIT_RECONNECT (%ds grace, direct=%s, online_self=%s)",
+            tostring(reason), grace, tostring(is_direct == true), tostring(is_online_self_drop == true))
         if self.overlay then
             if is_direct then
                 local msg = (self.local_pid == 1)
                     and string.format("连接中断（樱花波动/掉线），原地冻结等待 2P 热续传（保留 %d 秒）...", grace)
                     or string.format("连接中断（樱花波动），已原地冻结并每 2 秒自动重连房主（保留 %d 秒）...", grace)
                 self.overlay:show_toast(msg, 10)
+            elseif is_online_self_drop then
+                self.overlay:show_toast(string.format("公网连接闪断，已原地冻结并自动 0 读条热续传（保留 %d 秒）...", grace), 10)
             else
                 self.overlay:show_toast(string.format("队友已掉线，冻结保局等待重连（保留 %d 秒）...", grace), 15)
             end

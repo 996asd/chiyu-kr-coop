@@ -10,6 +10,7 @@
 local proto = require("kr_mp.proto")
 local lobby_prefs = require("kr_mp.lobby_prefs")
 local workers = require("kr_mp.sakura_workers")
+local sakura_probe = require("kr_mp.sakura_probe")
 
 local sakura = {
     DOWNLOAD_URL = "https://www.natfrp.com/tunnel/download",
@@ -33,6 +34,9 @@ local sakura = {
     log_detected_addr = nil,      -- e.g. "frp-ski.com:54321"
     log_detected_p2p = nil,       -- e.g. "1.2.3.4:56789" if Port Export detected in log
     log_detected_tunnel = nil,    -- tunnel name from log
+    log_detected_local_ip = nil,  -- optional local target IP parsed from log
+    log_detected_local_port = nil,-- optional local target port parsed from log
+    log_detected_is_http = false, -- true if Auto HTTPS / Force TLS detected in log
     log_speed_text = nil,         -- e.g. "10 Mibit/s"
     log_warning = nil,            -- recent diagnostic warning from SakuraFrp log
     log_warning_kind = nil,       -- "local_refused" | "vip_denied" | "net_jitter"
@@ -61,11 +65,16 @@ local sakura = {
     _frpc_dl_channel = nil,
     _pending_start = nil,         -- { tunnel = ..., opts = ... } auto-launched after standalone frpc download completes
 
-    -- 3-line concurrent TCP probe state
+    -- 4-line concurrent TCP+PROBE_OK probe & 3-hop host self-test state (managed by sakura_probe.lua)
     probe_running = false,
     probe_seq = 0,
-    probe_result = nil,           -- { base, port, default={ok,ms,err}, dx=..., yd=..., best="dx", best_addr="..." }
+    probe_result = nil,           -- { base, port, default={ok,ms,host_ready}, dx=..., yd=..., lt=..., best="dx", best_addr="..." }
     _probe_channel = nil,
+    selftest_running = false,
+    selftest_seq = 0,
+    selftest_result = nil,        -- { ok, hop, code, ms, summary, detail }
+    _selftest_channel = nil,
+    _selftest_target_key = nil,
 
     -- Opt-in Official OpenAPI v4 state (NEVER read from SakuraFrpService config.json!)
     token = "",
@@ -235,6 +244,9 @@ function sakura:scan_local(force)
     self.log_detected_addr = nil
     self.log_detected_p2p = nil
     self.log_detected_tunnel = nil
+    self.log_detected_local_ip = nil
+    self.log_detected_local_port = nil
+    self.log_detected_is_http = false
     self.log_speed_text = nil
     self.log_warning = nil
     self.log_warning_kind = nil
@@ -255,6 +267,9 @@ function sakura:scan_local(force)
                     self.log_detected_addr = best.addr
                     self.log_detected_p2p = best.p2p
                     self.log_detected_tunnel = best.name
+                    self.log_detected_local_ip = best.local_ip
+                    self.log_detected_local_port = best.local_port
+                    self.log_detected_is_http = (best.is_http == true)
                     self.log_speed_text = best.speed
                     break
                 end
@@ -266,11 +281,19 @@ function sakura:scan_local(force)
         local ldir = self.standalone_frpc_path:match("^(.*)[/\\][^/\\]+$")
         local chunk = ldir and read_file_tail(ldir .. "\\sakura_frpc.log", 16384) or nil
         if chunk then
-            local best = workers.parse_sakura_log_tail(chunk, "standalone")
+            local best, warn, wkind, wts = workers.parse_sakura_log_tail(chunk, "standalone")
+            if warn then
+                self.log_warning = warn
+                self.log_warning_kind = wkind
+                self.log_warning_ts = tonumber(wts) or 0
+            end
             if best and best.addr then
                 self.log_detected_addr = best.addr
                 self.log_detected_p2p = best.p2p
                 self.log_detected_tunnel = best.name
+                self.log_detected_local_ip = best.local_ip
+                self.log_detected_local_port = best.local_port
+                self.log_detected_is_http = (best.is_http == true)
                 self.log_speed_text = best.speed
             end
         end
@@ -398,77 +421,58 @@ function sakura:start_standalone_frpc_download(pending_tunnel, pending_opts)
 end
 
 -- Get best active connectable address for Host to share with 2P (returns display_addr, copy_addr, has_p2p)
+-- Strictly checks local_port == host_port so a 17780 relay tunnel is never mistaken for a 17777 LAN host room!
 function sakura:get_host_share_addr(host_port)
-    -- Priority 1: Managed frpc launched inside KR-MP
+    local want_p = tonumber(host_port)
+    -- Priority 1: Managed frpc launched inside KR-MP (must match host_port when local_port is known)
     if self.managed_proc and self.managed_proc.addr then
-        local relay = self.managed_proc.addr
-        local p2p = self.managed_proc.p2p_addr
-        local copy = (p2p and #p2p > 0) and (p2p .. "|" .. relay) or relay
-        return relay, copy, (p2p ~= nil)
+        local mp_port = tonumber(self.managed_proc.local_port)
+        if (not want_p) or (not mp_port) or (mp_port == want_p) then
+            local relay = self.managed_proc.addr
+            local p2p = self.managed_proc.p2p_addr
+            local copy = (p2p and #p2p > 0) and (p2p .. "|" .. relay) or relay
+            return relay, copy, (p2p ~= nil)
+        end
     end
-    -- Priority 2: Online matching 17777 tunnel from OpenAPI v4
+    -- Priority 2: Online matching TCP tunnel from OpenAPI v4
     if self.tunnels and #self.tunnels > 0 then
         for _, t in ipairs(self.tunnels) do
-            if t.online and t.type == "tcp" and t.local_port == host_port and t.addr then
+            if t.online and (t.type == "tcp" or t.type == "etcp")
+                and ((not want_p) or tonumber(t.local_port) == want_p) and t.addr then
                 local copy = (t.p2p_addr and #t.p2p_addr > 0) and (t.p2p_addr .. "|" .. t.addr) or t.addr
                 return t.addr, copy, (t.p2p_addr ~= nil)
             end
         end
     end
-    -- Priority 3: Read-only local SakuraFrpService log detection
+    -- Priority 3: Read-only local SakuraFrpService log detection (skip if parsed local_port mismatches host_port)
     if self.log_detected_addr then
-        local copy = (self.log_detected_p2p and #self.log_detected_p2p > 0)
-            and (self.log_detected_p2p .. "|" .. self.log_detected_addr)
-            or self.log_detected_addr
-        return self.log_detected_addr, copy, (self.log_detected_p2p ~= nil)
+        local lp = tonumber(self.log_detected_local_port)
+        if (not want_p) or (not lp) or (lp == want_p) then
+            local copy = (self.log_detected_p2p and #self.log_detected_p2p > 0)
+                and (self.log_detected_p2p .. "|" .. self.log_detected_addr)
+                or self.log_detected_addr
+            return self.log_detected_addr, copy, (self.log_detected_p2p ~= nil)
+        end
     end
     return nil, nil, false
 end
 
--- === Part 3: Non-Blocking 3-Line Concurrent TCP Latency Probe ===
+-- === Part 3: 4-Line Application-Layer Carrier Probe & 3-Hop Host Self-Test (delegated to sakura_probe.lua) ===
 
 function sakura:start_carrier_probe(raw_addr)
-    local primary = proto.split_fallback_addr(raw_addr or "")
-    local base, port, _, supports_carrier = lobby_prefs.parse_sakura_parts(primary or raw_addr)
-    if not base or not port or not supports_carrier then
-        if self.overlay then
-            self.overlay:show_toast("当前地址不支持默认/电信/移动三线测速（需 frp-*.com:端口 格式）。", 2.8)
-        end
-        return false
-    end
-    if not (love and love.thread and love.thread.newThread and love.thread.getChannel) then
-        return false
-    end
-    self._probe_channel = self._probe_channel or love.thread.getChannel("kr_mp_sakura_probe")
-    self.probe_seq = self.probe_seq + 1
-    self.probe_running = true
-    local ok, th = pcall(love.thread.newThread, workers.PROBE_WORKER_CODE)
-    if not ok or not th then
-        self.probe_running = false
-        return false
-    end
-    th:start("kr_mp_sakura_probe", self.probe_seq, base, tonumber(port))
-    if self.overlay then
-        self.overlay:show_toast("正在并发测速 默认 / 电信(dx) / 移动(yd) 三条樱花线路...", 2.4)
-    end
-    return true
+    return sakura_probe.start_carrier_probe(self, raw_addr)
 end
 
 function sakura:get_probe_label(addr, carrier_id, fallback_lbl)
-    local pr = self.probe_result
-    if not pr or not pr.results then return fallback_lbl end
-    local primary = proto.split_fallback_addr(addr or "")
-    local base, port = lobby_prefs.parse_sakura_parts(primary or addr)
-    if not base or base ~= pr.base or tonumber(port) ~= tonumber(pr.port) then
-        return fallback_lbl
-    end
-    local r = pr.results[carrier_id]
-    local short = (carrier_id == "dx") and "电信" or ((carrier_id == "yd") and "移动" or "默认")
-    if not r then return fallback_lbl end
-    if r.ok then
-        return string.format("%s%dms%s", short, r.ms, (pr.best == carrier_id) and "★" or "")
-    end
-    return short .. (r.err == "dns" and "无" or "×")
+    return sakura_probe.get_probe_label(self, addr, carrier_id, fallback_lbl)
+end
+
+function sakura:start_host_selftest(lobby, host_port, raw_ext_addr, opts)
+    return sakura_probe.start_host_selftest(self, lobby, host_port, raw_ext_addr, opts)
+end
+
+function sakura:clear_host_selftest()
+    return sakura_probe.clear_host_selftest(self)
 end
 
 -- === Part 4: Opt-In Official SakuraFrp OpenAPI v4 Client ===
@@ -585,12 +589,18 @@ function sakura:poll_managed_frpc()
     local mp = self.managed_proc
     local chunk = mp.log_path and read_file_tail(mp.log_path, 8192) or nil
     if chunk and #chunk > 0 then
-        local parsed = workers.parse_sakura_log_tail(chunk, mp.tunnel_name or "standalone")
+        local parsed, warn, wkind, wts = workers.parse_sakura_log_tail(chunk, mp.tunnel_name or "standalone")
+        if warn then
+            self.log_warning = warn
+            self.log_warning_kind = wkind
+            self.log_warning_ts = tonumber(wts) or 0
+        end
         if parsed and parsed.alive then
             mp.confirmed = true
             if parsed.addr then mp.addr = parsed.addr end
             if parsed.p2p then mp.p2p_addr = parsed.p2p end
             if parsed.speed then self.log_speed_text = parsed.speed end
+            if parsed.is_http then self.log_detected_is_http = true end
         end
     end
     local code = self._ffi.new("uint32_t[1]", 0)
@@ -795,33 +805,7 @@ local function drain_frpc_dl(self)
 end
 
 local function drain_probe_and_api(self, lobby)
-    if self._probe_channel then
-        while true do
-            local res = self._probe_channel:pop()
-            if not res then break end
-            if res.seq == self.probe_seq then
-                self.probe_running = false
-                if res.ok then
-                    self.probe_result = res
-                    if res.best_addr and lobby then
-                        lobby.sakura_ip_input, lobby.ip_input = res.best_addr, res.best_addr
-                        lobby_prefs.record_recent_addr(lobby, res.best_addr)
-                        lobby:save_prefs()
-                    end
-                    local r = res.results or {}
-                    local function fmt(id, name)
-                        local x = r[id]
-                        return (x and x.ok) and string.format("%s %dms", name, x.ms) or (name .. " 不通")
-                    end
-                    local summary = string.format("三线测速完成：%s | %s | %s", fmt("default", "默认"), fmt("dx", "电信"), fmt("yd", "移动"))
-                    if res.best_addr then summary = summary .. " -> 已自动选最快线！" end
-                    if self.overlay then self.overlay:show_toast(summary, 4.5) end
-                elseif self.overlay then
-                    self.overlay:show_toast("三线测速失败：" .. tostring(res.err), 3.0)
-                end
-            end
-        end
-    end
+    sakura_probe.drain(self, lobby)
     if self._api_channel then
         while true do
             local res = self._api_channel:pop()

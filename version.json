@@ -7,8 +7,8 @@
   "notes": "v2.5.13 全链路稳定性与底层架构大加固（零协议破坏，仍兼容协议 v3）：1)【事务化安全热更新与崩溃自愈回滚】新增 updater_ota.lua 事务更新引擎，先在暂存区完成全量 SHA-256 校验与旧版备份再原子切换，启动后稳定运行 30 帧自动确认，异常即刻由 UH.lua 自动回滚并熔断坏版本；2)【Go 中继服稀疏历史与协议加固】重构为有界稀疏帧历史（SparseTurn），大幅降低超长局内存占用并加速断线追帧，同时为 JSON 解码增加 64 层递归深度上限与 Fuzz 模糊测试；3)【云端报错 Gzip 压缩与防截断保头】客户端支持 Gzip 压缩上传与代理回退直连（PRECONFIG->DIRECT），EdgeOne 云端同步支持 Gzip 解压、去重指纹与索引加固，超长局自动保头裁剪（绝不丢失 Turn 0/1 开局现场）；4)【双人经济/机关/分身与结算防拉扯】修复独立经济无主扣款（如海盗偷钱）50/50 公平分摊与不足补齐、付费机关 CLICK_ENTITY 与指向攻击扣费归属/余额校验、FL 8.2.0 slot_detached 防误卖换塔、双杜拉克斯分身归属继承与联机波次编辑器隔离，并新增结算查看战绩表同步暂停自动下一关（防强拉，兼容旧版自动降级）；5)【Windows 中文路径宽字符 I/O 与全链路 CI 门禁】全面升级宽字符 UTF-8 文件读写、真实桌面路径解析与独立服务端版本检测，落地静态宪法检查器（lint_krmp.py）与发版前全量门禁校验。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
-  "server_win_sha256": "2763561BB82BC7C3411FA2BECBA139A7F2641B117B033B6917C79776E535984B",
-  "server_win_size": 7047168,
-  "server_linux_sha256": "963017C1AAB256B41CB3E799EE3E25BF719EC05667CBF88F979693C2CC34D080",
-  "server_linux_size": 6848672
+  "server_win_sha256": "CC5C6BC537DBC32BB963A99804AF8AEEA26A926A0D6CC856A7B0C3E0D2C60506",
+  "server_win_size": 7057408,
+  "server_linux_sha256": "2E38B72D4A757391C26CC4FE44C64A906188C07446C4187B9959452322634D86",
+  "server_linux_size": 6856864
 }

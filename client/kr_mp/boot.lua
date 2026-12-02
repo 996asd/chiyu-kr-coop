@@ -171,6 +171,9 @@ local function wrap_keyboard_callbacks(self)
         if self.chat and self.chat:textedited(text, start, length) then
             return
         end
+        if self.lobby and self.lobby.textedited and self.lobby:textedited(text, start, length) then
+            return
+        end
         if orig_textedited then
             return orig_textedited(text, start, length, ...)
         end
@@ -181,10 +184,10 @@ local function wrap_pointer_callbacks(self)
     local orig_mousepressed = love.mousepressed
     love.mousepressed = function(x, y, button, istouch, ...)
         if self.chat and self.chat:mousepressed(x, y, button) then return end
-        if self.lobby and self.lobby:mousepressed(x, y, button) then return end
-        if overlay:mousepressed(x, y, button) then return end
+        if self.lobby and self.lobby:mousepressed(x, y, button, istouch) then return end
+        if overlay:mousepressed(x, y, button, istouch) then return end
         if self.stage_flow and self.stage_flow:mousepressed(x, y, button) then return end
-        if self.ping_wheel and self.ping_wheel:mousepressed(x, y, button) then return end
+        if self.ping_wheel and self.ping_wheel:mousepressed(x, y, button, istouch) then return end
         if orig_mousepressed then
             return orig_mousepressed(x, y, button, istouch, ...)
         end
@@ -205,17 +208,18 @@ local function wrap_pointer_callbacks(self)
         if self.lobby and self.lobby:mousereleased(x, y, button) then return end
         if overlay:mousereleased(x, y, button) then return end
         if self.stage_flow and self.stage_flow:mousereleased(x, y, button) then return end
-        if self.ping_wheel and self.ping_wheel:mousereleased(x, y, button) then return end
+        if self.ping_wheel and self.ping_wheel:mousereleased(x, y, button, istouch) then return end
         if orig_mousereleased then
             return orig_mousereleased(x, y, button, istouch, ...)
         end
     end
 
-    -- Android touchscreen safety: swallow raw touch gestures while Lobby/Chat is open or HUD consumed a touch press
+    -- Android touchscreen safety + Ping Wheel touch routing
     local orig_touchpressed = love.touchpressed
     love.touchpressed = function(id, x, y, dx, dy, pressure, ...)
         if (self.chat and self.chat:is_typing()) or (self.lobby and self.lobby.open) then return end
         if overlay:is_point_over_hud(x, y) or (self.stage_flow and self.stage_flow:is_point_over(x, y)) then return end
+        if self.ping_wheel and self.ping_wheel.touchpressed and self.ping_wheel:touchpressed(id, x, y) then return end
         if orig_touchpressed then
             return orig_touchpressed(id, x, y, dx, dy, pressure, ...)
         end
@@ -226,6 +230,7 @@ local function wrap_pointer_callbacks(self)
         if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
             return
         end
+        if self.ping_wheel and self.ping_wheel.touchmoved and self.ping_wheel:touchmoved(id, x, y) then return end
         if overlay._mini_drag then
             local px, py = x, y
             if px >= 0 and px <= 1 and py >= 0 and py <= 1 and love and love.graphics then
@@ -246,6 +251,7 @@ local function wrap_pointer_callbacks(self)
         if (self.chat and (self.chat:is_typing() or self.chat._consumed_down)) or (self.lobby and self.lobby.open) then
             return
         end
+        if self.ping_wheel and self.ping_wheel.touchreleased and self.ping_wheel:touchreleased(id, x, y) then return end
         if overlay._consumed_down or (self.stage_flow and self.stage_flow._consumed_down) then return end
         if orig_touchreleased then
             return orig_touchreleased(id, x, y, dx, dy, pressure, ...)
@@ -254,6 +260,15 @@ local function wrap_pointer_callbacks(self)
 end
 
 local function wrap_lifecycle_callbacks(self)
+    local orig_focus = love.focus
+    love.focus = function(focused, ...)
+        if focused == true and self.lobby and self.lobby.open and self.lobby.view == "home"
+            and self.lobby.check_clipboard_invite then
+            pcall(self.lobby.check_clipboard_invite, self.lobby)
+        end
+        if orig_focus then return orig_focus(focused, ...) end
+    end
+
     local orig_quit = love.quit
     love.quit = function(...)
         self:log("Shutting down KR-MP...")
@@ -357,6 +372,18 @@ function boot:on_update(dt)
         ls_wait_secs = math.max(0, now_t - self.lockstep.wait_start_ts)
     end
 
+    local gold_gap = nil
+    if mp_active and self.coop and self.coop.econ_mode == "independent" then
+        local ok_cd, coop_draw = pcall(require, "kr_mp.coop_draw")
+        if ok_cd and type(coop_draw) == "table" and type(coop_draw.get_active_gold_gap) == "function" then
+            local ok_g, g = pcall(coop_draw.get_active_gold_gap)
+            if ok_g and type(g) == "table" and tonumber(g.needed) and tonumber(g.needed) > 0 then
+                gold_gap = g
+            end
+        end
+    end
+    if overlay.update_holds then overlay:update_holds() end
+
     local st = {
         mp_active = mp_active,
         mp_online = self.transport and self.transport:is_online() or false,
@@ -369,6 +396,8 @@ function boot:on_update(dt)
         mp_tower_marks = (self.coop == nil) or (self.coop.show_tower_marks ~= false),
         mp_g1 = self.coop and self.coop:get_player_gold(1) or 0,
         mp_g2 = self.coop and self.coop:get_player_gold(2) or 0,
+        mp_gold_gap = gold_gap,
+        mp_ping_armed = (self.ping_wheel and self.ping_wheel.touch_armed == true) or false,
         mp_rtt = self.transport and self.transport:get_rtt_ms() or 0,
         mp_delay_ms = self.lockstep and math.floor((self.lockstep.input_delay_turns or 2) * (self.lockstep.turn_ticks or 3) * (1000 / 60) + 0.5) or 100,
         mp_weak_net = (self.lockstep and self.lockstep.is_weak_net and self.lockstep:is_weak_net()) or false,
@@ -490,7 +519,7 @@ function boot:on_keypressed(key, isrepeat)
     end
     if key == "f9" then
         overlay.visible = not overlay.visible
-        if not overlay.visible then overlay.voice_panel_open = false end
+        if not overlay.visible and overlay.close_all_popovers then overlay:close_all_popovers() end
         return true
     end
     if not (self.coop and self.coop:is_active()) then
@@ -509,11 +538,49 @@ local function save_lobby_prefs(self)
     end
 end
 
+local function resolve_send_gold_amount(self, arg)
+    local my_pid = (self.coop and self.coop.local_pid) or 1
+    local has_gold_fn = (self.coop ~= nil and type(self.coop.get_player_gold) == "function")
+    local my_gold = has_gold_fn and math.floor(tonumber(self.coop:get_player_gold(my_pid)) or 0) or nil
+    if arg == "half" then
+        if not my_gold or my_gold <= 0 then
+            overlay:show_toast("当前金币不足，无法转出一半！", 2.0)
+            return nil
+        end
+        return math.max(1, math.floor(my_gold * 0.5))
+    elseif arg == "gap" then
+        local ok_cd, coop_draw = pcall(require, "kr_mp.coop_draw")
+        local gap = nil
+        if ok_cd and type(coop_draw) == "table" and type(coop_draw.get_active_gold_gap) == "function" then
+            local ok_g, res_g = pcall(coop_draw.get_active_gold_gap)
+            if ok_g and type(res_g) == "table" then gap = res_g end
+        end
+        local need = gap and math.floor(tonumber(gap.needed) or 0) or 0
+        if need <= 0 then
+            overlay:show_toast("当前没有待凑齐的队友金币求援。", 2.0)
+            return nil
+        end
+        if my_gold and my_gold > 0 then
+            return math.max(1, math.min(my_gold, need))
+        elseif my_gold == 0 then
+            overlay:show_toast("当前金币不足，无法援助队友！", 2.0)
+            return nil
+        end
+        return need
+    end
+    local n = tonumber(arg)
+    local amt = (n and n >= 1) and math.floor(n) or 50
+    if my_gold and my_gold > 0 then
+        amt = math.max(1, math.min(my_gold, amt))
+    end
+    return amt
+end
+
 local HUD_ACTIONS = {
     hide = function(self)
         overlay.visible = not overlay.visible
         if not overlay.visible then
-            overlay.voice_panel_open = false
+            if overlay.close_all_popovers then overlay:close_all_popovers() end
             overlay:show_toast("已收起为悬浮小标：点击小标展开，按住小标可自由拖动位置", 2.6)
         end
     end,
@@ -524,8 +591,20 @@ local HUD_ACTIONS = {
     end,
     mp_send_gold = function(self, arg)
         if self.lockstep and self.lockstep:is_active() then
-            local amt = (tonumber(arg) == 200) and 200 or 50
+            local ok_cmd, commands = pcall(require, "kr_mp.commands")
+            local fn = ok_cmd and type(commands) == "table" and (commands.enqueue_send_gold or commands.send_gold) or nil
+            if type(fn) == "function" then
+                local ok_c, _, _, reason = pcall(fn, arg)
+                if ok_c and reason ~= "inactive" then return end
+            end
+            local amt = resolve_send_gold_amount(self, arg)
+            if not amt then return end
             self.lockstep:queue_local_command({ op = "SEND_GOLD", amount = amt })
+        end
+    end,
+    mp_ping = function(self)
+        if self.ping_wheel and self.ping_wheel.toggle_touch_arm then
+            self.ping_wheel:toggle_touch_arm()
         end
     end,
     mp_cycle_delay = function(self)
@@ -535,7 +614,7 @@ local HUD_ACTIONS = {
         if self.chat then self.chat:close_input(true) end
         if self.ping_wheel then self.ping_wheel:cancel() end
         if self.lobby then
-            overlay.voice_panel_open = false
+            if overlay.close_all_popovers then overlay:close_all_popovers() end
             self.lobby:return_to_lobby()
         end
     end,
@@ -621,7 +700,7 @@ local HUD_ACTIONS = {
     end,
     mp_leave = function(self)
         if self.lobby then
-            overlay.voice_panel_open = false
+            if overlay.close_all_popovers then overlay:close_all_popovers() end
             self.lobby:leave_room()
         end
     end,

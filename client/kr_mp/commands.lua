@@ -22,6 +22,83 @@ function commands:set_mp(coop, lockstep)
     self.lockstep = lockstep
 end
 
+local _coop_draw = nil
+local function get_coop_draw()
+    if not _coop_draw then
+        local ok, cd = pcall(require, "kr_mp.coop_draw")
+        if ok then _coop_draw = cd end
+    end
+    return _coop_draw
+end
+
+local function emit_peer_intent(ctx, kind, wx, wy, label, from_wx, from_wy)
+    if not (ctx and ctx.mp_on and ctx.coop and ctx.pid ~= ctx.coop.local_pid) then return end
+    if ctx.cmds and ctx.cmds.lockstep and ctx.cmds.lockstep:is_catching_up() then return end
+    if type(wx) ~= "number" or type(wy) ~= "number" then return end
+    local cd = get_coop_draw()
+    if cd and cd.push_peer_intent then
+        cd.push_peer_intent(ctx.pid, kind, wx, wy, label, from_wx, from_wy)
+    end
+end
+
+-- Single source of truth for elastic gold-transfer resolution:
+-- supports positive integer amount, "half" (half of available purse, min 1), or "gap" (active teammate gold-gap request).
+function commands.resolve_send_gold_amount(arg, avail_gold, gap_info)
+    local avail = math.max(0, math.floor((tonumber(avail_gold) or 0) + 0.5))
+    if avail < 1 then
+        return 0, "insufficient"
+    end
+    if arg == "half" then
+        return math.max(1, math.min(avail, math.floor(avail / 2))), "half"
+    elseif arg == "gap" then
+        local gap = gap_info
+        if gap == nil then
+            local cd = get_coop_draw()
+            gap = (cd and cd.get_active_gold_gap) and cd.get_active_gold_gap() or nil
+        end
+        local need = gap and math.floor((tonumber(gap.needed) or 0) + 0.5) or 0
+        if need < 1 then
+            return 0, "no_gap"
+        end
+        return math.max(1, math.min(avail, need)), "gap"
+    end
+    local raw = (arg == nil) and 50 or tonumber(arg)
+    if not raw or raw ~= raw or raw < 1 then
+        return 0, "invalid"
+    end
+    return math.max(1, math.min(avail, math.floor(raw + 0.5))), "amount"
+end
+
+-- 2A<->2B Contract: Elastic gold transfer enqueue helper (supports both dot and colon invocation).
+function commands.send_gold(arg1, arg2)
+    local arg = (arg1 == commands) and arg2 or arg1
+    local ls, cp = commands.lockstep, commands.coop
+    if not (ls and ls:is_active() and cp and cp:is_active()) then
+        return false, 0, "inactive"
+    end
+    local ov = cp.overlay or ls.overlay
+    if cp.econ_mode ~= "independent" then
+        if ov and ov.show_toast then ov:show_toast("共享金库模式下无需转账！", 2.0) end
+        return false, 0, "shared_econ"
+    end
+    local avail = cp:get_player_gold(cp.local_pid)
+    local amt, reason = commands.resolve_send_gold_amount(arg, avail)
+    if amt < 1 then
+        if ov and ov.show_toast then
+            if reason == "no_gap" then
+                ov:show_toast("当前没有待凑齐的队友缺口求援！", 2.0)
+            elseif reason == "insufficient" then
+                ov:show_toast("金币不足，无法向队友转账！", 2.0)
+            end
+        end
+        return false, 0, reason
+    end
+    local ok = ls:queue_local_command({ op = "SEND_GOLD", amount = amt }) == true
+    return ok, ok and amt or 0, reason
+end
+
+commands.enqueue_send_gold = commands.send_gold
+
 local function q2(v)
     if not v then return 0 end
     return math.floor(v * 100 + 0.5) / 100
@@ -327,6 +404,7 @@ function HANDLERS.TW_UPGRADE(ctx, cmd)
     end
     e.tower.upgrade_to = cmd.arg
     signal.emit("tower-built")
+    emit_peer_intent(ctx, "peer_build", e.pos and e.pos.x, e.pos and e.pos.y, "建/升塔")
 end
 
 function HANDLERS.TW_SELL(ctx, cmd)
@@ -374,6 +452,7 @@ function HANDLERS.TW_POWER(ctx, cmd)
     if commands.on_tower_power_upgraded then
         pcall(commands.on_tower_power_upgraded, e, cmd.arg, power, ctx.pid)
     end
+    emit_peer_intent(ctx, "peer_build", e.pos and e.pos.x, e.pos and e.pos.y, "升塔技")
 end
 
 function HANDLERS.TW_RALLY(ctx, cmd)
@@ -384,6 +463,7 @@ function HANDLERS.TW_RALLY(ctx, cmd)
     if ctx.mp_on and not ctx.coop:can_control_tower(ctx.pid, e, "rally") then return end
     e.barrack.rally_pos = { x = cmd.wx, y = cmd.wy }
     e.barrack.rally_new = true
+    emit_peer_intent(ctx, "peer_rally", cmd.wx, cmd.wy, "调整集结", e.pos and e.pos.x, e.pos and e.pos.y)
 end
 
 function HANDLERS.TW_BUY_SOLDIER(ctx, cmd)
@@ -509,6 +589,7 @@ function HANDLERS.TW_FREE_HOLDER(ctx, cmd)
         base_sprite.name = string.format(base_sprite.name, terrain_style)
     end
     ctx.game.simulation:insert_entity(holder)
+    emit_peer_intent(ctx, "peer_build", cmd.wx, cmd.wy, "新增塔位")
 end
 
 function HANDLERS.HERO_RALLY(ctx, cmd)
@@ -523,6 +604,7 @@ function HANDLERS.HERO_RALLY(ctx, cmd)
     e.nav_rally.new = true
     e.nav_rally.pos = { x = cmd.wx, y = cmd.wy }
     e.nav_rally.center = { x = cmd.wx, y = cmd.wy }
+    emit_peer_intent(ctx, "peer_move", cmd.wx, cmd.wy, "英雄移动", e.pos and e.pos.x, e.pos and e.pos.y)
 end
 
 function HANDLERS.REINF_RALLY(ctx, cmd)
@@ -562,6 +644,10 @@ function HANDLERS.REINF_RALLY(ctx, cmd)
         ee.nav_rally.new = true
         ee.nav_rally.center = { x = cmd.wx, y = cmd.wy }
         ee.nav_rally.pos = { x = cmd.wx + ox, y = cmd.wy + oy }
+    end
+    if #targets > 0 then
+        local src = targets[1]
+        emit_peer_intent(ctx, "peer_rally", cmd.wx, cmd.wy, "援军移动", src and src.pos and src.pos.x, src and src.pos and src.pos.y)
     end
 end
 
@@ -646,11 +732,23 @@ function HANDLERS.POWER_FIRE(ctx, cmd)
     if not ok_p then error(err_p) end
     if ctx.mp_on then
         ctx.coop:on_power_fired(ctx.pid, cmd.idx, fired_cd or btn)
+        local lbl = is_indep_reinf and "援军" or ((slot_info and slot_info.kind == "hero_ult") and "英雄大招" or "天灾法术")
+        emit_peer_intent(ctx, "peer_cast", cmd.wx, cmd.wy, lbl)
     end
 end
 
 function HANDLERS.SEND_WAVE(ctx)
+    local first_wave = (ctx.store and (tonumber(ctx.store.wave_group_number) or 0) == 0)
     ctx.store.send_next_wave = true
+    if ctx.mp_on and not (ctx.cmds.lockstep and ctx.cmds.lockstep:is_catching_up()) then
+        local ov = ctx.coop and ctx.coop.overlay
+        if ov and ov.show_toast then
+            local msg = first_wave
+                and string.format("%dP 开启了第 1 波战斗！", ctx.pid)
+                or string.format("%dP 提前召唤了下一波！", ctx.pid)
+            ov:show_toast(msg, 2.2)
+        end
+    end
 end
 
 function HANDLERS.CLICK_ENTITY(ctx, cmd)
@@ -688,9 +786,18 @@ function HANDLERS.CLICK_ENTITY(ctx, cmd)
 end
 
 function HANDLERS.SEND_GOLD(ctx, cmd)
-    if ctx.mp_on then
-        ctx.coop:transfer_gold(ctx.pid, cmd.amount or 50)
-        ctx.store.player_gold = ctx.coop:get_canonical_gold()
+    if not ctx.mp_on then return end
+    local raw = (cmd.amount == nil) and 50 or tonumber(cmd.amount)
+    local amt = raw and math.floor(raw + 0.5) or 0
+    if amt < 1 then return end
+    local actual = ctx.coop:transfer_gold(ctx.pid, amt)
+    ctx.store.player_gold = ctx.coop:get_canonical_gold()
+    if actual > 0 and ctx.pid == ctx.coop.local_pid
+        and not (ctx.cmds.lockstep and ctx.cmds.lockstep:is_catching_up()) then
+        local cd = get_coop_draw()
+        if cd and cd.on_local_gold_sent then
+            cd.on_local_gold_sent(actual)
+        end
     end
 end
 

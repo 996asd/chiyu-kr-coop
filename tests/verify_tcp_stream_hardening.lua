@@ -419,5 +419,79 @@ do
         pushed and tostring(pushed.results.yd.err) or "nil")
 end
 
+-- === 7. P1-2: 16KB Write Coalescing, EMA SRTT/RTTVAR & Stall Fast-Probe Watchdog ===
+do
+    -- 7a. O(1) ring queue coalesces multiple queued frames into 1 <=16KB sock:send() and splits cleanly above 16KB
+    local sends = {}
+    local coal_sock = {
+        send = function(_, data, offset)
+            sends[#sends + 1] = data:sub(offset or 1)
+            return #data
+        end,
+    }
+    local c = { state = "connected", rtt_ms = 20 }
+    tcp_stream.reset_io_buffers(c)
+    local line_a = '{"t":"TURN","turn":1}\n'
+    local line_b = '{"t":"TURN","turn":2}\n'
+    local line_c = '{"t":"PING","ts":1}\n'
+    c.send_queue = { line_a, line_b, line_c }
+    tcp_stream.flush_send(c, coal_sock)
+    check("p12_coalesce_3_short_into_1_write", #sends == 1 and sends[1] == (line_a .. line_b .. line_c),
+        "sends=" .. tostring(#sends))
+    check("p12_queue_drained_and_cursors_reset",
+        tcp_stream.get_send_queue_len(c) == 0 and c.send_head == 1 and c.send_tail == 0)
+
+    -- Coalescing strictly respects 16KB cap (2 x 10KB lines must split into 2 writes, zero lost bytes)
+    sends = {}
+    local big1 = '{"t":"A","d":"' .. string.rep("X", 10 * 1024) .. '"}\n'
+    local big2 = '{"t":"B","d":"' .. string.rep("Y", 10 * 1024) .. '"}\n'
+    c.send_queue = { big1, big2 }
+    tcp_stream.flush_send(c, coal_sock)
+    check("p12_coalesce_splits_over_16kb",
+        #sends == 2 and sends[1] == big1 and sends[2] == big2,
+        "sends=" .. tostring(#sends))
+
+    -- 7b. Jacobson/Karels EMA SRTT & RTTVAR absorbs a single transient spike
+    local ec = {}
+    tcp_stream.reset_io_buffers(ec)
+    for _ = 1, 8 do tcp_stream.record_rtt_sample(ec, 20) end
+    local srtt0, var0 = tcp_stream.get_rtt_stats(ec)
+    check("p12_ema_steady_20ms", math.abs(srtt0 - 20) < 0.01 and var0 < 0.01, tostring(srtt0) .. "/" .. tostring(var0))
+    tcp_stream.record_rtt_sample(ec, 260)
+    local srtt1, var1, raw1 = tcp_stream.get_rtt_stats(ec)
+    check("p12_ema_absorbs_single_spike", raw1 == 260 and srtt1 < 60 and var1 > 40,
+        string.format("srtt=%.1f var=%.1f raw=%d", srtt1, var1, raw1))
+
+    -- 7c. Stall-period fast probe PING (>2.5s silence) and faster 8s half-open watchdog
+    local probe_pings = 0
+    local idle_sock = {
+        receive = function() return nil, "timeout" end,
+        send = function(_, data) return #data end,
+    }
+    local fake_ls = { waiting_for_peer = true, wait_start_ts = 100.0, is_weak_net = function() return false end }
+    local sc = {
+        boot = { lockstep = fake_ls },
+        state = "connected",
+        last_recv_ts = 100.0,
+        last_ping_ts = 100.0,
+        send = function(_, msg)
+            if msg and msg.t == "PING" then probe_pings = probe_pings + 1 end
+            return true
+        end,
+    }
+    tcp_stream.reset_io_buffers(sc)
+    check("p12_stall_probe_fires_after_2_5s",
+        tcp_stream.pump_connected(sc, function() return idle_sock end, 102.6, {}) == nil
+        and probe_pings == 1 and sc.stall_probe_count == 1,
+        "probes=" .. tostring(probe_pings))
+    check("p12_stall_probe_2nd_arms_fast_wd",
+        tcp_stream.pump_connected(sc, function() return idle_sock end, 103.7, {}) == nil
+        and sc.stall_probe_count == 2 and tcp_stream.get_watchdog_sec(sc) == 8.0,
+        "wd=" .. tostring(tcp_stream.get_watchdog_sec(sc)))
+    check("p12_stall_fast_wd_trips_at_8s",
+        tcp_stream.pump_connected(sc, function() return idle_sock end, 108.1, {}) == "watchdog_timeout",
+        "expected watchdog_timeout at 8.1s")
+end
+
 print(string.format("VERIFY_TCP_STREAM_HARDENING: PASS=%d FAIL=%d", PASS, FAIL))
 assert(FAIL == 0, "tcp_stream hardening tests failed: " .. tostring(FAIL))

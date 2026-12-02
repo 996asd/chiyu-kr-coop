@@ -18,6 +18,8 @@ end
 function M.exit_dead_online_room(self, reason_toast)
     self.online_reconnecting_room = false
     self.online_reconnect_attempt = 0
+    self.online_match_auto_retry = nil
+    self._pending_online_hot_resume = false
     self._pending_lobby_reconnect = false
     self._pending_session_reconnect = false
     self._pending_chain_stage = nil
@@ -34,6 +36,8 @@ function M.exit_dead_online_room(self, reason_toast)
     self.online_token = nil
     self.view = "home"
     self.sub_modal = nil
+    if self.clear_banner then self:clear_banner() end
+    if self.sakura and self.sakura.clear_host_selftest then self.sakura:clear_host_selftest() end
     if self.server_connected and self.transport and self.transport:is_connected() then
         self:refresh_online_rooms()
     end
@@ -90,22 +94,43 @@ function M.host_lan_room(self)
     self.sub_modal = nil
     self.direct_auto_retry = nil
     self._pending_session_reconnect = false
+    if self.clear_banner then self:clear_banner() end
+    if self.sakura and self.sakura.clear_host_selftest then self.sakura:clear_host_selftest() end
     if self.saved_session and self.saved_session.mode == "direct" then
         self:clear_saved_session()
     end
+    local actual_port = tonumber(res) or port
     if self.transport:is_port_drifted() then
         local req = self.transport:get_requested_port()
-        self.overlay:show_toast(string.format(
-            "警告：端口 %d 被占用，已自动改用端口 %s！樱花隧道指向 %d 将无法连入，请关闭占用程序或改隧道端口！",
-            req, tostring(res), req), 10.0)
+        local dmsg = string.format(
+            "端口 %d 被占用，已改用 %d！樱花隧道指向 %d 将连不上，请关掉占用程序或改隧道本地端口。",
+            req, actual_port, req)
+        if self.set_banner then
+            self:set_banner("port_mismatch", dmsg, {
+                { label = "打开樱花助手", act = "open_sakura", style = "azure" },
+            }, "error")
+        end
+        self.overlay:show_toast("警告：" .. dmsg, 10.0)
     else
         if self.sakura then self.sakura:scan_local(true) end
-        local sk_disp = self.sakura and self.sakura:get_host_share_addr(tonumber(res) or port) or nil
+        local sk_disp, sk_copy = nil, nil
+        if self.sakura then sk_disp, sk_copy = self.sakura:get_host_share_addr(actual_port) end
         if sk_disp then
             local shown = self.privacy_mask and self.sakura.mask_addr(sk_disp) or sk_disp
-            self.overlay:show_toast("战桌已就绪！检测到本机樱花 " .. shown .. "，点上方绿条一键复制给队友！", 3.6)
+            self.overlay:show_toast("战桌已就绪！检测到本机樱花 " .. shown .. "，正在自动执行三跳链路自检...", 3.6)
+            if self.sakura.start_host_selftest then
+                self.sakura:start_host_selftest(self, actual_port, sk_copy or sk_disp, { silent = true })
+            end
         elseif self.net_tab == "sakura" then
-            self.overlay:show_toast("战桌已建好，但未检测到活跃樱花隧道！请先点上方「樱花助手」开启 TCP " .. tostring(res) .. " 隧道，否则异地队友连不上！", 5.0)
+            local wmsg = string.format("战桌已建好，但未检测到本地端口 %d 的活跃樱花隧道！请先打开「樱花助手」启/建隧道。", actual_port)
+            if self.sakura and self.sakura.start_host_selftest then
+                self.sakura:start_host_selftest(self, actual_port, nil, { silent = true })
+            elseif self.set_banner then
+                self:set_banner("selftest_fail", wmsg, {
+                    { label = "打开樱花助手", act = "open_sakura", style = "azure" },
+                }, "warn")
+            end
+            self.overlay:show_toast(wmsg, 5.0)
         else
             self.overlay:show_toast("局域网战桌已创建（TCP " .. tostring(res) .. " · 内置热续传），同 Wi-Fi 队友可直接揭榜加入！", 3.0)
         end
@@ -167,6 +192,8 @@ function M.on_lan_connected(self, target_ip, target_port)
     self.peer_name = "房主 (" .. tostring(target_ip) .. ")"
     self.view = "room"
     self.sub_modal = nil
+    if self.clear_banner then self:clear_banner() end
+    self.clipboard_invite = nil
     lobby_prefs.record_recent_addr(self, tostring(target_ip) .. ":" .. tostring(target_port))
     self:save_prefs()
 
@@ -277,6 +304,8 @@ function M.flush_pending_online_action(self)
     elseif act.kind == "reconnect_lobby" and act.sess then
         self._pending_lobby_reconnect = true
         self:send_reconnect_online(act.sess, true)
+    elseif act.kind == "hot_resume" and act.sess then
+        M.send_online_hot_resume(self, act.sess)
     end
 end
 
@@ -408,6 +437,21 @@ function M.send_reconnect_online(self, sess, silent)
     end
 end
 
+function M.send_online_hot_resume(self, sess)
+    if not sess or not self.lockstep or not self.lockstep:is_active()
+        or self.lockstep.phase ~= "WAIT_RECONNECT" then
+        self._pending_online_hot_resume = false
+        return false
+    end
+    self.online_room_code = sess.code or self.online_room_code
+    self.online_token = sess.token or self.online_token
+    self._pending_online_hot_resume = true
+    local req = self.lockstep:build_online_hot_resume_req(sess)
+    self.boot:log("[LOBBY] Sending online HOT_RESUME RECONNECT room=%s pid=%d want_from=%s server_hot_ok=%s",
+        tostring(req.code), tonumber(req.pid) or 0, tostring(req.want_from_turn), tostring(self.server_hot_resume_ok == true))
+    return self.transport:send(req) == true
+end
+
 function M.reconnect_online_session(self, sess)
     sess = sess or self.saved_session or self:load_saved_session()
     if not sess then
@@ -425,6 +469,8 @@ end
 function M.leave_room(self)
     local was_in_match = (self.coop and self.coop:is_active()) == true
     self.direct_auto_retry = nil
+    self.online_match_auto_retry = nil
+    self._pending_online_hot_resume = false
     self.online_reconnecting_room = false
     self.online_reconnect_attempt = 0
     self._pending_lobby_reconnect = false
@@ -450,6 +496,8 @@ function M.leave_room(self)
     self.online_token = nil
     self.view = "home"
     self.sub_modal = nil
+    if self.clear_banner then self:clear_banner() end
+    if self.sakura and self.sakura.clear_host_selftest then self.sakura:clear_host_selftest() end
 
     if self.net_tab == "sakura" or self.net_tab == "lan" then
         self.transport:close()
@@ -469,6 +517,23 @@ end
 
 -- === Background Reconnect Timers & Table-Driven Transport Event Dispatch ===
 
+local function set_online_handshake_banner(self, reason_text)
+    if not self.set_banner then return end
+    local target = tostring(self.server_input or "")
+    if lobby_prefs.is_sakura_addr(target) then
+        self:set_banner("wrong_tab",
+            "该樱花地址无公网中继服响应：若是房主 17777 直连隧道，请切回「樱花联机」页直连！", {
+                { label = "切回樱花页并直连", act = "switch_sakura_join", arg = target, style = "battle" },
+                { label = "打开樱花助手", act = "open_sakura", style = "azure" },
+            }, "error")
+    else
+        self:set_banner("connect_failed", reason_text, {
+            { label = "重试连接", act = "retry_online", style = "azure" },
+            { label = "切樱花联机", act = "tab_sakura", style = "parchment" },
+        }, "error")
+    end
+end
+
 function M.tick_reconnect_timers(self, now)
     if self.server_handshaking and not self.server_connected and (now - (self.server_handshake_ts or 0)) >= 3.5 then
         local was_silent = self.server_connect_silent
@@ -476,8 +541,10 @@ function M.tick_reconnect_timers(self, now)
         self.server_connect_silent = false
         self.pending_online_action = nil
         if self.transport and self.transport:is_online() then self.transport:close() end
-        if not was_silent and self.overlay then
-            self.overlay:show_toast("目标地址无公网中继服响应！樱花 17777 直连请切回「樱花联机」页；自建公网服请先运行 启动公网中继服.bat (17780)。", 6.0)
+        if not was_silent then
+            local msg = "目标地址无公网中继服响应！樱花 17777 直连请切回「樱花联机」页；自建公网服请先运行 启动公网中继服.bat (17780)。"
+            set_online_handshake_banner(self, msg)
+            if self.overlay then self.overlay:show_toast(msg, 6.0) end
         end
         autotest:on_server_connect_failed()
     end
@@ -502,6 +569,32 @@ function M.tick_reconnect_timers(self, now)
         end
     elseif self.direct_auto_retry and (not self.lockstep or self.lockstep.phase ~= "WAIT_RECONNECT") then
         self.direct_auto_retry = nil
+    end
+
+    if self.online_match_auto_retry and self.lockstep and self.lockstep:is_active()
+        and self.lockstep.phase == "WAIT_RECONNECT" and self.transport and self.transport:is_online() then
+        if not self.server_connected and not self.server_handshaking and not self.transport:is_connecting()
+            and now >= (self.online_match_auto_retry.next_try_ts or 0) then
+            local r = self.online_match_auto_retry
+            r.attempt = (r.attempt or 0) + 1
+            local backoff = (r.attempt == 1) and 2.0 or 4.0
+            r.next_try_ts = now + backoff
+            self.boot:log("[LOBBY] Online Hot-Resume auto-retry #%d -> %s (room #%s)",
+                r.attempt, tostring(r.server), tostring(r.code))
+            self.pending_online_action = {
+                kind = "hot_resume",
+                sess = {
+                    server = r.server,
+                    code = r.code,
+                    pid = r.pid,
+                    token = r.token,
+                },
+            }
+            self:connect_online_server(r.server, true)
+        end
+    elseif self.online_match_auto_retry and (not self.lockstep or self.lockstep.phase ~= "WAIT_RECONNECT") then
+        self.online_match_auto_retry = nil
+        self._pending_online_hot_resume = false
     end
 
     if self.online_reconnecting_room and self.view == "room" and self.transport and self.transport:is_online()
@@ -556,14 +649,23 @@ function TRANSPORT_HANDLERS.lan_connect_failed(self, ev)
         })
     end
     if not ev.silent then
-        self.overlay:show_toast("连接房主失败：" .. tostring(ev.reason), 5.0)
+        local rtxt = "连接房主失败：" .. tostring(ev.reason)
+        if self.set_banner then
+            local acts = {}
+            if self.net_tab == "sakura" and lobby_prefs.supports_sakura_carrier(self.sakura_ip_input or "") then
+                acts[#acts + 1] = { label = "四线测速", act = "sakura_probe", style = "azure" }
+            end
+            acts[#acts + 1] = { label = "重试直连", act = (self.net_tab == "sakura") and "retry_sakura" or "retry_lan", style = "battle" }
+            self:set_banner("connect_failed", rtxt, acts, "error")
+        end
+        self.overlay:show_toast(rtxt, 5.0)
     end
     autotest:on_lan_connect_failed()
 end
 
 function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
     local is_probe = (self.role == "host"
-        and (ev.reason == "invalid_probe" or ev.reason == "probe_closed" or ev.reason == "recv_buf_overflow"))
+        and (ev.reason == "invalid_probe" or ev.reason == "probe_closed" or ev.reason == "probe_ok" or ev.reason == "recv_buf_overflow"))
     self.peer_connected = false
     self.peer_ready = false
     self.peer_name = is_probe and "等待 2P 加入..." or "已断开"
@@ -604,7 +706,15 @@ function TRANSPORT_HANDLERS.peer_disconnected(self, ev, now)
         self.transport:close()
         if self.open and self.net_tab == "lan" then self.transport:start_lan_scan() end
         if was_early then
-            self.overlay:show_toast("已连到樱花节点，但房主游戏未就绪！请确认：① 房主已点「创建房间」；② 樱花本地端口填的是 17777！", 6.5)
+            local emsg = "已连到樱花节点，但房主游戏未就绪！请确认：①房主已点「创建房间」②樱花本地端口为 17777。"
+            if self.set_banner then
+                local acts = { { label = "重试直连", act = "retry_sakura", style = "battle" } }
+                if lobby_prefs.supports_sakura_carrier(self.sakura_ip_input or "") then
+                    acts[#acts + 1] = { label = "四线测速", act = "sakura_probe", style = "azure" }
+                end
+                self:set_banner("host_not_ready", emsg, acts, "error")
+            end
+            self.overlay:show_toast(emsg, 6.5)
         elseif not was_rc then
             self.overlay:show_toast("与房主连接已断开，请确认房主仍在房间后重新直连。", 4.0)
         end
@@ -628,7 +738,9 @@ function TRANSPORT_HANDLERS.server_connect_failed(self, ev)
         })
     end
     if not ev.silent then
-        self.overlay:show_toast("连接公网服务器失败：" .. tostring(ev.reason), 4.5)
+        local rtxt = "连接公网服务器失败：" .. tostring(ev.reason)
+        set_online_handshake_banner(self, rtxt)
+        self.overlay:show_toast(rtxt, 4.5)
     end
     autotest:on_server_connect_failed()
 end
@@ -642,7 +754,33 @@ function TRANSPORT_HANDLERS.server_disconnected(self, ev, now)
     self.server_connect_silent = false
     self.pending_online_action = nil
     if self.lockstep and self.lockstep:is_active() then
-        self.lockstep:on_peer_disconnected(ev and ev.reason or "与公网中继服断开连接", false)
+        local ph = self.lockstep.phase
+        local can_hot = (ph == "RUNNING" or ph == "PAUSED" or ph == "WAIT_RECONNECT")
+            and (not self.lockstep.blackbox_replay)
+            and self.online_room_code ~= nil and self.online_token ~= nil
+        if can_hot then
+            self.lockstep:on_peer_disconnected(ev and ev.reason or "online_disconnected", true, 300, false, true)
+            local srv_addr = (self.transport and self.transport.get_server_addr and self.transport:get_server_addr())
+                or self.server_input
+            if self.online_match_auto_retry then
+                local att = self.online_match_auto_retry.attempt or 0
+                local backoff = (att <= 1) and 2.0 or 4.0
+                self.online_match_auto_retry.next_try_ts = now + backoff
+            else
+                self.online_match_auto_retry = {
+                    server = srv_addr,
+                    code = self.online_room_code,
+                    pid = self.local_pid,
+                    token = self.online_token,
+                    next_try_ts = now + 1.0,
+                    attempt = 0,
+                }
+            end
+        else
+            self.online_match_auto_retry = nil
+            self._pending_online_hot_resume = false
+            self.lockstep:on_peer_disconnected(ev and ev.reason or "与公网中继服断开连接", false)
+        end
     elseif self.view == "room" and not self.online_reconnecting_room then
         if self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
             self.boot.diagnostics:record_disconnect(ev and ev.reason or "server_disconnected", {
@@ -662,7 +800,9 @@ function TRANSPORT_HANDLERS.server_disconnected(self, ev, now)
         end
     elseif was_handshaking and not was_connected then
         if not was_silent then
-            self.overlay:show_toast("未检测到公网中继服 (kr-mp-server)！樱花 17777 直连请切回「樱花联机」页；自建公网服请先启动 启动公网中继服.bat (17780)。", 6.5)
+            local msg = "未检测到公网中继服 (kr-mp-server)！樱花 17777 直连请切回「樱花联机」页；自建公网服请先启动 启动公网中继服.bat (17780)。"
+            set_online_handshake_banner(self, msg)
+            self.overlay:show_toast(msg, 6.5)
         end
         autotest:on_server_connect_failed()
     elseif was_connected and not self.online_reconnecting_room then
@@ -671,7 +811,29 @@ function TRANSPORT_HANDLERS.server_disconnected(self, ev, now)
 end
 
 function TRANSPORT_HANDLERS.msg(self, ev)
-    self:on_message(ev.msg)
+    local m = ev and ev.msg
+    if type(m) == "table" then
+        if m.t == "SERVER_HELLO" then
+            self.server_hot_resume_ok = (m.hot_resume_ok == true)
+        elseif m.t == "RECONNECT_STATE" or m.t == "PEER_RECONNECTED" or m.t == "ROOM_CLOSED" then
+            self.online_match_auto_retry = nil
+            self._pending_online_hot_resume = false
+        elseif m.t == "ROOM_REJOINED" and self._pending_online_hot_resume then
+            self.online_match_auto_retry = nil
+            self._pending_online_hot_resume = false
+            if self.coop and self.coop:is_active() then
+                self.coop:leave_match()
+            end
+            self.open = true
+        elseif m.t == "ERROR" and self._pending_online_hot_resume then
+            self._pending_online_hot_resume = false
+            self.online_match_auto_retry = nil
+            if self.lockstep and self.lockstep:is_active() and self.lockstep.phase == "WAIT_RECONNECT" then
+                self.lockstep:on_peer_disconnected(m.msg or "hot_resume_failed", false)
+            end
+        end
+    end
+    self:on_message(m)
 end
 
 function M.dispatch_transport_events(self, events, now)

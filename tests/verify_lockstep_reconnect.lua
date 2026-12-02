@@ -271,6 +271,61 @@ do
     check("hard_disc_immediate", ls2.phase == "DISCONNECTED" and ls2.closed_hash == 1 and _G.game.store.paused == true)
 end
 
+-- 7. P1-2 Online 0-loading hot-resume request & sparse RECONNECT_STATE handler
+do
+    local ls = make_mock_ls(2, true)
+    ls.phase = "WAIT_RECONNECT"
+    ls.current_turn = 10
+    ls.next_send_turn = 13
+    ls.turns_received[10] = { [1] = {}, [2] = {} }
+    ls.turns_received[11] = { [2] = { { op = "P2_11" } } }
+    ls.turns_received[12] = { [2] = { { op = "P2_12" } } }
+
+    local req = lr.build_online_hot_resume_req(ls, { code = "ABCD", token = "tok123" })
+    check("online_hr_req_fields",
+        req.t == "RECONNECT" and req.hot_resume == true and req.code == "ABCD" and req.token == "tok123"
+        and req.want_from_turn == 11 and req.match_id == "match_42" and #req.my_turns >= 2)
+
+    -- Apply sparse hot-resume delta: turn 11 non-empty, turn 12 omitted (double-empty no-op), turn 13 in-flight
+    local ok = lr.handle_online_hot_resume_state(ls, {
+        t = "RECONNECT_STATE",
+        hot_resume = true,
+        match_id = "match_42",
+        want_from_turn = 11,
+        highest_complete_turn = 12,
+        turns = { { turn = 11, c1 = { { op = "P1_11" } }, c2 = { { op = "P2_11" } } } },
+        extra_turns = { { turn = 13, pid = 1, cmds = { { op = "P1_13" } } } },
+        my_next_send_turn = 12,
+        peer_ready = true,
+        game_speed = 2,
+        paused = false,
+    })
+    check("online_hr_applied", ok == true and ls.phase == "RUNNING" and ls.hot_resume_count == 1 and ls.game_speed == 2)
+    check("online_hr_sparse_filled",
+        ls.turns_received[11][1][1].op == "P1_11"
+        and ls.turns_received[12][1] ~= nil and #ls.turns_received[12][1] == 0
+        and ls.turns_received[13][1][1].op == "P1_13")
+    check("online_hr_resent_missing_local", #ls.sent == 1 and ls.sent[1].t == "TURN" and ls.sent[1].turn == 12)
+
+    -- peer_ready=false keeps WAIT_RECONNECT until peer joins
+    local ls_wait = make_mock_ls(1, true)
+    ls_wait.phase = "WAIT_RECONNECT"
+    ls_wait.current_turn = 20
+    ls_wait.next_send_turn = 22
+    local ok_w = lr.handle_online_hot_resume_state(ls_wait, {
+        t = "RECONNECT_STATE",
+        hot_resume = true,
+        match_id = "match_42",
+        want_from_turn = 20,
+        highest_complete_turn = 20,
+        turns = {},
+        extra_turns = {},
+        my_next_send_turn = 22,
+        peer_ready = false,
+    })
+    check("online_hr_wait_peer", ok_w == true and ls_wait.phase == "WAIT_RECONNECT" and ls_wait.hot_resume_count == 0)
+end
+
 _G.game = saved_game
 _G.love = saved_love
 

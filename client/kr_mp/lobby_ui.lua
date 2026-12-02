@@ -17,6 +17,7 @@ local lobby_input = require("kr_mp.lobby_input")
 local lobby_draw = require("kr_mp.lobby_draw")
 local autotest = require("kr_mp.autotest")
 local stage_flow = require("kr_mp.stage_flow")
+local ime_win = require("kr_mp.ime_win")
 
 local DELAY_LABELS = lobby_room.DELAY_LABELS
 local normalize_delay_turns = lobby_room.normalize_delay_turns
@@ -55,8 +56,21 @@ local lobby = {
     tower_pack_idx = 1,
     reinf_edit_pid = 1,
 
-    -- Input fields & focus
-    focused_field = nil, -- nil | "sakura_ip" | "lan_ip" | "server" | "code" | "pw" | "sakura_token"
+    -- Input fields, IME & actionable banner state
+    focused_field = nil, -- nil | "sakura_ip" | "lan_ip" | "server" | "code" | "pw" | "sakura_token" | "report_note" | "report_server"
+    ime_text = "",
+    ime_start = 0,
+    ime_len = 0,
+    ime_candidates = nil,
+    _ime_poll_accum = 0,
+    _prev_key_repeat = nil,
+    _focus_rect_logical = nil,
+    _ime_rect_key = nil,
+    _select_all_field = nil,
+    last_banner = nil,       -- { kind, text, actions, severity }
+    clipboard_invite = nil,  -- { kind, sig, label, addr/code/server } (NEVER logged!)
+    _dismissed_clip_sig = nil,
+    _last_copied_invite = nil,
     sakura_ip_input = "",
     lan_ip_input = "127.0.0.1",
     ip_input = "",
@@ -175,6 +189,7 @@ function lobby:init(boot, transport, lockstep, coop, overlay)
 
     if os.getenv("KR_MP_OPEN_LOBBY") == "1" then
         self.open = true
+        self:check_clipboard_invite()
         if self.net_tab == "lan" then
             self.transport:start_lan_scan()
         elseif self.net_tab == "sakura" and self.sakura then
@@ -186,14 +201,62 @@ function lobby:init(boot, transport, lockstep, coop, overlay)
     autotest:init(self)
 end
 
-function lobby:set_focus(field)
-    self.focused_field = field
-    if field ~= nil and self.chat and self.chat:is_typing() then
-        self.chat:close_input(true)
+function lobby:set_banner(kind, text, actions, severity)
+    if type(text) ~= "string" or #text == 0 then self.last_banner = nil; return end
+    self.last_banner = {
+        kind = tostring(kind or "info"), text = text,
+        actions = (type(actions) == "table") and actions or {}, severity = severity or "warn",
+    }
+end
+
+function lobby:clear_banner(kind_filter)
+    if self.last_banner and (kind_filter == nil or self.last_banner.kind == kind_filter) then
+        self.last_banner = nil
     end
-    if love and love.keyboard and love.keyboard.setTextInput then
+end
+
+-- Local read-only clipboard peek for Sakura / KRMP# invite links (STRICTLY NEVER LOGGED!)
+function lobby:check_clipboard_invite()
+    if autotest:is_active() or os.getenv("KR_MP_AUTO_COOP") or os.getenv("KR_MP_AUTO_M2") or os.getenv("KR_MP_AUTO_SAKURA") then
+        return nil
+    end
+    if not (love and love.system and love.system.getClipboardText) then return nil end
+    local ok, raw = pcall(love.system.getClipboardText)
+    if not ok or type(raw) ~= "string" or #raw == 0 then self.clipboard_invite = nil; return nil end
+    local inv = lobby_prefs.detect_clipboard_invite(raw, self)
+    self.clipboard_invite = (inv and inv.sig ~= self._dismissed_clip_sig) and inv or nil
+    return self.clipboard_invite
+end
+
+function lobby:dismiss_clipboard_invite()
+    if self.clipboard_invite and self.clipboard_invite.sig then self._dismissed_clip_sig = self.clipboard_invite.sig end
+    self.clipboard_invite = nil
+end
+
+function lobby:set_focus(field)
+    local prev = self.focused_field
+    self.focused_field = field
+    if prev ~= field then
+        local had_ime = (type(self.ime_text) == "string" and #self.ime_text > 0) or (self.ime_candidates ~= nil)
+        self.ime_text, self.ime_start, self.ime_len, self.ime_candidates = "", 0, 0, nil
+        self._ime_rect_key, self._select_all_field = nil, nil
+        if field == nil then self._focus_rect_logical = nil end
+        if had_ime and field == nil then ime_win.clear_composition() end
+    end
+    if field ~= nil and self.chat and self.chat:is_typing() then self.chat:close_input(true) end
+    if love and love.keyboard then
         local want = (field ~= nil and self.open == true) or (self.chat ~= nil and self.chat:is_typing())
-        pcall(love.keyboard.setTextInput, want)
+        if field ~= nil and self.open == true then
+            if self._prev_key_repeat == nil and love.keyboard.hasKeyRepeat then
+                local ok_kr, cur_kr = pcall(love.keyboard.hasKeyRepeat)
+                if ok_kr then self._prev_key_repeat = cur_kr end
+            end
+            if love.keyboard.setKeyRepeat then pcall(love.keyboard.setKeyRepeat, true) end
+        elseif self._prev_key_repeat ~= nil and not (self.chat and self.chat:is_typing()) then
+            if love.keyboard.setKeyRepeat then pcall(love.keyboard.setKeyRepeat, self._prev_key_repeat) end
+            self._prev_key_repeat = nil
+        end
+        if love.keyboard.setTextInput then pcall(love.keyboard.setTextInput, want) end
     end
 end
 
@@ -209,6 +272,7 @@ function lobby:toggle()
     if not self.open then self:set_focus(nil) end
     if self.open and self.view == "home" then
         self:load_saved_session()
+        self:check_clipboard_invite()
         if self.sakura then self.sakura:scan_local(true) end
         if not updater.checked_once then updater:start_check(false) end
         if self.net_tab == "lan" then
@@ -227,6 +291,9 @@ function lobby:switch_tab(tab)
     self.sub_modal = nil
     self.pending_online_action = nil
     self.pending_lan_join = nil
+    if self.last_banner and self.last_banner.kind ~= "version_mismatch" then
+        self.last_banner = nil
+    end
     local prev = self.net_tab
     self.net_tab = tab
     if tab == "sakura" then
@@ -282,8 +349,8 @@ function lobby:leave_room() return lobby_net.leave_room(self) end
 
 function lobby:return_to_lobby() return lobby_room.return_to_lobby(self) end
 function lobby:on_return_lobby(by_pid, room_data, msg) return lobby_room.on_return_lobby(self, by_pid, room_data, msg) end
-function lobby:launch_chain_stage(target_level_idx, reason, requested_by_pid)
-    return lobby_room.launch_chain_stage(self, target_level_idx, reason, requested_by_pid)
+function lobby:launch_chain_stage(target_level_idx, reason, requested_by_pid, target_level_mode)
+    return lobby_room.launch_chain_stage(self, target_level_idx, reason, requested_by_pid, target_level_mode)
 end
 function lobby:host_start_match(is_chain) return lobby_room.host_start_match(self, is_chain) end
 function lobby:toggle_ready(force_ready) return lobby_room.toggle_ready(self, force_ready) end
@@ -316,10 +383,16 @@ local function record_peer_telemetry(self, msg, role_label)
             self.boot:log("[LOBBY] WARNING: mod_ver mismatch local=v%s peer=v%s",
                 tostring(proto.MOD_VERSION), tostring(self.peer_mod_ver))
         end
+        local vmsg = string.format(
+            "双方补丁版本不同（本机 v%s vs 队友 v%s），建议先统一更新以防不同步！",
+            tostring(proto.MOD_VERSION), tostring(self.peer_mod_ver))
+        if self.set_banner then
+            self:set_banner("version_mismatch", vmsg, {
+                { label = "一键检查更新", act = "check_update", style = "battle" },
+            }, "warn")
+        end
         if self.overlay and self.overlay.show_toast then
-            self.overlay:show_toast(string.format(
-                "注意：双方联机补丁版本不同（本机 v%s vs 队友 v%s），建议统一更新以防不同步！",
-                tostring(proto.MOD_VERSION), tostring(self.peer_mod_ver)), 6.0)
+            self.overlay:show_toast("注意：" .. vmsg, 6.0)
         end
         return true
     end
@@ -376,6 +449,8 @@ function MSG_HANDLERS.SERVER_HELLO(self, msg)
     self.server_stats_flow_ok = (msg.stats_flow_ok == true)
     self.server_report_ok = (msg.report_ok == true)
     self.online_rooms = msg.rooms or {}
+    self:clear_banner("wrong_tab")
+    self:clear_banner("connect_failed")
     updater:note_server_version(msg.server_ver)
     self.boot:log("[LOBBY] Server hello OK (ver=%s, voice_ok=%s, chat_ok=%s, guest_stage=%s, direct_next=%s, stats_flow=%s, report_ok=%s, rooms=%d)",
         tostring(msg.server_ver), tostring(self.server_voice_ok), tostring(self.server_chat_ok), tostring(self.server_guest_stage_ok),
@@ -414,6 +489,8 @@ function MSG_HANDLERS.ROOM_CREATED(self, msg)
     self.peer_os = nil
     self.view = "room"
     self.sub_modal = nil
+    self.clipboard_invite = nil
+    self:clear_banner()
     self:save_session(msg.code, 1, msg.token)
     self.boot:log("[LOBBY] Created Online Room #%s (token saved)", tostring(msg.code))
     self.overlay:show_toast("公网房间 #" .. tostring(msg.code) .. " 已创建！把房间码发给好友即可加入！", 2.8)
@@ -432,6 +509,8 @@ function MSG_HANDLERS.ROOM_JOINED(self, msg)
     self.peer_name = tostring(msg.host_name or "1P 房主")
     self.view = "room"
     self.sub_modal = nil
+    self.clipboard_invite = nil
+    self:clear_banner()
     self:save_session(msg.code, self.local_pid, msg.token)
     self.boot:log("[LOBBY] Joined Online Room #%s as P%d", tostring(msg.code), self.local_pid)
     if not record_peer_telemetry(self, msg, "online_host") then
@@ -667,6 +746,8 @@ function MSG_HANDLERS.WELCOME(self, msg)
     self.view = "room"
     self.sub_modal = nil
     self.open = true
+    self.clipboard_invite = nil
+    self:clear_banner()
     local ver_warn = record_peer_telemetry(self, msg, "direct_host")
     if msg.fallback_from_reconnect then
         self.boot:log("[LOBBY] Reconnect seamlessly fell back into Host War Table (level=%s)",
@@ -749,6 +830,9 @@ function MSG_HANDLERS.START_MATCH(self, msg)
         if tonumber(msg.cfg.level_idx) then
             self.room.level_idx = math.floor(tonumber(msg.cfg.level_idx))
         end
+        if tonumber(msg.cfg.level_mode) then
+            self.room.level_mode = catalog.sanitize_level_mode(self.room.level_idx, msg.cfg.level_mode)
+        end
         if msg.cfg.auto_next_stage ~= nil then
             self.room.auto_next_stage = (msg.cfg.auto_next_stage == true)
         end
@@ -788,7 +872,13 @@ function MSG_HANDLERS.ERROR(self, msg)
         self.overlay:show_toast("上次对局已失效（" .. tostring(msg.msg) .. "），已清理旧记录，请重新加入房主战桌！", 5.5)
         return
     end
-    self.overlay:show_toast("提示：" .. tostring(msg.msg), 5)
+    local emsg = tostring(msg.msg or "")
+    if (emsg:find("版本", 1, true) or emsg:find("哈希", 1, true)) and self.set_banner then
+        self:set_banner("version_mismatch", emsg, {
+            { label = "一键检查更新", act = "check_update", style = "battle" },
+        }, "error")
+    end
+    self.overlay:show_toast("提示：" .. emsg, 5)
 end
 
 function lobby:on_message(msg)
@@ -815,14 +905,30 @@ function lobby:update(dt)
     if autotest:is_active() then
         autotest:update(self, dt)
     end
+    if self.open and self.focused_field then
+        local spec = lobby_prefs.FIELD_SPECS[self.focused_field]
+        if (spec and spec.utf8) or (type(self.ime_text) == "string" and #self.ime_text > 0) then
+            self._ime_poll_accum = (self._ime_poll_accum or 0) + (tonumber(dt) or 0)
+            if self._ime_poll_accum >= 0.03 then
+                self._ime_poll_accum = 0
+                local res = ime_win.poll_candidates()
+                local has_comp = (type(self.ime_text) == "string" and #self.ime_text > 0)
+                    or (res and type(res.reading) == "string" and #res.reading > 0)
+                self.ime_candidates = (res and (not res.native_shown) and has_comp) and res or nil
+            end
+        else
+            self.ime_candidates = nil
+        end
+    end
 end
 
 -- === Delegated Input & Rendering Entrypoints ===
 
 function lobby:handle_button(btn) return lobby_input.handle_button(self, btn) end
+function lobby:textedited(text, start, length) return lobby_input.textedited(self, text, start, length) end
 function lobby:textinput(t) return lobby_input.textinput(self, t) end
 function lobby:keypressed(key) return lobby_input.keypressed(self, key) end
-function lobby:mousepressed(x, y, button) return lobby_input.mousepressed(self, x, y, button) end
+function lobby:mousepressed(x, y, button, istouch) return lobby_input.mousepressed(self, x, y, button, istouch) end
 function lobby:mousereleased(x, y, button) return lobby_input.mousereleased(self, x, y, button) end
 function lobby:draw() return lobby_draw.draw(self) end
 

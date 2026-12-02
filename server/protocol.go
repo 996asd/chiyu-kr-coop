@@ -27,17 +27,21 @@ type IncomingMsg struct {
 	PlayerName string  `json:"player_name,omitempty"`
 
 	// Room creation / join / reconnect
-	Code     string          `json:"code,omitempty"`
-	Password string          `json:"password,omitempty"`
-	Public   *bool           `json:"public,omitempty"`
-	Token    string          `json:"token,omitempty"`
-	Room     json.RawMessage `json:"room,omitempty"`
+	Code         string          `json:"code,omitempty"`
+	Password     string          `json:"password,omitempty"`
+	Public       *bool           `json:"public,omitempty"`
+	Token        string          `json:"token,omitempty"`
+	Room         json.RawMessage `json:"room,omitempty"`
+	HotResume    bool            `json:"hot_resume,omitempty"`
+	WantFromTurn *int            `json:"want_from_turn,omitempty"`
+	MyTurns      []HotResumeTurn `json:"my_turns,omitempty"`
 
 	// Guest settings
 	Ready        *bool           `json:"ready,omitempty"`
 	HeroIdx      *int            `json:"hero_idx,omitempty"`
 	Reinf        string          `json:"reinf,omitempty"`
 	LevelIdx     *int            `json:"level_idx,omitempty"`
+	LevelMode    *int            `json:"level_mode,omitempty"`
 	HeroSkillsP2 json.RawMessage `json:"hero_skills_p2,omitempty"`
 	RoomPatch    json.RawMessage `json:"room_patch,omitempty"`
 
@@ -88,6 +92,7 @@ type MatchCfgMeta struct {
 	TurnTicks       int    `json:"turn_ticks"`
 	InputDelayTurns int    `json:"input_delay_turns"`
 	LevelIdx        int    `json:"level_idx"`
+	LevelMode       int    `json:"level_mode"`
 	Seed            int    `json:"seed"`
 }
 
@@ -123,6 +128,12 @@ type HistoryTurn = SparseTurn
 type ExtraTurn struct {
 	Turn int             `json:"turn"`
 	Pid  int             `json:"pid"`
+	Cmds json.RawMessage `json:"cmds"`
+}
+
+// HotResumeTurn carries a locally buffered turn submitted by a reconnecting client during 0-loading hot-resume.
+type HotResumeTurn struct {
+	Turn int             `json:"turn"`
 	Cmds json.RawMessage `json:"cmds"`
 }
 

@@ -581,6 +581,134 @@ function catalog.get_stage_short(idx)
     return "Lv." .. tostring(idx)
 end
 
+-- === Level Mode Discovery (Campaign / Heroic / Iron / KR6 Blitz) ===
+-- Mirrors FL 8.2.0 all/director.lua:resolve_kr6_level_mode() & all/wave_db.lua:
+--   KR1..KR5: 1=战役(campaign), 2=英雄(heroic), 3=钢铁(iron)
+--   KR6(251..271): 1=战役(campaign), 2=闪电战(blitz via GAME_MODE_HEROIC->GAME_MODE_BLITZ), 3=钢铁(iron)
+
+local _mode_cache = {}
+local _mode_cache_fs_fn = nil
+local _mode_cache_game_path = nil
+
+function catalog.is_kr6_stage(level_idx)
+    local n = math.floor(tonumber(level_idx) or 0)
+    local info = STAGE_BY_IDX[n]
+    if info and info.pack_id == "kr6" then
+        return true
+    end
+    return n >= 251 and n <= 271
+end
+
+function catalog.get_mode_label(level_idx, mode_id)
+    local m = math.floor(tonumber(mode_id) or 1)
+    if m == 2 then
+        return catalog.is_kr6_stage(level_idx) and "闪电战" or "英雄"
+    elseif m == 3 then
+        return "钢铁"
+    end
+    return "战役"
+end
+
+local function get_wave_probe_fn()
+    local fs = love and love.filesystem
+    if not fs then return nil, nil end
+    if type(fs.getInfo) == "function" then
+        return fs.getInfo, "getInfo"
+    end
+    if type(fs.isFile) == "function" then
+        return fs.isFile, "isFile"
+    end
+    return nil, nil
+end
+
+function catalog.can_probe_modes()
+    local fn = get_wave_probe_fn()
+    return fn ~= nil
+end
+
+function catalog.clear_mode_cache()
+    _mode_cache = {}
+    _mode_cache_fs_fn = nil
+    _mode_cache_game_path = nil
+end
+
+local function wave_file_exists(probe_fn, probe_kind, game_path, lname, suffix)
+    for _, ext in ipairs({ "lua", "tsv" }) do
+        local path = string.format("%s/data/waves/%s_waves_%s.%s", game_path, lname, suffix, ext)
+        local ok, res = pcall(probe_fn, path)
+        if ok and res then
+            if probe_kind == "getInfo" then
+                if type(res) ~= "table" or res.type == nil or res.type == "file" then
+                    return true
+                end
+            elseif res == true then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function clone_mode_list(src)
+    local out = {}
+    for i = 1, #src do
+        out[i] = { id = src[i].id, label = src[i].label }
+    end
+    return out
+end
+
+function catalog.get_supported_modes(level_idx)
+    local lvl = math.floor(tonumber(level_idx) or catalog.DEFAULT_LEVEL)
+    local probe_fn, probe_kind = get_wave_probe_fn()
+    local game_path = (type(KR_PATH_GAME) == "string" and #KR_PATH_GAME > 0) and KR_PATH_GAME or "kr3"
+    if probe_fn ~= _mode_cache_fs_fn or game_path ~= _mode_cache_game_path then
+        _mode_cache = {}
+        _mode_cache_fs_fn = probe_fn
+        _mode_cache_game_path = game_path
+    end
+    local cached = _mode_cache[lvl]
+    if cached then
+        return clone_mode_list(cached)
+    end
+
+    local modes = { { id = 1, label = "战役" } }
+    if probe_fn and lvl >= 1 and lvl <= 999 then
+        local lname = string.format("level%02i", lvl)
+        local is_kr6 = catalog.is_kr6_stage(lvl)
+        local m2_suf = is_kr6 and "blitz" or "heroic"
+        if wave_file_exists(probe_fn, probe_kind, game_path, lname, m2_suf) then
+            modes[#modes + 1] = { id = 2, label = is_kr6 and "闪电战" or "英雄" }
+        end
+        if wave_file_exists(probe_fn, probe_kind, game_path, lname, "iron") then
+            modes[#modes + 1] = { id = 3, label = "钢铁" }
+        end
+    end
+    _mode_cache[lvl] = modes
+    return clone_mode_list(modes)
+end
+
+function catalog.is_mode_supported(level_idx, mode_id)
+    local m = math.floor(tonumber(mode_id) or 1)
+    local modes = catalog.get_supported_modes(level_idx)
+    for i = 1, #modes do
+        if modes[i].id == m then
+            return true
+        end
+    end
+    return false
+end
+
+function catalog.sanitize_level_mode(level_idx, mode_id)
+    local m = math.floor(tonumber(mode_id) or 1)
+    if m ~= 1 and m ~= 2 and m ~= 3 then
+        return 1
+    end
+    if catalog.is_mode_supported(level_idx, m) then
+        return m
+    end
+    return 1
+end
+
 function catalog.get_hero_info(idx)
     return HERO_BY_IDX[tonumber(idx) or catalog.DEFAULT_HERO_1]
 end

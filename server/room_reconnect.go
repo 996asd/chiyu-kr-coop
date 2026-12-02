@@ -86,6 +86,33 @@ func (h *Hub) handleDisconnectLocked(c *Client, explicitLeave bool) {
 	}
 }
 
+func collectExtraTurnsLocked(r *Room, minTurn int) []ExtraTurn {
+	extraKeys := make([]int, 0, len(r.Turns))
+	for t := range r.Turns {
+		if t >= minTurn {
+			extraKeys = append(extraKeys, t)
+		}
+	}
+	sort.Ints(extraKeys)
+	extra := make([]ExtraTurn, 0, len(extraKeys)*2)
+	for _, t := range extraKeys {
+		b := r.Turns[t]
+		if b == nil {
+			continue
+		}
+		for p := 1; p <= 2; p++ {
+			if b.Cmds[p] != nil {
+				extra = append(extra, ExtraTurn{
+					Turn: t,
+					Pid:  p,
+					Cmds: b.Cmds[p],
+				})
+			}
+		}
+	}
+	return extra
+}
+
 func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 	if c.roomCode != "" {
 		h.handleDisconnectLocked(c, true)
@@ -122,7 +149,23 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: FL script hash mismatch."})
 		return
 	}
-	if !isLobbyReconnect && r.HistoryCapped {
+
+	// Check whether in-memory 0-loading hot-resume can serve [want_from_turn .. HighestCompleteTurn] + in-flight r.Turns
+	canHotResume := false
+	wantFrom := 0
+	if !isLobbyReconnect && msg.HotResume && msg.WantFromTurn != nil && *msg.WantFromTurn >= 0 {
+		wantFrom = *msg.WantFromTurn
+		sameMatch := (msg.MatchID == "" || r.MatchID == "" || msg.MatchID == r.MatchID)
+		historyIntact := !r.HistoryCapped
+		if sameMatch && historyIntact && r.Status != "loading" && seat.Loaded && r.Turns != nil {
+			canHotResume = true
+		} else {
+			log.Printf("[ROOM %s] P%d HOT_RESUME fallback to cold reconnect (sameMatch=%v capped=%v wantFrom=%d highest=%d status=%s loaded=%v)",
+				code, pid, sameMatch, r.HistoryCapped, wantFrom, r.HighestCompleteTurn, r.Status, seat.Loaded)
+		}
+	}
+
+	if !isLobbyReconnect && !canHotResume && r.HistoryCapped {
 		c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
 		return
 	}
@@ -176,6 +219,93 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 		return
 	}
 
+	if canHotResume {
+		// Ingest any locally-buffered turns submitted by the reconnecting peer before scanning sparse history + in-flight turns
+		for _, mt := range msg.MyTurns {
+			if mt.Turn < 0 || mt.Turn > r.HighestCompleteTurn+maxTurnAheadWindow || len(mt.Cmds) > maxTurnCmdsBytes {
+				continue
+			}
+			h.ingestTurnLocked(r, pid, mt.Turn, mt.Cmds, nil, "", "", true)
+		}
+		if r.HistoryCapped && wantFrom <= r.HighestCompleteTurn {
+			seat.Client = nil
+			seat.Connected = false
+			seat.Disconnected = time.Now()
+			r.Status = "waiting_reconnect"
+			c.roomCode = ""
+			c.pid = 0
+			c.Send(map[string]any{"t": "ERROR", "msg": "Reconnect failed: match history exceeded server memory cap."})
+			return
+		}
+
+		seat.CatchingUp = false
+		seat.Loaded = true
+		targetTurn := r.HighestCompleteTurn
+
+		// Joint scan 1: finalized sparse history filtered to turn_id >= want_from_turn
+		hotTurns := make([]SparseTurn, 0, 16)
+		for _, st := range r.History {
+			if st.Turn >= wantFrom && st.Turn <= targetTurn {
+				hotTurns = append(hotTurns, st)
+			}
+		}
+		// Joint scan 2: in-flight r.Turns filtered to turn_id >= max(want_from_turn, targetTurn+1)
+		minExtra := targetTurn + 1
+		if wantFrom > minExtra {
+			minExtra = wantFrom
+		}
+		extra := collectExtraTurnsLocked(r, minExtra)
+
+		myNextSendTurn := seat.LastSentTurn + 1
+		if myNextSendTurn < r.InputDelayTurns {
+			myNextSendTurn = r.InputDelayTurns
+		}
+
+		bothReady := r.Seats[1] != nil && r.Seats[2] != nil &&
+			r.Seats[1].Connected && r.Seats[2].Connected &&
+			r.Seats[1].Loaded && r.Seats[2].Loaded &&
+			!r.Seats[1].CatchingUp && !r.Seats[2].CatchingUp
+
+		log.Printf("[ROOM %s] P%d HOT_RESUME accepted! want_from=%d highest=%d sparse=%d extra=%d my_next_send=%d both_ready=%v",
+			code, pid, wantFrom, targetTurn, len(hotTurns), len(extra), myNextSendTurn, bothReady)
+
+		c.Send(map[string]any{
+			"t":                     "RECONNECT_STATE",
+			"hot_resume":            true,
+			"code":                  code,
+			"pid":                   pid,
+			"token":                 seat.Token,
+			"match_id":              r.MatchID,
+			"want_from_turn":        wantFrom,
+			"highest_complete_turn": targetTurn,
+			"target_turn":           targetTurn,
+			"turns":                 hotTurns,
+			"extra_turns":           extra,
+			"my_next_send_turn":     myNextSendTurn,
+			"peer_ready":            bothReady,
+			"game_speed":            r.GameSpeed,
+			"paused":                r.Paused,
+		})
+
+		if bothReady {
+			r.Status = "running"
+			r.UpdatedAt = time.Now()
+			pkt := map[string]any{
+				"t":          "PEER_RECONNECTED",
+				"pid":        pid,
+				"hot_resume": true,
+				"paused":     r.Paused,
+				"game_speed": r.GameSpeed,
+			}
+			for p := 1; p <= 2; p++ {
+				if r.Seats[p] != nil && r.Seats[p].Client != nil {
+					r.Seats[p].Client.Send(pkt)
+				}
+			}
+		}
+		return
+	}
+
 	seat.CatchingUp = true
 	seat.Loaded = true
 
@@ -187,29 +317,7 @@ func (h *Hub) onReconnectLocked(c *Client, msg *IncomingMsg) {
 	copy(history, r.History)
 
 	// Collect any in-flight turns > targetTurn already sent by either peer so nothing in flight is lost
-	extraKeys := make([]int, 0, len(r.Turns))
-	for t := range r.Turns {
-		if t > targetTurn {
-			extraKeys = append(extraKeys, t)
-		}
-	}
-	sort.Ints(extraKeys)
-	extra := make([]ExtraTurn, 0, len(extraKeys)*2)
-	for _, t := range extraKeys {
-		b := r.Turns[t]
-		if b == nil {
-			continue
-		}
-		for p := 1; p <= 2; p++ {
-			if b.Cmds[p] != nil {
-				extra = append(extra, ExtraTurn{
-					Turn: t,
-					Pid:  p,
-					Cmds: b.Cmds[p],
-				})
-			}
-		}
-	}
+	extra := collectExtraTurnsLocked(r, targetTurn+1)
 
 	myNextSendTurn := seat.LastSentTurn + 1
 	if myNextSendTurn < r.InputDelayTurns {

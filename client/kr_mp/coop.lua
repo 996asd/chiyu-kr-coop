@@ -256,6 +256,7 @@ function coop:prepare_match(local_pid, cfg, reconnect_data)
     self.shared_power_ready_tick = {}
     self.hero_ult_ready_tick = {}
     self.pings = {}
+    coop_draw.reset_visuals()
     stage_flow:reset()
     local ok_sdb, S_db = pcall(require, "sound_db")
     if ok_sdb and S_db and S_db.stop_all then
@@ -321,13 +322,18 @@ function coop:prepare_match(local_pid, cfg, reconnect_data)
     end
 
     if main and main.handler then
+        local lvl_idx = cfg.level_idx or 101
+        local lm = math.floor(tonumber(cfg.level_mode) or 1)
+        if lm < 1 or lm > 3 then lm = 1 end
+        if catalog.can_probe_modes() then lm = catalog.sanitize_level_mode(lvl_idx, lm) end
+        self.cfg.level_mode = lm
         self:log("Scheduling synced Co-op level=%d mode=%d diff=%d econ=%s tower=%s heroes=(%s,%s)",
-            cfg.level_idx or 101, cfg.level_mode or 1, cfg.level_difficulty or 2,
+            lvl_idx, lm, cfg.level_difficulty or 2,
             self.econ_mode, self.tower_mode,
             tostring(cfg.heroes and cfg.heroes[1]), tostring(cfg.heroes and cfg.heroes[2]))
         self._pending_launch_args = {
-            level_idx = cfg.level_idx or 101,
-            level_mode = cfg.level_mode or 1,
+            level_idx = lvl_idx,
+            level_mode = lm,
             level_difficulty = cfg.level_difficulty or 2,
         }
         self:try_launch_pending()
@@ -370,6 +376,7 @@ function coop:leave_match()
     self.cfg = nil
     self.slot_snapshot = nil
     self.pings = {}
+    coop_draw.reset_visuals()
     self.local_ult_slot = nil
     self._active_power_actor = nil
     self._active_g4_branch = nil
@@ -418,6 +425,7 @@ function coop:on_before_sim_init(store)
     self.shared_power_ready_tick = {}
     self.hero_ult_ready_tick = {}
     self.pings = {}
+    coop_draw.reset_visuals()
     self.gold_split_parity = 0
 end
 

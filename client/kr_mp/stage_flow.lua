@@ -20,6 +20,8 @@ local stage_flow = {
     outcome_ts = 0,
     cur_level_idx = nil,
     next_level_idx = nil,
+    cur_level_mode = 1,
+    next_level_mode = 1,
     stars = 0,
 
     auto_enabled = true,
@@ -53,6 +55,8 @@ function stage_flow:reset()
     self.outcome_ts = 0
     self.cur_level_idx = nil
     self.next_level_idx = nil
+    self.cur_level_mode = 1
+    self.next_level_mode = 1
     self.stars = 0
     self.auto_enabled = true
     self.auto_canceled = false
@@ -101,9 +105,14 @@ function stage_flow:on_outcome(kind, store)
     if not (self.coop and self.coop:is_active()) then return end
     if self.lockstep and self.lockstep:is_catching_up() then return end
     local lvl = (store and store.level_idx) or (self.coop.cfg and self.coop.cfg.level_idx) or 101
+    local raw_mode = (store and tonumber(store.level_mode))
+        or (self.coop.cfg and tonumber(self.coop.cfg.level_mode))
+        or (self.lobby and self.lobby.room and tonumber(self.lobby.room.level_mode))
+        or 1
     self.outcome = kind
     self.outcome_ts = now_sec()
     self.cur_level_idx = tonumber(lvl) or 101
+    self.cur_level_mode = catalog.sanitize_level_mode(self.cur_level_idx, raw_mode)
     self.launching = false
     self.launching_reason = nil
     self._guest_nudge_sent = false
@@ -115,19 +124,23 @@ function stage_flow:on_outcome(kind, store)
     if kind == "victory" then
         self.stars = (store and store.game_outcome and tonumber(store.game_outcome.stars)) or 3
         self.next_level_idx = catalog.get_next_stage_idx(self.cur_level_idx)
+        self.next_level_mode = self.next_level_idx
+            and catalog.sanitize_level_mode(self.next_level_idx, self.cur_level_mode) or 1
         self.auto_enabled = (self.coop.cfg == nil) or (self.coop.cfg.auto_next_stage ~= false)
         self.countdown = (self.auto_enabled and self.next_level_idx) and AUTO_NEXT_DELAY or 0
         self.active = false -- reveal cleanly when VictoryView:show() opens (or after fallback)
     else
         self.stars = 0
         self.next_level_idx = nil
+        self.next_level_mode = 1
         self.auto_enabled = false
         self.countdown = 0
         self.active = true
     end
     if self.boot then
-        self.boot:log("[STAGE_FLOW] Match outcome=%s level=%d next=%s auto=%s",
-            tostring(kind), self.cur_level_idx, tostring(self.next_level_idx), tostring(self.auto_enabled))
+        self.boot:log("[STAGE_FLOW] Match outcome=%s level=%d mode=%d next=%s next_mode=%d auto=%s",
+            tostring(kind), self.cur_level_idx, self.cur_level_mode, tostring(self.next_level_idx),
+            self.next_level_mode, tostring(self.auto_enabled))
     end
 end
 
@@ -210,6 +223,15 @@ function stage_flow:sync_local_stats_state(is_open)
     return false
 end
 
+local function format_stage_with_mode(level_idx, mode_id)
+    local lbl = catalog.get_stage_label(level_idx)
+    local m = catalog.sanitize_level_mode(level_idx, mode_id)
+    if m > 1 then
+        return lbl .. "【" .. catalog.get_mode_label(level_idx, m) .. "】"
+    end
+    return lbl
+end
+
 function stage_flow:request_next()
     if self.launching or not self.next_level_idx then return false end
     local lb = self.lobby
@@ -220,10 +242,12 @@ function stage_flow:request_next()
         end
         return false
     end
+    local next_mode = catalog.sanitize_level_mode(self.next_level_idx, self.next_level_mode or self.cur_level_mode)
     if lb.role == "host" then
         self.launching = true
         self.launching_reason = "next"
-        return lb:launch_chain_stage(self.next_level_idx, "next", 1)
+        if lb.room then lb.room.level_mode = next_mode end
+        return lb:launch_chain_stage(self.next_level_idx, "next", 1, next_mode)
     else
         if lb.transport and lb.transport:is_online() and lb.server_direct_next_ok ~= true then
             if self.overlay then
@@ -233,9 +257,9 @@ function stage_flow:request_next()
         end
         self.launching = true
         self.launching_reason = "next"
-        self:send_flow_msg("next", self.next_level_idx, { auto = false })
+        self:send_flow_msg("next", self.next_level_idx, { auto = false, level_mode = next_mode })
         if self.overlay then
-            self.overlay:show_toast("已向房主发起连战请求：下一关 " .. catalog.get_stage_label(self.next_level_idx), 2.5)
+            self.overlay:show_toast("已向房主发起连战请求：下一关 " .. format_stage_with_mode(self.next_level_idx, next_mode), 2.5)
         end
         return true
     end
@@ -253,10 +277,12 @@ function stage_flow:request_restart()
         end
         return false
     end
+    local cur_mode = catalog.sanitize_level_mode(cur, self.cur_level_mode or (self.coop and self.coop.cfg and self.coop.cfg.level_mode) or 1)
     if lb.role == "host" then
         self.launching = true
         self.launching_reason = "restart"
-        return lb:launch_chain_stage(cur, "restart", 1)
+        if lb.room then lb.room.level_mode = cur_mode end
+        return lb:launch_chain_stage(cur, "restart", 1, cur_mode)
     else
         if lb.transport and lb.transport:is_online() and lb.server_direct_next_ok ~= true then
             if self.overlay then
@@ -266,7 +292,7 @@ function stage_flow:request_restart()
         end
         self.launching = true
         self.launching_reason = "restart"
-        self:send_flow_msg("restart", cur)
+        self:send_flow_msg("restart", cur, { level_mode = cur_mode })
         if self.overlay then
             self.overlay:show_toast("已向房主发起原地重开本关请求...", 2.5)
         end
@@ -353,16 +379,20 @@ function stage_flow:on_message(msg)
         end
         local target = tonumber(msg.level_idx) or self.next_level_idx
         if target and target >= 1 and target <= 999 then
+            local mode = catalog.sanitize_level_mode(target, tonumber(msg.level_mode) or self.next_level_mode or self.cur_level_mode)
+            if lb.room then lb.room.level_mode = mode end
             self.launching = true
             self.launching_reason = "next"
-            lb:launch_chain_stage(target, "next", by_pid)
+            lb:launch_chain_stage(target, "next", by_pid, mode)
         end
     elseif act == "restart" and not self.launching then
         local target = tonumber(msg.level_idx) or self.cur_level_idx or (lb.room and lb.room.level_idx)
         if target and target >= 1 and target <= 999 then
+            local mode = catalog.sanitize_level_mode(target, tonumber(msg.level_mode) or self.cur_level_mode or (lb.room and lb.room.level_mode))
+            if lb.room then lb.room.level_mode = mode end
             self.launching = true
             self.launching_reason = "restart"
-            lb:launch_chain_stage(target, "restart", by_pid)
+            lb:launch_chain_stage(target, "restart", by_pid, mode)
         end
     end
     return true
@@ -405,16 +435,18 @@ function stage_flow:update(dt)
     self.countdown = math.max(0, (self.countdown or 0) - math.min(dt or 0, 0.25))
     if self.countdown <= 0 then
         local lb = self.lobby
+        local next_mode = catalog.sanitize_level_mode(self.next_level_idx, self.next_level_mode or self.cur_level_mode)
         if lb and lb.role == "host" then
             self.launching = true
             self.launching_reason = "next"
-            lb:launch_chain_stage(self.next_level_idx, "next", 1)
+            if lb.room then lb.room.level_mode = next_mode end
+            lb:launch_chain_stage(self.next_level_idx, "next", 1, next_mode)
         elseif lb and lb.role == "client" and not self._guest_nudge_sent then
             self._guest_nudge_sent = true
             self.launching = true
             self.launching_reason = "auto_next"
             if not lb.transport:is_online() or lb.server_direct_next_ok == true then
-                self:send_flow_msg("next", self.next_level_idx, { auto = true })
+                self:send_flow_msg("next", self.next_level_idx, { auto = true, level_mode = next_mode })
             end
         end
     end
@@ -499,7 +531,7 @@ local function draw_transition_cover(self, G, T, scale, vsw, vsh, fm, pending)
     G.rectangle("line", cx, cy, cw, ch, 12, 12)
     local title = (self.launching_reason == "restart") and "正在原地重开本关..." or "正在自动前往下一关..."
     ui.print_shadow(title, cx, cy + 18, T.gold_bright, cw, "center", nil, fm.title)
-    ui.print_shadow(catalog.get_stage_label(pending.level_idx), cx, cy + 50,
+    ui.print_shadow(format_stage_with_mode(pending.level_idx, pending.level_mode), cx, cy + 50,
         { 246, 232, 198, 245 }, cw, "center", nil, fm.small_bold)
     ui.end_transform()
     G.pop()
@@ -539,11 +571,11 @@ end
 local function resolve_stage_flow_status(self, T, has_next, counting)
     if self.launching then
         local lbl = (self.launching_reason == "restart")
-            and ("正在原地重开：" .. catalog.get_stage_label(self.cur_level_idx))
-            or ("正在同步进入下一关：" .. catalog.get_stage_label(self.next_level_idx))
+            and ("正在原地重开：" .. format_stage_with_mode(self.cur_level_idx, self.cur_level_mode))
+            or ("正在同步进入下一关：" .. format_stage_with_mode(self.next_level_idx, self.next_level_mode))
         return lbl, T.ok_bright
     elseif has_next then
-        local nxt_lbl = catalog.get_stage_label(self.next_level_idx)
+        local nxt_lbl = format_stage_with_mode(self.next_level_idx, self.next_level_mode)
         if counting and self.auto_paused_stats then
             if self.local_stats_open and self.peer_stats_open then
                 return "已暂停倒计时（双方查看统计中）· 下一关：" .. nxt_lbl, T.gold_bright

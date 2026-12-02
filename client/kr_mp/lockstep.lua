@@ -141,8 +141,8 @@ function lockstep:reset()
     self.local_seq = 0
     self.waiting_for_peer = false
     self.wait_start_ts = 0
-    self._stall_ring = {}
-    self._last_auto_bump_ts = -999
+    ls_reconnect.reset_pacing(self, proto.INPUT_DELAY_TURNS)
+    self._just_online_hot_resumed = false
     self.local_loaded = false
     self.remote_loaded = false
     self.match_id = nil
@@ -157,6 +157,7 @@ function lockstep:reset()
     self.cold_reconnect_count = 0
     self.reconnect_mode = false
     self.blackbox_replay = false
+    self.explicit_hash_log = false
     self.blackbox_expected_hashes = nil
     self.blackbox_matched = 0
     self.blackbox_mismatches = 0
@@ -186,6 +187,7 @@ function lockstep:begin_loading(local_pid, cfg)
     self.turn_ticks = (cfg and cfg.turn_ticks) or proto.TURN_TICKS
     self.input_delay_turns = (cfg and cfg.input_delay_turns) or proto.INPUT_DELAY_TURNS
     self.weak_net = (cfg and tonumber(cfg.weak_net)) or 0
+    ls_reconnect.reset_pacing(self, (cfg and cfg.floor_delay_turns) or self.input_delay_turns)
     self.game_speed = 1
     self.match_id = cfg and cfg.match_id or nil
     if local_pid == 1 and not (self.transport and self.transport:is_online()) and cfg then
@@ -208,7 +210,9 @@ function lockstep:begin_loading(local_pid, cfg)
     local default_hpath = log_file
         and proto.path_join(log_dir, string.format("mp_p%d_hashes.log", self.local_pid))
         or proto.path_join(base_dir, "kr_mp_hashes.log")
-    local hpath = os.getenv("KR_MP_HASH_LOG_FILE") or default_hpath
+    local env_hpath = os.getenv("KR_MP_HASH_LOG_FILE")
+    self.explicit_hash_log = (type(env_hpath) == "string" and #env_hpath > 0)
+    local hpath = (self.explicit_hash_log and env_hpath) or default_hpath
     self.hash_log_file = win_util.open_writer_utf8(hpath, false)
     if self.hash_log_file then
         self.hash_log_file:write(string.format("# MP P%d seed=%d level=%d econ=%s tower=%s tick_length=%.12f\n",
@@ -290,8 +294,34 @@ function lockstep:start_running()
     end
 end
 
-function lockstep:finish_catchup(tick)
-    return ls_reconnect.finish_catchup(self, tick)
+function lockstep:finish_catchup(tick, store)
+    return ls_reconnect.finish_catchup(self, tick, store)
+end
+
+local IDEMPOTENT_OPS = {
+    HERO_RALLY = true,
+    TW_RALLY = true,
+    REINF_RALLY = true,
+    SEND_WAVE = true,
+    TW_SELL = true,
+    TW_UPGRADE = true,
+}
+
+local function is_same_idempotent_target(a, b)
+    if not (a and b and a.op == b.op and IDEMPOTENT_OPS[a.op]) then
+        return false
+    end
+    if a.op == "SEND_WAVE" then
+        return true
+    elseif a.op == "TW_UPGRADE" then
+        return a.id == b.id and a.arg == b.arg
+    elseif a.op == "REINF_RALLY" then
+        if a.sid ~= nil or b.sid ~= nil then
+            return a.sid == b.sid
+        end
+        return a.id == b.id
+    end
+    return a.id == b.id
 end
 
 function lockstep:queue_local_command(cmd)
@@ -314,6 +344,14 @@ function lockstep:queue_local_command(cmd)
     c.seq = self.local_seq
     if c.wx then c.wx = commands.quantize(c.wx) end
     if c.wy then c.wy = commands.quantize(c.wy) end
+    if IDEMPOTENT_OPS[c.op] then
+        for i = #self.local_cmd_buf, 1, -1 do
+            if is_same_idempotent_target(self.local_cmd_buf[i], c) then
+                table.remove(self.local_cmd_buf, i)
+                break
+            end
+        end
+    end
     self.local_cmd_buf[#self.local_cmd_buf + 1] = c
     self:log("QUEUE LOCAL op=%s pid=%d seq=%d (for turn %d)",
         tostring(c.op), c.player, c.seq, self.next_send_turn)
@@ -426,8 +464,12 @@ end
 
 function lockstep:on_sync_delay_exec(delay_turns, by_pid, is_auto)
     if not self.active then return end
+    local prev_d = self.input_delay_turns or proto.INPUT_DELAY_TURNS
     local d = ls_reconnect.clamp_delay_turns(delay_turns, self.turn_ticks)
     self.input_delay_turns = d
+    if not is_auto then
+        self._min_auto_delay_turns = d
+    end
     local ms = self:get_delay_ms()
     local tk = (game and game.store and game.store.tick) or 0
     self:log("Live input_delay_turns changed to %d (%dms, weak=%s, auto=%s) by P%d at tick %d",
@@ -438,7 +480,9 @@ function lockstep:on_sync_delay_exec(delay_turns, by_pid, is_auto)
     end
     if self.phase ~= "CATCHING_UP" and self.overlay then
         local msg
-        if is_auto then
+        if is_auto and d < prev_d then
+            msg = string.format("网络已恢复平稳，自动降档至 %dms（%d 回合 · 操作更跟手）", ms, d)
+        elseif is_auto then
             msg = string.format("检测到连续网络波动，已自动升档至 %dms（%d 回合 · 防卡顿保护）", ms, d)
         elseif self:is_weak_net() then
             msg = string.format("输入缓冲已热切为 %dms（%d 回合 · 弱网省包与 22s 保活已启用）", ms, d)
@@ -454,10 +498,13 @@ end
 function lockstep:get_first_missing_remote_turn() return ls_reconnect.get_first_missing_remote_turn(self) end
 function lockstep:collect_local_turns_since(from_turn) return ls_reconnect.collect_local_turns_since(self, from_turn) end
 function lockstep:build_hot_resume_req() return ls_reconnect.build_hot_resume_req(self) end
+function lockstep:build_online_hot_resume_req(sess) return ls_reconnect.build_online_hot_resume_req(self, sess) end
 function lockstep:handle_hot_resume_req(msg) return ls_reconnect.handle_hot_resume_req(self, msg) end
 function lockstep:handle_hot_resume_ok(msg) return ls_reconnect.handle_hot_resume_ok(self, msg) end
+function lockstep:handle_online_hot_resume_state(msg) return ls_reconnect.handle_online_hot_resume_state(self, msg) end
 function lockstep:handle_cold_reconnect_req(msg) return ls_reconnect.handle_cold_reconnect_req(self, msg) end
 function lockstep:handle_direct_reconnect_done(msg) return ls_reconnect.handle_direct_reconnect_done(self, msg) end
+function lockstep:feed_rtt_sample(rtt_ms, now) return ls_reconnect.feed_rtt_sample(self, rtt_ms, now) end
 function lockstep:get_reconnect_remaining() return ls_reconnect.get_reconnect_remaining(self) end
 function lockstep:update_timers(now) return ls_reconnect.update_timers(self, now) end
 
@@ -535,6 +582,13 @@ function MSG_HANDLERS.PEER_RECONNECTING(self, msg)
     return true
 end
 
+function MSG_HANDLERS.RECONNECT_STATE(self, msg)
+    if msg.hot_resume == true then
+        return ls_reconnect.handle_online_hot_resume_state(self, msg)
+    end
+    return false
+end
+
 function MSG_HANDLERS.PEER_RECONNECTED(self, msg)
     self.game_speed = (tonumber(msg.game_speed) == 2) and 2 or 1
     self.reconnect_deadline = 0
@@ -547,6 +601,19 @@ function MSG_HANDLERS.PEER_RECONNECTED(self, msg)
         if game and game.store then game.store.paused = false end
     end
     self.waiting_for_peer = false
+    if msg.hot_resume == true then
+        local already_resumed = self._just_online_hot_resumed
+        self._just_online_hot_resumed = false
+        if not already_resumed then
+            self.hot_resume_count = (self.hot_resume_count or 0) + 1
+            self:log("PEER_RECONNECTED (hot_resume)! Resuming live 60Hz lockstep (phase=%s speed=%dx)", self.phase, self.game_speed)
+            if self.overlay then
+                self.overlay:show_toast(string.format("%dP 公网无感热续传成功（0 读条），恢复实时联机！", tonumber(msg.pid) or 0), 3.5)
+            end
+        end
+        return true
+    end
+    self._just_online_hot_resumed = false
     self.cold_reconnect_count = self.cold_reconnect_count + 1
     self:log("PEER_RECONNECTED! Resuming live 60Hz lockstep (phase=%s speed=%dx)", self.phase, self.game_speed)
     if self.overlay then
@@ -558,6 +625,25 @@ end
 function MSG_HANDLERS.RECONNECT_DONE(self, msg)
     if self.local_pid == 1 and not (self.transport and self.transport:is_online()) then
         return self:handle_direct_reconnect_done(msg)
+    end
+    return false
+end
+
+function MSG_HANDLERS.VOICE(self, msg)
+    if msg.l == -1 and type(msg.d) == "string" then
+        local ok_d, cd = pcall(require, "kr_mp.coop_draw")
+        if ok_d and cd and cd.try_handle_gold_req_msg
+            and cd.try_handle_gold_req_msg(msg, self.coop, self.overlay) then
+            return true
+        end
+    end
+    return false
+end
+
+function MSG_HANDLERS.GOLD_REQ(self, msg)
+    local ok_d, cd = pcall(require, "kr_mp.coop_draw")
+    if ok_d and cd and cd.try_handle_gold_req_msg then
+        return cd.try_handle_gold_req_msg(msg, self.coop, self.overlay) == true
     end
     return false
 end
@@ -657,8 +743,8 @@ function lockstep:on_message(msg)
     return false
 end
 
-function lockstep:on_peer_disconnected(reason, can_reconnect, timeout_sec, is_direct)
-    return ls_reconnect.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_direct)
+function lockstep:on_peer_disconnected(reason, can_reconnect, timeout_sec, is_direct, is_online_self_drop)
+    return ls_reconnect.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_direct, is_online_self_drop)
 end
 
 function lockstep:merge_turn_into_commands(turn_id)
@@ -731,8 +817,11 @@ function lockstep:on_tick_end(store)
     if not self.active then return end
     local tick = store.tick or 0
 
-    -- 1. Every 30 ticks compute deterministic checksum & schedule transmission to peer
-    if tick > 0 and tick % 30 == 0 then
+    -- 1. Every 30 ticks compute deterministic checksum & schedule transmission to peer.
+    -- Skip redundant intermediate hashes during normal headless catch-up (computed once at finish_catchup)
+    -- while preserving full 30-tick verification for offline blackbox replay & KR_MP_HASH_LOG_FILE captures.
+    local is_headless_catchup = (self.phase == "CATCHING_UP" and not self.blackbox_replay and not self.explicit_hash_log)
+    if tick > 0 and tick % 30 == 0 and not is_headless_catchup then
         local snap = state_hash.compute(store, prng, self.coop)
         self.last_hash_hex = snap.hash
         self.local_hashes[tick] = snap
@@ -803,7 +892,7 @@ function lockstep:on_tick_end(store)
     if tick > 0 and tick % self.turn_ticks == 0 then
         if self.phase == "CATCHING_UP" then
             if tick >= self.catchup_target_tick then
-                self:finish_catchup(tick)
+                self:finish_catchup(tick, store)
             end
         elseif self.phase == "RUNNING" then
             local completed_turn = math.floor(tick / self.turn_ticks) - 1

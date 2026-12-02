@@ -147,6 +147,102 @@ function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_bt
     end
 end
 
+-- Compact wood-framed Gold Transfer popover (reuses voice mixer style, NEVER widens the top HUD bar!)
+function M.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_cx, ptt_btn_offset_y, add_btn)
+    local gap = type(s.mp_gold_gap) == "table" and tonumber(s.mp_gold_gap.needed) and tonumber(s.mp_gold_gap.needed) > 0
+        and s.mp_gold_gap or nil
+    local pw_g = 216
+    local ph_g = gap and 96 or 64
+    local px_g = math.floor((gold_btn_cx or (x + 170)) - pw_g * 0.5)
+    px_g = math.max(8, math.min(vsw - pw_g - 8, px_g))
+    local py_g = y + h + 6 + (ptt_btn_offset_y or 0)
+    self._last_gold_panel = { x = px_g, y = py_g, w = pw_g, h = ph_g }
+
+    G.setColor(0, 0, 0, 128)
+    G.rectangle("fill", px_g - 2, py_g + 4, pw_g + 4, ph_g + 3, 10, 10)
+    ui.draw_vgrad_rect(px_g, py_g, pw_g, ph_g, T.wood_top, T.wood_bot, 9)
+    G.setColor(255, 218, 156, 82)
+    G.setLineWidth(1.3)
+    G.line(px_g + 10, py_g + 2, px_g + pw_g - 10, py_g + 2)
+    G.setColor(T.ink_dark[1], T.ink_dark[2], T.ink_dark[3], 255)
+    G.setLineWidth(2.0)
+    G.rectangle("line", px_g, py_g, pw_g, ph_g, 9, 9)
+
+    ui.print_shadow("快捷转金（短点50 · 长按展开）", px_g + 10, py_g + 6, T.gold_bright, nil, nil, nil, font_map.tiny_bold)
+    add_btn("mp_gold_panel_close", "×", px_g + pw_g - 26, py_g + 4, 20, 18, "crimson", { tiny = true, radius = 5 })
+
+    local bw3 = math.floor((pw_g - 20 - 10) / 3)
+    local by1 = py_g + 28
+    add_btn("mp_send_gold_amt", "转 50", px_g + 10, by1, bw3, 26, "wood", { tiny = true, arg = 50, fg = T.gold_bright, radius = 5 })
+    add_btn("mp_send_gold_amt", "转 200", px_g + 10 + bw3 + 5, by1, bw3, 26, "wood", { tiny = true, arg = 200, fg = T.gold_bright, radius = 5 })
+    add_btn("mp_send_gold_amt", "转一半", px_g + 10 + (bw3 + 5) * 2, by1, (pw_g - 20) - (bw3 + 5) * 2, 26, "azure", { tiny = true, arg = "half", radius = 5 })
+
+    if gap then
+        local need_n = math.floor(tonumber(gap.needed) or 0)
+        local tname = tostring(gap.tower_name or "")
+        if #tname > 12 and ui.utf8_trunc_head then tname = ui.utf8_trunc_head(tname, 10, "..") end
+        local lbl = (#tname > 0)
+            and string.format("一键凑齐 %d金 (%s)", need_n, tname)
+            or string.format("一键凑齐队友差额 (%d金)", need_n)
+        add_btn("mp_send_gold_amt", lbl, px_g + 10, py_g + 60, pw_g - 20, 26, "battle", {
+            tiny = true, arg = "gap", radius = 5,
+        })
+    end
+end
+
+-- Mobile low-frequency / destructive fold-out popover (prevents accidental tap on Exit/Hide on phone screens!)
+function M.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_cx, ptt_btn_offset_y, show_marks_btn, show_voice_btn, now_hud, add_btn)
+    local items = {}
+    if show_voice_btn then
+        items[#items + 1] = { id = "mp_voice_panel", label = "语音调音", style = "azure" }
+    end
+    if show_marks_btn then
+        local m_on = (s.mp_tower_marks ~= false)
+        items[#items + 1] = {
+            id = "mp_tower_marks",
+            label = m_on and "塔标:开" or "塔标:关",
+            style = "wood",
+            fg = m_on and T.ok_bright or { 196, 174, 140, 180 },
+        }
+    end
+    items[#items + 1] = { id = "mp_return_lobby", label = "返回战桌", style = "azure" }
+    local leave_arm = now_hud < (self._leave_confirm_until or 0)
+    items[#items + 1] = {
+        id = "mp_leave",
+        label = leave_arm and "确认退出?" or "退出联机",
+        style = "crimson",
+        fg = leave_arm and { 255, 248, 136, 255 } or nil,
+    }
+    items[#items + 1] = { id = "hide", label = "收起顶栏", style = "wood" }
+
+    local cols = 2
+    local rows = math.ceil(#items / cols)
+    local btn_w, btn_h, gap_x, gap_y = 84, 30, 8, 8
+    local pw_m = cols * btn_w + (cols - 1) * gap_x + 20
+    local ph_m = 28 + rows * btn_h + (rows - 1) * gap_y + 10
+    local px_m = math.floor((more_btn_cx or (x + w - 100)) - pw_m * 0.5)
+    px_m = math.max(8, math.min(vsw - pw_m - 8, px_m))
+    local py_m = y + h + 6 + (ptt_btn_offset_y or 0)
+    self._last_more_panel = { x = px_m, y = py_m, w = pw_m, h = ph_m }
+
+    G.setColor(0, 0, 0, 128)
+    G.rectangle("fill", px_m - 2, py_m + 4, pw_m + 4, ph_m + 3, 10, 10)
+    ui.draw_vgrad_rect(px_m, py_m, pw_m, ph_m, T.wood_top, T.wood_bot, 9)
+    G.setColor(T.ink_dark[1], T.ink_dark[2], T.ink_dark[3], 255)
+    G.setLineWidth(2.0)
+    G.rectangle("line", px_m, py_m, pw_m, ph_m, 9, 9)
+    ui.print_shadow("更多功能", px_m + 10, py_m + 6, T.gold_bright, nil, nil, nil, font_map.tiny_bold)
+    add_btn("mp_more_panel_close", "×", px_m + pw_m - 26, py_m + 4, 20, 18, "crimson", { tiny = true, radius = 5 })
+
+    for idx, it in ipairs(items) do
+        local col = (idx - 1) % cols
+        local row = math.floor((idx - 1) / cols)
+        local bx = px_m + 10 + col * (btn_w + gap_x)
+        local by = py_m + 28 + row * (btn_h + gap_y)
+        add_btn(it.id, it.label, bx, by, btn_w, btn_h, it.style, { tiny = true, fg = it.fg, radius = 6 })
+    end
+end
+
 function M.draw_voice_speaking_indicators(G, T, font_map, s, x, y, w, h, ptt_btn_offset_y)
     local v_ind = s.mp_voice_style or "compact"
     local show1 = (s.mp_voice_p1_talk == true)

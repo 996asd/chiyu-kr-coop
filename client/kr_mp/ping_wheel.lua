@@ -10,6 +10,7 @@
 -- (works instantly even while PAUSED and across ALL Go server versions v2.3.0+, zero DESYNC risk).
 local fonts = require("kr_mp.fonts")
 local prng = require("kr_mp.prng")
+local proto = require("kr_mp.proto")
 local transport = require("kr_mp.transport")
 local ui = require("kr_mp.ui_assets")
 
@@ -47,7 +48,9 @@ local ping_wheel = {
     overlay = nil,
 
     active = false,
-    trigger = nil,       -- "alt_mouse" | "key_g"
+    trigger = nil,       -- "alt_mouse" | "key_g" | "touch" | "touch_mouse"
+    touch_id = nil,
+    touch_armed = false,
     open_ts = 0,
     anchor_sx = 0,
     anchor_sy = 0,
@@ -148,9 +151,31 @@ function ping_wheel:is_open()
     return self.active == true
 end
 
+function ping_wheel:is_touch_armed()
+    return self.touch_armed == true
+end
+
+function ping_wheel:toggle_touch_arm()
+    if self.active then
+        self:cancel()
+        return false
+    end
+    if not self:can_trigger() then
+        self.touch_armed = false
+        return false
+    end
+    self.touch_armed = not self.touch_armed
+    if self.touch_armed and self.overlay then
+        self.overlay:show_toast("信号已就绪：点按或按住拖动战场即可划出四向信号轮盘！", 2.4)
+    end
+    return self.touch_armed
+end
+
 function ping_wheel:cancel()
     self.active = false
     self.trigger = nil
+    self.touch_id = nil
+    self.touch_armed = false
     self.selected = "normal"
 end
 
@@ -291,8 +316,55 @@ end
 
 -- === Input Handlers (wired in boot.lua before FL 8.2.0 game callbacks) ===
 
-function ping_wheel:mousepressed(x, y, button)
+local function normalize_touch_xy(x, y)
+    local px, py = tonumber(x) or 0, tonumber(y) or 0
+    if px >= 0 and px <= 1 and py >= 0 and py <= 1 and love and love.graphics then
+        px = px * (love.graphics.getWidth() or 1)
+        py = py * (love.graphics.getHeight() or 1)
+    end
+    return px, py
+end
+
+function ping_wheel:touchpressed(id, x, y)
+    local px, py = normalize_touch_xy(x, y)
     if self.active then
+        if self.touch_id == id then
+            self:update_cursor(px, py)
+        end
+        return true
+    end
+    if not self.touch_armed or not self:can_trigger() then return false end
+    self.touch_armed = false
+    if self:begin_wheel("touch", px, py) then
+        self.touch_id = id
+        return true
+    end
+    return false
+end
+
+function ping_wheel:touchmoved(id, x, y)
+    if not self.active or self.trigger ~= "touch" then return false end
+    if self.touch_id ~= nil and self.touch_id ~= id then return false end
+    local px, py = normalize_touch_xy(x, y)
+    self:update_cursor(px, py)
+    return true
+end
+
+function ping_wheel:touchreleased(id, x, y)
+    if not self.active or self.trigger ~= "touch" then return false end
+    if self.touch_id ~= nil and self.touch_id ~= id then return false end
+    local px, py = normalize_touch_xy(x, y)
+    self:update_cursor(px, py)
+    self._touch_consumed_until = now_sec() + 0.15
+    self:commit()
+    return true
+end
+
+function ping_wheel:mousepressed(x, y, button, istouch)
+    if self.active then
+        if self.trigger == "touch" or self.touch_id ~= nil then
+            return true
+        end
         if button == 2 then
             self:cancel()
             return true
@@ -304,6 +376,11 @@ function ping_wheel:mousepressed(x, y, button)
         return true
     end
     if button ~= 1 or not self:can_trigger() then return false end
+    if self.touch_armed then
+        if istouch then return true end
+        self.touch_armed = false
+        return self:begin_wheel("touch_mouse", x, y)
+    end
     local is_down = love and love.keyboard and love.keyboard.isDown
     local alt = is_down and (is_down("lalt") or is_down("ralt")) or false
     local g_down = is_down and is_down("g") or false
@@ -315,13 +392,20 @@ end
 
 function ping_wheel:mousemoved(x, y)
     if not self.active then return false end
+    if self.trigger == "touch" or self.touch_id ~= nil then return true end
     self:update_cursor(x, y)
     return true
 end
 
-function ping_wheel:mousereleased(x, y, button)
-    if not self.active then return false end
-    if self.trigger == "alt_mouse" and button == 1 then
+function ping_wheel:mousereleased(x, y, button, istouch)
+    if not self.active then
+        if istouch and self._touch_consumed_until and now_sec() <= self._touch_consumed_until then
+            return true
+        end
+        return false
+    end
+    if self.trigger == "touch" or self.touch_id ~= nil then return true end
+    if (self.trigger == "alt_mouse" or self.trigger == "touch_mouse") and button == 1 then
         self:update_cursor(x, y)
         self:commit()
         return true
@@ -512,7 +596,10 @@ function ping_wheel:draw()
     G.setLineWidth(1.2 * scale)
     G.rectangle("line", tip_x, tip_y, tip_w, tip_h, 5 * scale, 5 * scale)
     G.setColor(255, 250, 232, 255)
-    G.printf("松开发送: " .. act_spec.label .. " · 右键取消", tip_x, tip_y + (tip_h - fh) * 0.5, tip_w, "center")
+    local hint_txt = (self.trigger == "touch" or proto.is_android())
+        and ("松开发送: " .. act_spec.label)
+        or ("松开发送: " .. act_spec.label .. " · 右键取消")
+    G.printf(hint_txt, tip_x, tip_y + (tip_h - fh) * 0.5, tip_w, "center")
 
     G.pop()
 end

@@ -96,19 +96,62 @@ function ui.compute_lobby_scale(sw, sh)
     return math.max(min_s, math.min(3.2, s))
 end
 
--- Responsive scale for the top Battle HUD & Title Toolbar (leaves generous clearance for KR native corners)
-function ui.compute_hud_scale(sw, sh)
+-- Responsive scale for the top Battle HUD & Title Toolbar (leaves generous clearance for KR native corners
+-- and prevents narrow-screen RTT pill / button overlap whenever sw < required logical bar width)
+function ui.compute_hud_scale(sw, sh, min_logical_w)
     sw = tonumber(sw) or 960
     sh = tonumber(sh) or 540
+    local need_w = tonumber(min_logical_w) or 664
     local s = proto.is_android()
         and math.min(sw / 1060, sh / 570)
         or math.min(sw / 1180, sh / 660)
-    if s < 1.0 and sw >= 540 and sh >= 420 then
+    if s < 1.0 and sw >= need_w and sh >= 420 then
         s = 1.0
     end
+    if need_w > 0 and sw > 0 and (sw / math.max(0.01, s)) < need_w then
+        s = sw / need_w
+    end
     s = math.floor(s * 20 + 0.5) / 20
-    local min_s = proto.is_android() and 0.65 or 0.8
+    if need_w > 0 and sw > 0 and (sw / math.max(0.01, s)) < need_w then
+        s = math.floor((sw / need_w) * 100) / 100
+    end
+    local min_s = (need_w > 0 and sw < need_w) and 0.50 or (proto.is_android() and 0.65 or 0.8)
     return math.max(min_s, math.min(2.6, s))
+end
+
+-- Shared button hit-tester: exact interior match first, then (on touch/Android) 7px invisible hitbox padding
+-- resolved by nearest button center so small mobile controls remain effortless without cluttering layout.
+function ui.hit_test_buttons(buttons, lx, ly, is_touch, pad_override)
+    if type(buttons) ~= "table" then return nil end
+    local exact_best, exact_d2 = nil, nil
+    for i = 1, #buttons do
+        local b = buttons[i]
+        if b and not b.no_hit and not b.disabled and lx >= b.x and lx <= b.x + b.w and ly >= b.y and ly <= b.y + b.h then
+            local cx, cy = b.x + b.w * 0.5, b.y + b.h * 0.5
+            local d2 = (lx - cx) * (lx - cx) + (ly - cy) * (ly - cy)
+            if not exact_best or d2 < exact_d2 then
+                exact_best, exact_d2 = b, d2
+            end
+        end
+    end
+    if exact_best then return exact_best end
+    if not (is_touch or proto.is_android()) then return nil end
+
+    local best, best_d2 = nil, nil
+    for i = 1, #buttons do
+        local b = buttons[i]
+        if b and not b.no_hit and not b.disabled then
+            local pad = tonumber(pad_override) or tonumber(b.touch_pad) or 7
+            if lx >= b.x - pad and lx <= b.x + b.w + pad and ly >= b.y - pad and ly <= b.y + b.h + pad then
+                local cx, cy = b.x + b.w * 0.5, b.y + b.h * 0.5
+                local d2 = (lx - cx) * (lx - cx) + (ly - cy) * (ly - cy)
+                if not best or d2 < best_d2 then
+                    best, best_d2 = b, d2
+                end
+            end
+        end
+    end
+    return best
 end
 
 function ui.begin_transform(scale, ox, oy)

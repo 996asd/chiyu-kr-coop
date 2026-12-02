@@ -34,11 +34,12 @@ local function parse_sakura_parts(addr)
     if not prefix then prefix, base = lower:match("^(yd%.)(.+)$") end
     if not prefix then prefix, base = lower:match("^(lt%.)(.+)$") end
     base = base or lower
+    local carrier = (prefix == "dx.") and "dx"
+        or ((prefix == "yd.") and "yd"
+            or ((prefix == "lt.") and "lt" or "default"))
     if base:match("^frp%-[%w%-]+%.%w+$") then
-        local carrier = (prefix == "dx.") and "dx" or ((prefix == "yd.") and "yd" or "default")
         return base, port, carrier, true
     elseif base:match("^[%w%-]+%.natfrp%.cloud$") or base:match("^[%w%-]+%.sakurafrp%.com$") then
-        local carrier = (prefix == "dx.") and "dx" or ((prefix == "yd.") and "yd" or "default")
         return base, port, carrier, true
     elseif base:match("^[%w%.%-]+%.nyat%.app$") then
         return base, port, "default", false
@@ -71,10 +72,82 @@ function M.switch_sakura_carrier(addr, carrier)
         next_p = "dx." .. base .. ":" .. port
     elseif carrier == "yd" then
         next_p = "yd." .. base .. ":" .. port
+    elseif carrier == "lt" then
+        next_p = "lt." .. base .. ":" .. port
     else
         next_p = base .. ":" .. port
     end
     return fallback and (next_p .. "|" .. fallback) or next_p
+end
+
+function M.normalize_addr_punct(raw)
+    if type(raw) ~= "string" then return "" end
+    local s = raw:gsub("。", "."):gsub("：", ":"):gsub("｜", "|"):gsub("－", "-")
+    return s
+end
+
+-- Format self-describing Online Room invite token: "KRMP#<CODE>@<host>:<port>" (falls back to bare CODE)
+function M.format_online_invite(code, server_addr)
+    local clean_code = tostring(code or ""):upper():gsub("[^%dA-Z]", ""):sub(1, 6)
+    if #clean_code < 3 then return "" end
+    local clean_srv = proto.sanitize_addr(M.normalize_addr_punct(tostring(server_addr or ""))):sub(1, 80)
+    if #clean_srv > 0 then
+        return "KRMP#" .. clean_code .. "@" .. clean_srv
+    end
+    return clean_code
+end
+
+-- Parse self-describing Online Room invite token "KRMP#<CODE>@<host>:<port>" from arbitrary chat/clipboard text
+function M.parse_online_invite(raw)
+    if type(raw) ~= "string" or #raw < 8 or #raw > 512 then return nil, nil end
+    local norm = M.normalize_addr_punct(raw):gsub("[\r\n]+", " ")
+    local code_raw, srv_raw = norm:match("[kK][rR][mM][pP]#([%dA-Za-z]+)@([^%s|]+)")
+    if not code_raw or not srv_raw then return nil, nil end
+    local code = code_raw:upper():sub(1, 6)
+    if #code < 3 or #code > 6 then return nil, nil end
+    -- Strip trailing punctuation from chat messages (e.g., "KRMP#A1B2@1.2.3.4:17780，快来")
+    local srv = proto.sanitize_addr(srv_raw):sub(1, 80)
+    if #srv < 3 or (not srv:find(":", 1, true) and not srv:find(".", 1, true)) then
+        return nil, nil
+    end
+    return code, srv
+end
+
+-- Privacy-safe pure clipboard invite detector (NEVER logs or persists raw clipboard text!)
+function M.detect_clipboard_invite(raw, lobby)
+    if type(raw) ~= "string" or #raw < 6 or #raw > 512 then return nil end
+    local code, srv = M.parse_online_invite(raw)
+    if code and srv then
+        if lobby and lobby._last_copied_invite and lobby._last_copied_invite == ("KRMP#" .. code .. "@" .. srv) then
+            return nil
+        end
+        return {
+            kind = "online_invite",
+            code = code,
+            server = srv,
+            sig = "online:" .. code .. "@" .. srv,
+            label = "#" .. code .. " @ " .. srv,
+        }
+    end
+    local clean = proto.sanitize_addr(M.normalize_addr_punct(raw)):sub(1, 96)
+    if #clean >= 6 and M.is_sakura_addr(clean) then
+        if lobby and lobby._last_copied_invite and lobby._last_copied_invite == clean then
+            return nil
+        end
+        if lobby and lobby.sakura and lobby.sakura.get_host_share_addr then
+            local disp, copy = lobby.sakura:get_host_share_addr(proto.DEFAULT_TCP_PORT)
+            if clean == disp or clean == copy then
+                return nil
+            end
+        end
+        return {
+            kind = "sakura_addr",
+            addr = clean,
+            sig = "sakura:" .. clean,
+            label = clean,
+        }
+    end
+    return nil
 end
 
 local function is_private_lan_addr(addr)
@@ -310,7 +383,16 @@ local FIELD_SPECS = {
         get = function(lobby) return lobby.sakura_ip_input or "" end,
         set = function(lobby, v) lobby.sakura_ip_input = v; lobby.ip_input = v end,
         paste = function(lobby, clip)
-            local clean = proto.sanitize_addr(clip):sub(1, 96)
+            local inv_code, inv_srv = M.parse_online_invite(clip)
+            if inv_code and inv_srv then
+                lobby.server_input = inv_srv
+                lobby.code_input = inv_code
+                M.save_prefs(lobby)
+                if lobby.switch_tab then lobby:switch_tab("online") end
+                lobby.overlay:show_toast("已识别公网邀请口令 #" .. inv_code .. "，已自动切到「公网服务器」页并填好地址！", 3.5)
+                return true
+            end
+            local clean = proto.sanitize_addr(M.normalize_addr_punct(clip)):sub(1, 96)
             if #clean == 0 then return false end
             lobby.sakura_ip_input = clean
             lobby.ip_input = clean
@@ -328,7 +410,16 @@ local FIELD_SPECS = {
         get = function(lobby) return lobby.lan_ip_input or "" end,
         set = function(lobby, v) lobby.lan_ip_input = v end,
         paste = function(lobby, clip)
-            local clean = proto.sanitize_addr(clip):sub(1, 80)
+            local inv_code, inv_srv = M.parse_online_invite(clip)
+            if inv_code and inv_srv then
+                lobby.server_input = inv_srv
+                lobby.code_input = inv_code
+                M.save_prefs(lobby)
+                if lobby.switch_tab then lobby:switch_tab("online") end
+                lobby.overlay:show_toast("已识别公网邀请口令 #" .. inv_code .. "，已切到「公网服务器」页！", 3.2)
+                return true
+            end
+            local clean = proto.sanitize_addr(M.normalize_addr_punct(clip)):sub(1, 80)
             if #clean == 0 then return false end
             lobby.lan_ip_input = clean
             M.save_prefs(lobby)
@@ -343,10 +434,24 @@ local FIELD_SPECS = {
         get = function(lobby) return lobby.server_input or "" end,
         set = function(lobby, v) lobby.server_input = v end,
         paste = function(lobby, clip)
-            local clean = proto.sanitize_addr(clip):sub(1, 80)
+            local inv_code, inv_srv = M.parse_online_invite(clip)
+            if inv_code and inv_srv then
+                lobby.server_input = inv_srv
+                lobby.code_input = inv_code
+                M.save_prefs(lobby)
+                lobby.overlay:show_toast("已解析邀请口令：自动填入服务器与房间码 #" .. inv_code .. "！", 3.0)
+                return true
+            end
+            local clean = proto.sanitize_addr(M.normalize_addr_punct(clip)):sub(1, 80)
             if #clean == 0 then return false end
             lobby.server_input = clean
             M.save_prefs(lobby)
+            if M.is_sakura_addr(clean) and lobby.set_banner then
+                lobby:set_banner("wrong_tab",
+                    "检测到樱花地址（若这是房主 17777 直连隧道，请勿填在公网服务器页；若是自建 17780 中继服则可继续连接）", {
+                        { label = "切回樱花页并直连", act = "switch_sakura_join", arg = clean, style = "battle" },
+                    }, "warn")
+            end
             lobby.overlay:show_toast("已粘贴服务器/映射地址：" .. clean, 3.0)
             return true
         end,
@@ -359,6 +464,14 @@ local FIELD_SPECS = {
         get = function(lobby) return lobby.code_input or "" end,
         set = function(lobby, v) lobby.code_input = v end,
         paste = function(lobby, clip)
+            local inv_code, inv_srv = M.parse_online_invite(clip)
+            if inv_code and inv_srv then
+                lobby.server_input = inv_srv
+                lobby.code_input = inv_code
+                M.save_prefs(lobby)
+                lobby.overlay:show_toast("已识别邀请口令：填入房间码 #" .. inv_code .. " 与服务器地址！", 3.0)
+                return true
+            end
             local clean = clip:upper():gsub("[^%dA-Z]", ""):sub(1, 6)
             if #clean == 0 then return false end
             lobby.code_input = clean

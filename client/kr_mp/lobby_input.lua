@@ -13,6 +13,7 @@ local sakura_modal = require("kr_mp.lobby_draw_sakura")
 local server_modal = require("kr_mp.lobby_draw_server")
 local report_modal = require("kr_mp.lobby_draw_report")
 local skills_modal = require("kr_mp.lobby_draw_skills")
+local ime_win = require("kr_mp.ime_win")
 
 local M = {}
 
@@ -22,15 +23,9 @@ local function register_handlers(dst, src)
 end
 
 local INPUT_BOX_IDS = {
-    sakura_ip_box = true,
-    lan_ip_box = true,
-    ip_box = true,
-    server_box = true,
-    code_box = true,
-    pw_box = true,
-    sakura_token_box = true,
-    report_note_box = true,
-    report_server_box = true,
+    sakura_ip_box = true, lan_ip_box = true, ip_box = true,
+    server_box = true, code_box = true, pw_box = true,
+    sakura_token_box = true, report_note_box = true, report_server_box = true,
 }
 
 local function utf8_pop_char(s)
@@ -86,53 +81,25 @@ register_handlers(BTN_HANDLERS, server_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, report_modal.BTN_HANDLERS)
 register_handlers(BTN_HANDLERS, skills_modal.BTN_HANDLERS)
 
-function BTN_HANDLERS.check_update(lobby)
-    updater:request_update_action()
-end
-
+function BTN_HANDLERS.check_update() updater:request_update_action() end
 function BTN_HANDLERS.modal_back(lobby)
     lobby.sub_modal = nil
     if lobby.overlay then lobby.overlay:clear_toast() end
 end
-
 function BTN_HANDLERS.open_guide(lobby, btn)
     if lobby.overlay then lobby.overlay:clear_toast() end
-    if not lobby.seen_guide then
-        lobby.seen_guide = true
-        lobby:save_prefs()
-    end
+    if not lobby.seen_guide then lobby.seen_guide = true; lobby:save_prefs() end
     lobby.guide_tab = tonumber(btn.tab) or ((lobby.view == "room") and 2 or 1)
     lobby.sub_modal = "guide"
 end
-
 function BTN_HANDLERS.guide_tab(lobby, btn)
-    if btn.tab then
-        lobby.guide_tab = math.max(1, math.min(4, tonumber(btn.tab) or 1))
-    end
+    if btn.tab then lobby.guide_tab = math.max(1, math.min(4, tonumber(btn.tab) or 1)) end
 end
-
-function BTN_HANDLERS.guide_prev(lobby)
-    lobby.guide_tab = math.max(1, (lobby.guide_tab or 1) - 1)
-end
-
-function BTN_HANDLERS.guide_next(lobby)
-    lobby.guide_tab = math.min(4, (lobby.guide_tab or 1) + 1)
-end
-
-function BTN_HANDLERS.tab_sakura(lobby)
-    if lobby.overlay then lobby.overlay:clear_toast() end
-    lobby:switch_tab("sakura")
-end
-
-function BTN_HANDLERS.tab_lan(lobby)
-    if lobby.overlay then lobby.overlay:clear_toast() end
-    lobby:switch_tab("lan")
-end
-
-function BTN_HANDLERS.tab_online(lobby)
-    if lobby.overlay then lobby.overlay:clear_toast() end
-    lobby:switch_tab("online")
-end
+function BTN_HANDLERS.guide_prev(lobby) lobby.guide_tab = math.max(1, (lobby.guide_tab or 1) - 1) end
+function BTN_HANDLERS.guide_next(lobby) lobby.guide_tab = math.min(4, (lobby.guide_tab or 1) + 1) end
+function BTN_HANDLERS.tab_sakura(lobby) if lobby.overlay then lobby.overlay:clear_toast() end; lobby:switch_tab("sakura") end
+function BTN_HANDLERS.tab_lan(lobby) if lobby.overlay then lobby.overlay:clear_toast() end; lobby:switch_tab("lan") end
+function BTN_HANDLERS.tab_online(lobby) if lobby.overlay then lobby.overlay:clear_toast() end; lobby:switch_tab("online") end
 
 -- SakuraFrp & LAN Home
 function BTN_HANDLERS.host_lan(lobby) lobby:host_lan_room() end
@@ -189,7 +156,13 @@ function BTN_HANDLERS.copy_net_info(lobby)
     if lobby.transport:is_online() then
         local code = tostring(lobby.online_room_code or "")
         if #code > 0 then
-            lobby:copy_to_clipboard(code, "已复制房间码：" .. code .. "，发给好友即可进房！")
+            local srv = (lobby.transport.get_server_addr and lobby.transport:get_server_addr()) or lobby.server_input or ""
+            local invite = lobby_prefs.format_online_invite(code, srv)
+            lobby._last_copied_invite = invite
+            local shown = (lobby.privacy_mask and lobby.sakura and invite:find("@", 1, true))
+                and ("KRMP#" .. code .. "@" .. lobby.sakura.mask_addr(srv))
+                or invite
+            lobby:copy_to_clipboard(invite, "已复制邀请口令：" .. shown .. "（好友复制后进大厅可一键加入！）")
         end
     elseif lobby.role == "host" then
         local port = lobby.transport:get_port()
@@ -198,6 +171,7 @@ function BTN_HANDLERS.copy_net_info(lobby)
             sk_disp, sk_copy, sk_p2p = lobby.sakura:get_host_share_addr(port)
         end
         if sk_disp and sk_copy then
+            lobby._last_copied_invite = sk_copy
             local msg
             if lobby.privacy_mask then
                 msg = sk_p2p and "已复制免费 P2P + 樱花中继双地址（防窥隐藏），发给队友粘贴即可！"
@@ -216,6 +190,7 @@ function BTN_HANDLERS.copy_net_info(lobby)
                 or nil
             if lan_ip and #lan_ip > 0 then
                 local addr = lan_ip .. ":" .. tostring(port)
+                lobby._last_copied_invite = addr
                 local shown = (lobby.privacy_mask and lobby.sakura) and lobby.sakura.mask_addr(addr) or addr
                 lobby:copy_to_clipboard(addr, "已复制局域网直连地址：" .. shown .. "（同 Wi-Fi / 宿舍网队友可粘贴直连）")
             else
@@ -228,8 +203,75 @@ function BTN_HANDLERS.copy_net_info(lobby)
         if lobby.last_direct_port and not addr:find(":", 1, true) then
             addr = addr .. ":" .. tostring(lobby.last_direct_port)
         end
+        lobby._last_copied_invite = addr
         local shown = (lobby.privacy_mask and lobby.sakura) and lobby.sakura.mask_addr(addr) or addr
         lobby:copy_to_clipboard(addr, "已复制房主地址：" .. shown)
+    end
+end
+
+-- Inline Actionable Banner & Clipboard Invite Quick-Join Handlers
+function BTN_HANDLERS.banner_dismiss(lobby)
+    if lobby.clear_banner then lobby:clear_banner() else lobby.last_banner = nil end
+end
+function BTN_HANDLERS.banner_clip_dismiss(lobby)
+    if lobby.dismiss_clipboard_invite then lobby:dismiss_clipboard_invite() else lobby.clipboard_invite = nil end
+end
+function BTN_HANDLERS.banner_clip_join(lobby)
+    local inv = lobby.clipboard_invite
+    if not inv then return end
+    if lobby.dismiss_clipboard_invite then lobby:dismiss_clipboard_invite() else lobby.clipboard_invite = nil end
+    if inv.kind == "sakura_addr" and inv.addr then
+        if lobby.net_tab ~= "sakura" then lobby:switch_tab("sakura") end
+        lobby.sakura_ip_input = inv.addr
+        lobby.ip_input = inv.addr
+        lobby_prefs.record_recent_addr(lobby, inv.addr)
+        lobby:save_prefs()
+        lobby:join_lan_room(inv.addr)
+    elseif inv.kind == "online_invite" and inv.code and inv.server then
+        local srv_changed = (lobby.server_input ~= inv.server)
+        lobby.server_input = inv.server
+        lobby.code_input = inv.code
+        lobby:save_prefs()
+        if lobby.net_tab ~= "online" then lobby:switch_tab("online") end
+        if srv_changed and lobby.transport and lobby.transport:is_online() then
+            lobby.transport:close()
+            lobby.server_connected = false
+            lobby.server_handshaking = false
+        end
+        lobby:join_online_room(inv.code, lobby.pw_input or "")
+    end
+end
+local BANNER_ACTIONS = {
+    switch_sakura_join = function(lobby, btn)
+        local target = tostring((btn and btn.arg) or lobby.server_input or "")
+        if lobby.clear_banner then lobby:clear_banner() end
+        if lobby.net_tab ~= "sakura" then lobby:switch_tab("sakura") end
+        if #target > 0 then
+            lobby.sakura_ip_input, lobby.ip_input = target, target
+            lobby_prefs.record_recent_addr(lobby, target)
+            lobby:save_prefs()
+            lobby:join_lan_room(target)
+        end
+    end,
+    open_sakura   = function(lobby) if BTN_HANDLERS.open_sakura then BTN_HANDLERS.open_sakura(lobby) end end,
+    check_update  = function(lobby) BTN_HANDLERS.check_update(lobby) end,
+    sakura_probe  = function(lobby) if BTN_HANDLERS.sakura_probe then BTN_HANDLERS.sakura_probe(lobby) end end,
+    retry_sakura  = function(lobby) BTN_HANDLERS.join_sakura_ip(lobby) end,
+    retry_lan     = function(lobby) BTN_HANDLERS.join_lan_ip(lobby) end,
+    retry_online  = function(lobby) BTN_HANDLERS.connect_server(lobby) end,
+    host_selftest = function(lobby) if BTN_HANDLERS.sakura_host_selftest then BTN_HANDLERS.sakura_host_selftest(lobby) end end,
+    copy_net_info = function(lobby) BTN_HANDLERS.copy_net_info(lobby) end,
+    tab_sakura    = function(lobby) BTN_HANDLERS.tab_sakura(lobby) end,
+}
+function BTN_HANDLERS.banner_action(lobby, btn)
+    local fn = btn and btn.act and BANNER_ACTIONS[btn.act]
+    if fn then fn(lobby, btn) end
+end
+function BTN_HANDLERS.host_wait_cta(lobby, btn)
+    if btn and btn.cta_act == "open_sakura" and BTN_HANDLERS.open_sakura then
+        BTN_HANDLERS.open_sakura(lobby)
+    else
+        BTN_HANDLERS.copy_net_info(lobby)
     end
 end
 
@@ -354,6 +396,42 @@ function BTN_HANDLERS.powers_default(lobby)
             send_guest_update(lobby)
         end
         send_guest_room_patch(lobby, { max_tech = true }, "已重置 2P 援军与全满级科技！")
+    end
+end
+
+function BTN_HANDLERS.mode_cycle(lobby)
+    if lobby.role ~= "host" and lobby.role ~= "client" then return end
+    lobby.ensure_room_defaults(lobby.room)
+    if type(lobby_room.cycle_level_mode) == "function" then
+        local ok = pcall(lobby_room.cycle_level_mode, lobby.room, lobby)
+        if ok then return end
+    end
+    local prev_mode = tonumber(lobby.room.level_mode) or 1
+    local modes = (type(catalog.get_supported_modes) == "function")
+        and select(2, pcall(catalog.get_supported_modes, lobby.room.level_idx)) or nil
+    local new_mode, new_lbl = (prev_mode % 3) + 1, nil
+    if type(modes) == "table" and #modes > 0 then
+        local next_i = 1
+        for i = 1, #modes do
+            if modes[i].id == prev_mode then next_i = (i % #modes) + 1; break end
+        end
+        new_mode, new_lbl = modes[next_i].id, modes[next_i].label
+    end
+    lobby.room.level_mode = new_mode
+    if type(new_lbl) ~= "string" or #new_lbl == 0 then
+        local idx = tonumber(lobby.room.level_idx) or 101
+        new_lbl = ({ [1] = "战役", [2] = (idx >= 251) and "闪电战" or "英雄", [3] = "钢铁" })[new_mode] or "战役"
+    end
+    if new_mode == prev_mode then
+        if lobby.overlay then lobby.overlay:show_toast("当前关卡仅支持「" .. new_lbl .. "」模式。", 2.0) end
+        return
+    end
+    if lobby.role == "host" then
+        lobby:save_prefs()
+        lobby:broadcast_room_state()
+        if lobby.overlay then lobby.overlay:show_toast("已切换关卡模式：" .. new_lbl, 2.0) end
+    else
+        send_guest_room_patch(lobby, { level_mode = new_mode }, "已切换关卡模式：" .. new_lbl)
     end
 end
 
@@ -703,11 +781,27 @@ function M.handle_button(lobby, btn)
     end
 end
 
+function M.textedited(lobby, text, start, length)
+    if not lobby.open or not lobby.focused_field then return false end
+    lobby.ime_text = (type(text) == "string") and text or ""
+    lobby.ime_start = tonumber(start) or 0
+    lobby.ime_len = tonumber(length) or 0
+    local res = ime_win.poll_candidates()
+    local has_comp = (#lobby.ime_text > 0) or (res and type(res.reading) == "string" and #res.reading > 0)
+    lobby.ime_candidates = (res and (not res.native_shown) and has_comp) and res or nil
+    return true
+end
+
 function M.textinput(lobby, t)
     if not lobby.open or not lobby.focused_field or type(t) ~= "string" then return false end
+    lobby.ime_text = ""
+    lobby.ime_start = 0
+    lobby.ime_len = 0
+    lobby.ime_candidates = nil
     local spec = lobby_prefs.FIELD_SPECS[lobby.focused_field]
     if not spec then return true end
-    local cur = spec.get(lobby)
+    local cur = (lobby._select_all_field == lobby.focused_field) and "" or spec.get(lobby)
+    lobby._select_all_field = nil
     if spec.utf8 then
         local clean_n = t:gsub("[%z\1-\31]", "")
         if #clean_n > 0 and (#cur + #clean_n) <= spec.max_len then
@@ -715,7 +809,8 @@ function M.textinput(lobby, t)
         end
         return true
     end
-    local clean_t = t:gsub("：", ":")
+    -- Auto-correct fullwidth Chinese punctuation (。->., ：->:, ｜->|, －->-) in address/port fields
+    local clean_t = lobby_prefs.normalize_addr_punct(t)
     for i = 1, #clean_t do
         local c = clean_t:sub(i, i)
         if c:match(spec.char_pat) and #cur < spec.max_len then
@@ -732,8 +827,16 @@ function M.keypressed(lobby, key)
         return true
     end
     if not lobby.open then return false end
+    local has_ime = (lobby.focused_field ~= nil) and (
+        (type(lobby.ime_text) == "string" and #lobby.ime_text > 0)
+        or (lobby.ime_candidates ~= nil and lobby.ime_candidates.candidates ~= nil and #lobby.ime_candidates.candidates > 0)
+    )
     if key == "escape" or key == "acback" then
-        if lobby.focused_field then
+        if has_ime then
+            lobby.ime_text = ""
+            lobby.ime_candidates = nil
+            ime_win.clear_composition()
+        elseif lobby.focused_field then
             lobby:set_focus(nil)
         elseif lobby.sub_modal then
             lobby.sub_modal = nil
@@ -748,14 +851,26 @@ function M.keypressed(lobby, key)
         local ctrl = love and love.keyboard and love.keyboard.isDown
             and (love.keyboard.isDown("lctrl") or love.keyboard.isDown("rctrl"))
         local spec = lobby_prefs.FIELD_SPECS[f]
-        if ctrl and key == "v" then
+        if ctrl and key == "a" and spec then
+            lobby._select_all_field = f
+            return true
+        elseif ctrl and key == "v" then
+            lobby._select_all_field = nil
             lobby:paste_into_field(f)
             return true
         elseif key == "backspace" and spec then
-            local cur = spec.get(lobby)
-            spec.set(lobby, spec.utf8 and utf8_pop_char(cur) or cur:sub(1, -2))
+            if has_ime then return true end
+            if lobby._select_all_field == f then
+                lobby._select_all_field = nil
+                spec.set(lobby, "")
+            else
+                local cur = spec.get(lobby)
+                spec.set(lobby, spec.utf8 and utf8_pop_char(cur) or cur:sub(1, -2))
+            end
             return true
         elseif (key == "return" or key == "kpenter") then
+            if has_ime then return true end
+            lobby._select_all_field = nil
             lobby:set_focus(nil)
             if spec then
                 if spec.on_enter then
@@ -770,22 +885,31 @@ function M.keypressed(lobby, key)
     return true
 end
 
-function M.mousepressed(lobby, x, y, button)
+function M.mousepressed(lobby, x, y, button, istouch)
     if not lobby.open then return false end
     if button == 1 then
         local s = lobby._ui_scale or 1
         local lx = (x - (lobby._ui_ox or 0)) / s
         local ly = (y - (lobby._ui_oy or 0)) / s
-        for _, b in ipairs(lobby.buttons) do
-            if lx >= b.x and lx <= b.x + b.w and ly >= b.y and ly <= b.y + b.h then
-                lobby._consumed_down = true
-                if b.slider_min ~= nil and b.slider_max ~= nil then
-                    local frac = math.max(0, math.min(1, (lx - b.x) / math.max(1, b.w)))
-                    b.val = b.slider_min + frac * (b.slider_max - b.slider_min)
+        local hit
+        if type(ui.hit_test_buttons) == "function" then
+            hit = ui.hit_test_buttons(lobby.buttons, lx, ly, istouch == true)
+        else
+            for i = #lobby.buttons, 1, -1 do
+                local b = lobby.buttons[i]
+                if not b.disabled and lx >= b.x and lx <= b.x + b.w and ly >= b.y and ly <= b.y + b.h then
+                    hit = b; break
                 end
-                lobby:handle_button(b)
-                return true
             end
+        end
+        if hit then
+            lobby._consumed_down = true
+            if hit.slider_min ~= nil and hit.slider_max ~= nil then
+                local frac = math.max(0, math.min(1, (lx - hit.x) / math.max(1, hit.w)))
+                hit.val = hit.slider_min + frac * (hit.slider_max - hit.slider_min)
+            end
+            lobby:handle_button(hit)
+            return true
         end
         if lobby.overlay and lobby.overlay:dismiss_toast_at(x, y) then
             return true

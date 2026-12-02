@@ -6,6 +6,7 @@
 -- exposes the live candidate list cleanly in windowed, borderless, AND exclusive-fullscreen modes.
 -- Safe no-op on Android / macOS / Linux or when LuaJIT FFI is unavailable.
 local win_util = require("kr_mp.win_util")
+local proto = require("kr_mp.proto")
 
 local M = {
     _inited = false,
@@ -399,8 +400,8 @@ function M.clear_composition()
     end
 end
 
-function M.draw_candidate_bar(G, T, ui, fm, info, anchor_x, anchor_y, max_w)
-    if not info or type(info.candidates) ~= "table" or #info.candidates == 0 then return end
+function M.draw_candidate_bar(G, T, ui, fm, info, anchor_x, anchor_y, max_w, opts)
+    if not info or type(info.candidates) ~= "table" or #info.candidates == 0 then return nil end
     local items = info.candidates
     local sel = tonumber(info.selection) or 1
     local f_item = fm.small
@@ -425,10 +426,29 @@ function M.draw_candidate_bar(G, T, ui, fm, info, anchor_x, anchor_y, max_w)
             cur_w = cur_w + add_w
         end
     end
-    if #cells == 0 then return end
+    if #cells == 0 then return nil end
 
     local bar_w = math.min(limit_w, math.max(110, math.ceil(cur_w)))
     local bar_x, bar_y = anchor_x, anchor_y - bar_h - 4
+    -- Clamp horizontally & auto-flip below input box when near the top viewport edge
+    local tf_s, tf_ox, tf_oy = 1, 0, 0
+    if ui and ui.get_transform then tf_s, tf_ox, tf_oy = ui.get_transform() end
+    tf_s = (tonumber(tf_s) and tf_s > 0) and tf_s or 1
+    local sw = (G and G.getWidth and G.getWidth()) or 1280
+    local sh = (G and G.getHeight and G.getHeight()) or 720
+    local min_lx = (4 - tf_ox) / tf_s
+    local max_lx = (sw - 4 - tf_ox) / tf_s
+    local min_ly = (4 - tf_oy) / tf_s
+    local max_ly = (sh - 4 - tf_oy) / tf_s
+    if bar_x + bar_w > max_lx then bar_x = max_lx - bar_w end
+    if bar_x < min_lx then bar_x = min_lx end
+    if bar_y < min_ly then
+        local in_h = (type(opts) == "table" and tonumber(opts.input_h)) or 26
+        bar_y = anchor_y + in_h + 4
+        if bar_y + bar_h > max_ly then
+            bar_y = math.max(min_ly, max_ly - bar_h)
+        end
+    end
 
     G.setColor(0, 0, 0, 145)
     G.rectangle("fill", bar_x - 1, bar_y + 3, bar_w + 2, bar_h + 1, 7, 7)
@@ -463,6 +483,49 @@ function M.draw_candidate_bar(G, T, ui, fm, info, anchor_x, anchor_y, max_w)
     if page_txt then
         ui.text(page_txt, bar_x + bar_w - page_w, num_y, T.ink_muted, f_num, page_w - 6, "right")
     end
+    return bar_x, bar_y, bar_w, bar_h
+end
+
+-- === Android Soft-Keyboard Anti-Occlusion Safe-Area Helpers (Shared by chat.lua & lobby_draw.lua) ===
+
+M.DEFAULT_FIELD_LY = {
+    sakura_ip = 143,
+    lan_ip = 143,
+    server = 95,
+    code = 168,
+    pw = 168,
+    sakura_token = 156,
+    report_note = 210,
+    report_server = 260,
+}
+
+-- Keep Android chat drawer in the upper half of screen when soft keyboard covers bottom 45-55%
+function M.compute_android_chat_drawer_y(ctx_mode, default_y, dh, vsh)
+    if not proto.is_android() then
+        return default_y
+    end
+    local safe_y = (ctx_mode == "lobby") and 14 or 54
+    local max_top = math.max(8, math.floor(((tonumber(vsh) or 486) * 0.48) - (tonumber(dh) or 180)))
+    return math.max(8, math.min(safe_y, max_top))
+end
+
+-- Shift lobby panel upward on Android so focused text box always sits in the upper ~34% visible safe zone
+function M.compute_android_lobby_oy(default_oy, scale, sh, focused_field, focus_ly)
+    if (not proto.is_android()) or not focused_field then
+        return default_oy
+    end
+    local s = (tonumber(scale) and scale > 0) and scale or 1
+    local scr_h = tonumber(sh) or 720
+    local ly = tonumber(focus_ly) or M.DEFAULT_FIELD_LY[focused_field] or 160
+    local screen_field_y = default_oy + ly * s
+    local safe_limit = scr_h * 0.36
+    if screen_field_y <= safe_limit then
+        return default_oy
+    end
+    local target_y = scr_h * 0.24
+    local shifted = math.floor(target_y - ly * s)
+    local min_oy = -math.floor(260 * s)
+    return math.max(min_oy, math.min(default_oy, shifted))
 end
 
 function M.shutdown()

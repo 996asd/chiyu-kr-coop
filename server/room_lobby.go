@@ -113,6 +113,7 @@ func (h *Hub) onReturnLobbyLocked(c *Client, msg *IncomingMsg) {
 	r.History = nil
 	r.HistoryBytes = 0
 	r.HistoryCapped = false
+	r.HistoryCappedAtTurn = -1
 	r.HighestCompleteTurn = 0
 	r.Paused = false
 	r.GameSpeed = 1
@@ -179,6 +180,7 @@ func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg) {
 		"guest_stage_ok":     true,
 		"guest_patch_ok":     true,
 		"lobby_reconnect_ok": true,
+		"hot_resume_ok":      true,
 		"direct_next_ok":     true,
 		"stats_flow_ok":      true,
 		"report_ok":          h.ReportsEnabled(),
@@ -527,6 +529,13 @@ func applyGuestRoomPatch(roomMap map[string]any, patchRaw json.RawMessage, heroS
 				changed = true
 			}
 		}
+		if v, ok := patch["level_mode"].(float64); ok {
+			lm := int(v)
+			if lm >= 1 && lm <= 3 {
+				roomMap["level_mode"] = lm
+				changed = true
+			}
+		}
 		if v, ok := patch["level_difficulty"].(float64); ok {
 			d := int(v)
 			if d >= 1 && d <= 4 {
@@ -611,7 +620,7 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 	if msg.Ready != nil {
 		r.Seats[2].Ready = *msg.Ready
 	}
-	if msg.HeroIdx != nil || msg.Reinf != "" || msg.LevelIdx != nil || len(msg.RoomPatch) > 0 || len(msg.HeroSkillsP2) > 0 {
+	if msg.HeroIdx != nil || msg.Reinf != "" || msg.LevelIdx != nil || msg.LevelMode != nil || len(msg.RoomPatch) > 0 || len(msg.HeroSkillsP2) > 0 {
 		// Patch P2 seat fields and whitelisted non-cataclysm room fields safely
 		var roomMap map[string]any
 		if err := json.Unmarshal(r.RoomJSON, &roomMap); err == nil && roomMap != nil {
@@ -654,6 +663,9 @@ func (h *Hub) onSetGuestLocked(c *Client, msg *IncomingMsg) {
 			}
 			if msg.LevelIdx != nil && *msg.LevelIdx >= 1 && *msg.LevelIdx <= 999 {
 				roomMap["level_idx"] = *msg.LevelIdx
+			}
+			if msg.LevelMode != nil && *msg.LevelMode >= 1 && *msg.LevelMode <= 3 {
+				roomMap["level_mode"] = *msg.LevelMode
 			}
 			applyGuestRoomPatch(roomMap, msg.RoomPatch, msg.HeroSkillsP2)
 			if b, err := json.Marshal(roomMap); err == nil && len(b) <= maxRoomJSONBytes {

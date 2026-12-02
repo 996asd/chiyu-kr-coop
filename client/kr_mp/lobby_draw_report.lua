@@ -91,13 +91,18 @@ local function draw_left_cloud_card(ctx, y, left_w, card_h, u, active_ok)
             chip_w, 24, act and "azure" or "parchment", { tiny = true, note_text = q.text })
     end
 
-    -- Optional Note Input Row (UTF-8 codepoint-safe & pixel-fitted so Chinese notes never split mid-glyph)
+    -- Optional Note Input Row (UTF-8 codepoint-safe & pixel-fitted + Windows Chinese IME composition preview)
     local note_focused = (lobby.focused_field == "report_note")
     local note_raw = ui.utf8_sanitize(u.note or "")
-    local note_empty = (#note_raw == 0)
+    local ime_pre = note_focused and ui.utf8_sanitize(lobby.ime_text or "") or ""
+    if #ime_pre == 0 and note_focused and lobby.ime_candidates and type(lobby.ime_candidates.reading) == "string" then
+        ime_pre = ui.utf8_sanitize(lobby.ime_candidates.reading)
+    end
+    local note_disp_raw = (#ime_pre > 0) and (note_raw .. "[" .. ime_pre .. "]") or note_raw
+    local note_empty = (#note_disp_raw == 0)
     local note_w = left_w - 28 - 62
     local note_shown = note_empty and "补充一句发生了什么（可选，可不填）"
-        or ui.utf8_fit_tail(fm.small, note_raw, note_w - 24, "...")
+        or ui.utf8_fit_tail(fm.small, note_disp_raw, note_w - 24, "...")
     add_btn("report_note_box", note_shown .. (note_focused and "|" or ""), cx + 14, y + 111, note_w, 26, "input", {
         small = true, placeholder = note_empty and (not note_focused), focused = note_focused,
     })

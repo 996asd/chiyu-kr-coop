@@ -4,6 +4,9 @@ local proto = require("kr_mp.proto")
 local catalog = require("kr_mp.catalog")
 local loadout = require("kr_mp.coop_loadout")
 local hero_skills = require("kr_mp.hero_skills")
+local lobby_room = require("kr_mp.lobby_room")
+local lobby_prefs = require("kr_mp.lobby_prefs")
+local ime_win = require("kr_mp.ime_win")
 local ui = require("kr_mp.ui_assets")
 local home_view = require("kr_mp.lobby_draw_home")
 local modals = require("kr_mp.lobby_draw_modals")
@@ -157,6 +160,25 @@ local function draw_room_hero_card(ctx, pid, x, y, w, h, is_host)
     end
 end
 
+local function resolve_room_mode(room)
+    local mode_id = tonumber(room and room.level_mode) or 1
+    if type(lobby_room.get_level_mode) == "function" then
+        local ok_m, res_m = pcall(lobby_room.get_level_mode, room)
+        if ok_m and tonumber(res_m) then mode_id = math.floor(tonumber(res_m)) end
+    end
+    local mode_lbl = nil
+    if type(lobby_room.get_level_mode_label) == "function" then
+        local ok_l, res_l = pcall(lobby_room.get_level_mode_label, room)
+        if ok_l and type(res_l) == "string" and #res_l > 0 then mode_lbl = res_l end
+    end
+    if not mode_lbl then
+        local idx = tonumber(room and room.level_idx) or 101
+        local fb = { [1] = "战役", [2] = (idx >= 251) and "闪电战" or "英雄", [3] = "钢铁" }
+        mode_lbl = fb[mode_id] or "战役"
+    end
+    return mode_id, mode_lbl
+end
+
 local function draw_room_center_column(ctx, mid_x, y, mid_w, is_host)
     local lobby, T, fm, add_btn = ctx.lobby, ctx.T, ctx.font_map, ctx.add_btn
     ui.draw_parchment_card(mid_x, y, mid_w, 148, {
@@ -175,6 +197,9 @@ local function draw_room_center_column(ctx, mid_x, y, mid_w, is_host)
         mp_x + 79, mp_y + 6, 108, 22, auto_on and "battle" or "parchment", { tiny = true })
     add_btn("open_stages", string.format("切换地图 (%d关)", catalog.TOTAL_STAGES or 201),
         mp_x + mp_w - 114, mp_y + 6, 108, 22, "wood", { tiny = true })
+    local mode_id, mode_lbl = resolve_room_mode(lobby.room)
+    local mode_style = (mode_id == 3) and "crimson" or ((mode_id == 2) and "azure" or "parchment")
+    add_btn("mode_cycle", "模式:" .. mode_lbl, mp_x + mp_w - 98, mp_y + 32, 92, 22, mode_style, { tiny = true })
     local df_info = DIFF_STYLES[lobby.room.level_difficulty] or DIFF_STYLES[2]
     ui.print_shadow("出征战役目标", mp_x + 10, mp_y + mp_h - 40, { 255, 224, 152, 245 }, nil, nil, nil, fm.tiny)
     ui.print_shadow(get_stage_clean_title(lobby.room.level_idx), mp_x + 10, mp_y + mp_h - 23, { 255, 248, 224, 255 }, nil, nil, nil, fm.hero)
@@ -230,12 +255,13 @@ local function draw_room_armory_tray(ctx, y, is_host)
     local era_style = (era_id == "modern") and "battle" or ((era_id == "classic") and "azure" or "parchment")
     add_btn("toggle_tower_era", era_lbl, cx + 118, y + 5, 92, 23, era_style, { tiny = true })
     ui.draw_pill(cx + 216, y + 7, 132, 19,
-        hovered_tw_name and ("检阅：" .. hovered_tw_name) or "悬停图标查看防御塔",
+        hovered_tw_name and ("检阅：" .. hovered_tw_name)
+            or (proto.is_android() and "点右上角配置防御塔" or "悬停图标查看防御塔"),
         { 18, 10, 4, 175 }, { 196, 148, 72, 115 },
         hovered_tw_name and T.gold_bright or { 228, 202, 154, 215 }, fm.tiny)
 
     local tech_tag = (lobby.room.max_tech ~= false) and "法术与满级科技" or "法术与科技"
-    if is_host and not lobby.transport:is_online() then
+    if is_host and (not lobby.transport:is_online()) and (not proto.is_android()) then
         add_btn("open_powers", tech_tag, cx + cw - 376, y + 5, 108, 23, "azure", { tiny = true })
         add_btn("open_sakura", "樱花助手", cx + cw - 262, y + 5, 68, 23, "parchment", { tiny = true })
         add_btn("open_guide", "教程", cx + cw - 188, y + 5, 62, 23, "parchment", { tiny = true, tab = 2 })
@@ -268,10 +294,25 @@ local function draw_room_footer(ctx, y, is_host, link_ok)
     local disc_lbl = lobby.transport:is_online() and "公网连接断开 · 重连中..." or "已与房主断开连接"
     if is_host then
         local can_start = link_ok and lobby.peer_connected
-        local start_lbl = (lobby.transport:is_online() and not link_ok) and disc_lbl
-            or (lobby.peer_connected and "出征守关！" or "等待 2P 队友加入...")
-        add_btn("start_match", start_lbl,
-            cx, y, main_w, cta_h, "battle", { large = true, disabled = not can_start, radius = 9 })
+        if not link_ok then
+            add_btn("start_match", disc_lbl, cx, y, main_w, cta_h, "battle", { large = true, disabled = true, radius = 9 })
+        elseif can_start then
+            add_btn("start_match", "出征守关！", cx, y, main_w, cta_h, "battle", { large = true, radius = 9 })
+        else
+            local port = lobby.transport and lobby.transport.get_port and lobby.transport:get_port() or proto.DEFAULT_TCP_PORT
+            local sk_disp = (not lobby.transport:is_online()) and lobby.sakura and lobby.sakura:get_host_share_addr(port) or nil
+            local wait_lbl, wait_style, cta_act
+            if lobby.transport:is_online() then
+                wait_lbl, wait_style, cta_act = "等待 2P · 点此复制邀请口令", "azure", "copy_net_info"
+            elseif sk_disp then
+                wait_lbl, wait_style, cta_act = "等待 2P · 点此复制樱花地址", "azure", "copy_net_info"
+            elseif lobby.net_tab == "sakura" and not proto.is_android() then
+                wait_lbl, wait_style, cta_act = "未开樱花隧道 · 点此开樱花助手", "wood", "open_sakura"
+            else
+                wait_lbl, wait_style, cta_act = "等待 2P · 点此复制局域网地址", "azure", "copy_net_info"
+            end
+            add_btn("host_wait_cta", wait_lbl, cx, y, main_w, cta_h, wait_style, { small = false, radius = 9, cta_act = cta_act })
+        end
     else
         local ready_lbl = (not link_ok) and disc_lbl
             or (lobby.local_ready and "已就绪 · 等待房主开局" or "点击准备就绪！")
@@ -407,6 +448,24 @@ local function draw_room(ctx)
     y = y + tray_h + 11
 
     draw_room_footer(ctx, y, is_host, link_ok)
+    if lobby.last_banner then
+        home_view.draw_inline_banner(ctx, py + ctx.ph - 34, 25)
+    end
+end
+
+local function update_lobby_ime_rect(lobby, scale, ox, oy)
+    if not (lobby.open and lobby.focused_field and lobby._focus_rect_logical) then return end
+    if not (love and love.keyboard and love.keyboard.setTextInput) then return end
+    local fr = lobby._focus_rect_logical
+    local ix = math.max(0, math.floor(ox + fr.x * scale + 0.5))
+    local iy = math.max(0, math.floor(oy + fr.y * scale + 0.5))
+    local iw = math.max(20, math.floor(fr.w * scale + 0.5))
+    local ih = math.max(18, math.floor(fr.h * scale + 0.5))
+    local key = string.format("%d,%d,%d,%d", ix, iy, iw, ih)
+    if lobby._ime_rect_key ~= key then
+        lobby._ime_rect_key = key
+        pcall(love.keyboard.setTextInput, true, ix, iy, iw, ih)
+    end
 end
 
 function M.draw(lobby)
@@ -419,6 +478,8 @@ function M.draw(lobby)
     local pw, ph = 780, 486
     local ox = math.floor((sw - pw * scale) * 0.5)
     local oy = math.max(math.floor(28 * scale), math.floor((sh - ph * scale) * 0.5 + 12 * scale))
+    local focus_ly = lobby._focus_rect_logical and lobby._focus_rect_logical.y or nil
+    oy = ime_win.compute_android_lobby_oy(oy, scale, sh, lobby.focused_field, focus_ly)
     local px, py = 0, 0
 
     lobby._ui_scale = scale
@@ -494,12 +555,29 @@ function M.draw(lobby)
     end
 
     lobby.buttons = btns
+    local focus_box_id = lobby.focused_field and (lobby.focused_field .. "_box") or nil
+    local found_focus_rect = nil
     local allow_hover = not proto.is_android()
     for _, b in ipairs(btns) do
+        if focus_box_id and b.id == focus_box_id then
+            found_focus_rect = { x = b.x, y = b.y, w = b.w, h = b.h }
+        end
         if not b.no_draw then
             local hover = allow_hover and (mx >= b.x and mx <= b.x + b.w and my >= b.y and my <= b.y + b.h)
             ui.draw_button(b, hover, font_map)
         end
+    end
+    if found_focus_rect then
+        lobby._focus_rect_logical = found_focus_rect
+        update_lobby_ime_rect(lobby, scale, ox, oy)
+        local fspec = lobby.focused_field and lobby_prefs.FIELD_SPECS[lobby.focused_field]
+        if (fspec and fspec.utf8 or (type(lobby.ime_text) == "string" and #lobby.ime_text > 0))
+            and lobby.ime_candidates then
+            ime_win.draw_candidate_bar(G, T, ui, font_map, lobby.ime_candidates,
+                found_focus_rect.x, found_focus_rect.y, 400, { input_h = found_focus_rect.h })
+        end
+    elseif not lobby.focused_field then
+        lobby._focus_rect_logical = nil
     end
 
     ui.end_transform()

@@ -15,11 +15,17 @@ local overlay = {
     _ui_scale = 1,
     _last_bar = nil,
     _last_voice_panel = nil,
+    _last_gold_panel = nil,
+    _last_more_panel = nil,
     _last_toast_rect = nil,
     _wait_banner_until = 0,
     _leave_confirm_until = 0,
     _chat_enable_confirm_until = 0,
+    _gold_hold_ts = nil,
+    _gold_hold_opened = false,
     voice_panel_open = false,
+    gold_panel_open = false,
+    more_panel_open = false,
     -- Movable collapsed floating badge ("小标") state (logical HUD coordinates)
     mini_x = nil,
     mini_y = nil,
@@ -34,6 +40,46 @@ local overlay = {
 
 local MINI_W, MINI_H = 58, 28
 local MINI_DRAG_THRESH = 5
+local GOLD_LONG_PRESS_SEC = 0.40
+
+local function hud_now()
+    return (love and love.timer and love.timer.getTime and love.timer.getTime()) or 0
+end
+
+local function hit_test_hud_buttons(buttons, lx, ly, is_touch)
+    if ui and type(ui.hit_test_buttons) == "function" then
+        return ui.hit_test_buttons(buttons, lx, ly, is_touch)
+    end
+    for _, b in ipairs(buttons or {}) do
+        if lx >= b.x and lx <= b.x + b.w and ly >= b.y and ly <= b.y + b.h then
+            return b
+        end
+    end
+    return nil
+end
+
+function overlay:close_all_popovers()
+    self.voice_panel_open = false
+    self.gold_panel_open = false
+    self.more_panel_open = false
+    self._gold_hold_ts = nil
+    self._gold_hold_opened = false
+end
+
+function overlay:update_holds(now)
+    if not self._gold_hold_ts then return false end
+    local t = tonumber(now) or hud_now()
+    if (t - self._gold_hold_ts) >= GOLD_LONG_PRESS_SEC then
+        self._gold_hold_ts = nil
+        self._gold_hold_opened = true
+        self.gold_panel_open = true
+        self.voice_panel_open = false
+        self.more_panel_open = false
+        ui.play_sfx("open")
+        return true
+    end
+    return false
+end
 
 local PHASE_LABELS = {
     IDLE = "待机",
@@ -114,34 +160,39 @@ function overlay:is_point_over_hud(x, y)
     x, y = normalize_screen_xy(x, y)
     local s = self._ui_scale or 1
     local lx, ly = x / s, y / s
+    local pad = proto.is_android() and 7 or 0
     if not self.visible then
         local mr = self._mini_rect
-        return mr ~= nil and lx >= mr.x and lx <= mr.x + mr.w and ly >= mr.y and ly <= mr.y + mr.h
+        return mr ~= nil and lx >= mr.x - pad and lx <= mr.x + mr.w + pad and ly >= mr.y - pad and ly <= mr.y + mr.h + pad
     end
-    for _, b in ipairs(self.buttons) do
-        if lx >= b.x and lx <= b.x + b.w and ly >= b.y and ly <= b.y + b.h then
-            return true
-        end
+    if hit_test_hud_buttons(self.buttons, lx, ly, proto.is_android()) ~= nil then
+        return true
     end
     local bar = self._last_bar
-    if bar and lx >= bar.x and lx <= bar.x + bar.w and ly >= bar.y and ly <= bar.y + bar.h then
+    if bar and lx >= bar.x - pad and lx <= bar.x + bar.w + pad and ly >= bar.y - pad and ly <= bar.y + bar.h + pad then
         return true
     end
-    local vp = self.voice_panel_open and self._last_voice_panel or nil
-    if vp and lx >= vp.x and lx <= vp.x + vp.w and ly >= vp.y and ly <= vp.y + vp.h then
-        return true
+    for _, p in ipairs({
+        self.voice_panel_open and self._last_voice_panel or nil,
+        self.gold_panel_open and self._last_gold_panel or nil,
+        self.more_panel_open and self._last_more_panel or nil,
+    }) do
+        if p and lx >= p.x - pad and lx <= p.x + p.w + pad and ly >= p.y - pad and ly <= p.y + p.h + pad then
+            return true
+        end
     end
     return false
 end
 
-function overlay:mousepressed(x, y, button)
+function overlay:mousepressed(x, y, button, istouch)
     if not self.visible then
         if button ~= 1 then return false end
         local mr = self._mini_rect
         if not mr then return false end
         local s = self._ui_scale or 1
         local lx, ly = x / s, y / s
-        if lx >= mr.x and lx <= mr.x + mr.w and ly >= mr.y and ly <= mr.y + mr.h then
+        local pad = (istouch or proto.is_android()) and 7 or 0
+        if lx >= mr.x - pad and lx <= mr.x + mr.w + pad and ly >= mr.y - pad and ly <= mr.y + mr.h + pad then
             self._mini_drag = true
             self._mini_moved = false
             self._consumed_down = true
@@ -158,100 +209,132 @@ function overlay:mousepressed(x, y, button)
     end
     local s = self._ui_scale or 1
     local lx, ly = x / s, y / s
-    for _, b in ipairs(self.buttons) do
-        if lx >= b.x and lx <= b.x + b.w and ly >= b.y and ly <= b.y + b.h then
-            if button == 2 then
-                if b.id == "mp_send_gold" then
-                    ui.play_sfx("coin")
-                    if self.on_action then self.on_action("mp_send_gold", 200) end
+    local b = hit_test_hud_buttons(self.buttons, lx, ly, istouch == true)
+    if b then
+        if button == 2 then
+            if b.id == "mp_send_gold" then
+                self.gold_panel_open = not self.gold_panel_open
+                self.voice_panel_open = false
+                self.more_panel_open = false
+                ui.play_sfx(self.gold_panel_open and "open" or "close")
+                return true
+            elseif b.id == "mp_chat" then
+                if self.state and self.state.mp_chat_enabled ~= false then
+                    self._chat_enable_confirm_until = 0
+                    ui.play_sfx("close")
+                    if self.on_action then self.on_action("mp_chat_toggle", false) end
                     return true
-                elseif b.id == "mp_chat" then
-                    if self.state and self.state.mp_chat_enabled ~= false then
-                        self._chat_enable_confirm_until = 0
-                        ui.play_sfx("close")
-                        if self.on_action then self.on_action("mp_chat_toggle", false) end
-                        return true
-                    end
-                    return false
                 end
                 return false
             end
-            self._consumed_down = true
-            if b.id == "mp_voice_ptt" then
-                self._ptt_btn_down = true
-                ui.play_sfx("click")
-                if self.on_action then self.on_action("mp_voice_ptt_down") end
-                return true
-            elseif b.id == "mp_voice_panel" then
-                self.voice_panel_open = not self.voice_panel_open
-                ui.play_sfx(self.voice_panel_open and "open" or "close")
-                return true
-            elseif b.id == "mp_voice_panel_close" then
-                self.voice_panel_open = false
-                ui.play_sfx("close")
-                return true
-            elseif b.id == "mp_send_gold" then
-                ui.play_sfx("coin")
-                local shift = love and love.keyboard and love.keyboard.isDown
-                    and (love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift"))
-                if self.on_action then self.on_action("mp_send_gold", shift and 200 or 50) end
-                return true
-            elseif b.id == "mp_chat" then
-                if self.state and self.state.mp_chat_enabled == false then
-                    local now = (love and love.timer and love.timer.getTime()) or 0
-                    if now < (self._chat_enable_confirm_until or 0) then
-                        self._chat_enable_confirm_until = 0
-                        ui.play_sfx("open")
-                        if self.on_action then self.on_action("mp_chat_toggle", true) end
-                    else
-                        self._chat_enable_confirm_until = now + 3.0
-                        ui.play_sfx("click")
-                        self:show_toast("当前已屏蔽队聊（防直播误触）：再点一次「恢复?」重新开启聊天", 3.0)
-                    end
-                    return true
-                end
-                ui.play_sfx("click")
-            elseif b.id == "mp_leave" then
-                local now = (love and love.timer and love.timer.getTime()) or 0
-                if now < (self._leave_confirm_until or 0) then
-                    self._leave_confirm_until = 0
-                    ui.play_sfx("close")
-                    if self.on_action then self.on_action("mp_leave") end
+            return false
+        end
+        self._consumed_down = true
+        if b.id == "mp_voice_ptt" then
+            self._ptt_btn_down = true
+            ui.play_sfx("click")
+            if self.on_action then self.on_action("mp_voice_ptt_down") end
+            return true
+        elseif b.id == "mp_voice_panel" then
+            self.voice_panel_open = not self.voice_panel_open
+            self.gold_panel_open = false
+            self.more_panel_open = false
+            ui.play_sfx(self.voice_panel_open and "open" or "close")
+            return true
+        elseif b.id == "mp_voice_panel_close" then
+            self.voice_panel_open = false
+            ui.play_sfx("close")
+            return true
+        elseif b.id == "mp_gold_panel_close" then
+            self.gold_panel_open = false
+            ui.play_sfx("close")
+            return true
+        elseif b.id == "mp_more_panel" then
+            self.more_panel_open = not self.more_panel_open
+            self.voice_panel_open = false
+            self.gold_panel_open = false
+            ui.play_sfx(self.more_panel_open and "open" or "close")
+            return true
+        elseif b.id == "mp_more_panel_close" then
+            self.more_panel_open = false
+            ui.play_sfx("close")
+            return true
+        elseif b.id == "mp_send_gold" then
+            self._gold_hold_ts = hud_now()
+            self._gold_hold_opened = false
+            return true
+        elseif b.id == "mp_send_gold_amt" then
+            self.gold_panel_open = false
+            ui.play_sfx("coin")
+            if self.on_action then self.on_action("mp_send_gold", b.arg) end
+            return true
+        elseif b.id == "mp_chat" then
+            if self.state and self.state.mp_chat_enabled == false then
+                local now = hud_now()
+                if now < (self._chat_enable_confirm_until or 0) then
+                    self._chat_enable_confirm_until = 0
+                    ui.play_sfx("open")
+                    if self.on_action then self.on_action("mp_chat_toggle", true) end
                 else
-                    self._leave_confirm_until = now + 3.0
+                    self._chat_enable_confirm_until = now + 3.0
                     ui.play_sfx("click")
-                    self:show_toast("再点一次「确认?」将彻底断开退出（若仅需换关请点「战桌」）", 3.0)
+                    self:show_toast("当前已屏蔽队聊（防直播误触）：再点一次「恢复?」重新开启聊天", 3.0)
                 end
                 return true
-            elseif b.id == "mp_abort_reconnect" then
+            end
+            ui.play_sfx("click")
+        elseif b.id == "mp_leave" then
+            local now = hud_now()
+            if now < (self._leave_confirm_until or 0) then
                 self._leave_confirm_until = 0
+                self.more_panel_open = false
                 ui.play_sfx("close")
                 if self.on_action then self.on_action("mp_leave") end
-                return true
-            elseif b.id == "mp_return_lobby" then
-                self._leave_confirm_until = 0
-                ui.play_sfx("tab")
             else
+                self._leave_confirm_until = now + 3.0
                 ui.play_sfx("click")
-            end
-            if self.on_action then
-                local arg = b.arg
-                if b.slider_min ~= nil and b.slider_max ~= nil then
-                    local frac = math.max(0, math.min(1, (lx - b.x) / math.max(1, b.w)))
-                    arg = b.slider_min + frac * (b.slider_max - b.slider_min)
-                end
-                self.on_action(b.id, arg)
+                self:show_toast("再点一次「确认?」将彻底断开退出（若仅需换关请点「战桌」）", 3.0)
             end
             return true
+        elseif b.id == "mp_abort_reconnect" then
+            self._leave_confirm_until = 0
+            ui.play_sfx("close")
+            if self.on_action then self.on_action("mp_leave") end
+            return true
+        elseif b.id == "mp_return_lobby" then
+            self._leave_confirm_until = 0
+            self.more_panel_open = false
+            ui.play_sfx("tab")
+        else
+            if b.id == "hide" or b.id == "mp_tower_marks" then self.more_panel_open = false end
+            ui.play_sfx("click")
         end
+        if self.on_action then
+            local arg = b.arg
+            if b.slider_min ~= nil and b.slider_max ~= nil then
+                local frac = math.max(0, math.min(1, (lx - b.x) / math.max(1, b.w)))
+                arg = b.slider_min + frac * (b.slider_max - b.slider_min)
+            end
+            self.on_action(b.id, arg)
+        end
+        return true
     end
-    if button == 1 and self.voice_panel_open then
-        local vp = self._last_voice_panel
-        if vp and lx >= vp.x and lx <= vp.x + vp.w and ly >= vp.y and ly <= vp.y + vp.h then
-            self._consumed_down = true
-            return true
+    if button == 1 then
+        local panels = {
+            { flag = "voice_panel_open", rect = self._last_voice_panel },
+            { flag = "gold_panel_open",  rect = self._last_gold_panel },
+            { flag = "more_panel_open",  rect = self._last_more_panel },
+        }
+        for _, p in ipairs(panels) do
+            if self[p.flag] then
+                local r = p.rect
+                if r and lx >= r.x and lx <= r.x + r.w and ly >= r.y and ly <= r.y + r.h then
+                    self._consumed_down = true
+                    return true
+                end
+                self[p.flag] = false
+            end
         end
-        self.voice_panel_open = false
     end
     return false
 end
@@ -295,6 +378,27 @@ function overlay:mousereleased(x, y, button)
         self._ptt_btn_down = false
         self._consumed_down = false
         if self.on_action then self.on_action("mp_voice_ptt_up") end
+        return true
+    end
+    if (self._gold_hold_ts ~= nil or self._gold_hold_opened) and button == 1 then
+        local opened = self._gold_hold_opened
+        local hold_ts = self._gold_hold_ts
+        self._gold_hold_ts = nil
+        self._gold_hold_opened = false
+        self._consumed_down = false
+        if not opened and hold_ts ~= nil then
+            if (hud_now() - hold_ts) >= GOLD_LONG_PRESS_SEC then
+                self.gold_panel_open = true
+                self.voice_panel_open = false
+                self.more_panel_open = false
+                ui.play_sfx("open")
+            else
+                ui.play_sfx("coin")
+                local shift = love and love.keyboard and love.keyboard.isDown
+                    and (love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift"))
+                if self.on_action then self.on_action("mp_send_gold", shift and 200 or 50) end
+            end
+        end
         return true
     end
     if self._consumed_down and button == 1 then
@@ -367,22 +471,52 @@ local function draw_battle_status_row(G, T, font_map, s, x, y, w, is_p1, has_cat
     end
 end
 
-local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_indep, show_marks_btn, show_voice_btn, now_hud, add_btn)
-    local cx, cy = x + 17, y + 8
-    ui.draw_pill(cx, cy + 2, 28, 21, is_p1 and "1P" or "2P",
+local function compute_battle_bar_width(is_indep, show_marks_btn, show_voice_btn, is_mob)
+    -- Left margin (17) + 1P pill (33) + Gold box + gap (5)
+    local need = 17 + 33 + (is_indep and 98 or 70) + 5
+    local gap = is_mob and 6 or 4
+    if is_indep then need = need + (is_mob and 44 or 38) + gap end
+    if is_mob then
+        need = need + 42 + gap -- dedicated mobile "信号" touch ping wheel button
+        need = need + 32 + gap -- speed
+        need = need + 40 + gap -- pause
+        if show_voice_btn then need = need + 52 + gap end
+        need = need + 36 + gap -- chat
+        need = need + 42 + gap -- "更多" low-frequency fold-out
+    else
+        need = need + 28 + gap -- speed
+        need = need + 36 + gap -- pause
+        if show_marks_btn then need = need + 34 + gap end
+        if show_voice_btn then need = need + 50 + gap + 32 + gap end
+        need = need + 32 + gap -- chat
+        need = need + 36 + gap -- return lobby
+        need = need + 36 + gap -- leave
+        need = need + 22 + gap -- hide
+    end
+    -- Right RTT pill (78) + clear gap (8) + right margin (15)
+    return need + 8 + 78 + 15
+end
+
+local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_indep, show_marks_btn, show_voice_btn, is_mob, now_hud, add_btn)
+    local cx, cy = x + 17, y + (is_mob and 9 or 8)
+    local bh = is_mob and 28 or 24
+    local gap = is_mob and 6 or 4
+    local box_h = is_mob and 26 or 23
+    ui.draw_pill(cx, cy + math.floor((bh - 21) * 0.5), 28, 21, is_p1 and "1P" or "2P",
         is_p1 and T.p1_top or T.p2_top,
         is_p1 and T.p1_border or T.p2_border,
         { 255, 255, 255, 255 }, font_map.tiny_bold)
     cx = cx + 33
 
     local gw = is_indep and 98 or 70
+    local box_y = cy + math.floor((bh - box_h) * 0.5)
     G.setColor(24, 13, 6, 228)
-    G.rectangle("fill", cx, cy + 1, gw, 23, 6, 6)
+    G.rectangle("fill", cx, box_y, gw, box_h, 6, 6)
     G.setColor(148, 104, 48, 200)
     G.setLineWidth(1.2)
-    G.rectangle("line", cx, cy + 1, gw, 23, 6, 6)
-    ui.draw_coin_icon(cx + 10, cy + 12.5, 5.0)
-    local g_ty = cy + 1 + (23 - ui.font_h(font_map.small_bold)) * 0.5
+    G.rectangle("line", cx, box_y, gw, box_h, 6, 6)
+    ui.draw_coin_icon(cx + 10, box_y + box_h * 0.5, 5.0)
+    local g_ty = box_y + (box_h - ui.font_h(font_map.small_bold)) * 0.5
     if is_indep then
         ui.print_shadow(tostring(s.mp_g1 or 0), cx + 19, g_ty, T.p1_light, nil, nil, nil, font_map.small_bold)
         ui.text("|", cx + 52, g_ty, { 240, 210, 155, 110 }, font_map.small)
@@ -392,38 +526,55 @@ local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_
     end
     cx = cx + gw + 5
 
+    local gold_btn_cx, voice_btn_cx, more_btn_cx = nil, nil, nil
     if is_indep then
-        add_btn("mp_send_gold", "转50", cx, cy, 38, 24, "wood", { tiny = true, fg = T.gold_bright })
-        cx = cx + 42
+        local gbw = is_mob and 44 or 38
+        local has_gap = (type(s.mp_gold_gap) == "table" and tonumber(s.mp_gold_gap.needed) and tonumber(s.mp_gold_gap.needed) > 0)
+        local g_lbl = has_gap and "凑金!" or "转金"
+        local g_style = (has_gap or self.gold_panel_open) and "battle" or "wood"
+        gold_btn_cx = cx + gbw * 0.5
+        add_btn("mp_send_gold", g_lbl, cx, cy, gbw, bh, g_style, { tiny = true, fg = has_gap and { 255, 252, 224, 255 } or T.gold_bright })
+        cx = cx + gbw + gap
+    end
+    if is_mob then
+        local p_arm = (s.mp_ping_armed == true)
+        add_btn("mp_ping", p_arm and "点地图" or "信号", cx, cy, 42, bh, p_arm and "azure" or "wood", {
+            tiny = true, fg = p_arm and { 242, 250, 255, 255 } or { 126, 218, 255, 255 },
+        })
+        cx = cx + 42 + gap
     end
     local spd = s.mp_speed or 1
-    add_btn("mp_speed", string.format("%dx", spd), cx, cy, 28, 24, (spd == 2) and "battle" or "wood", { tiny = true })
-    cx = cx + 32
+    local sp_w = is_mob and 32 or 28
+    add_btn("mp_speed", string.format("%dx", spd), cx, cy, sp_w, bh, (spd == 2) and "battle" or "wood", { tiny = true })
+    cx = cx + sp_w + gap
     local is_paused = (s.mp_phase == "PAUSED")
-    add_btn("mp_pause", is_paused and "继续" or "暂停", cx, cy, 36, 24, is_paused and "battle" or "wood", { tiny = true })
-    cx = cx + 40
-    if show_marks_btn then
+    local pa_w = is_mob and 40 or 36
+    add_btn("mp_pause", is_paused and "继续" or "暂停", cx, cy, pa_w, bh, is_paused and "battle" or "wood", { tiny = true })
+    cx = cx + pa_w + gap
+    if (not is_mob) and show_marks_btn then
         local m_on = (s.mp_tower_marks ~= false)
-        add_btn("mp_tower_marks", "塔标", cx, cy, 34, 24, "wood", {
+        add_btn("mp_tower_marks", "塔标", cx, cy, 34, bh, "wood", {
             tiny = true, fg = m_on and T.ok_bright or { 196, 174, 140, 150 },
         })
-        cx = cx + 38
+        cx = cx + 34 + gap
     end
 
-    local voice_btn_cx = nil
     if show_voice_btn then
         local v_mode = s.mp_voice_mode or "ptt"
         local my_talk = (is_p1 and s.mp_voice_p1_talk) or ((not is_p1) and s.mp_voice_p2_talk)
         local v_style = (v_mode == "mute") and "crimson" or "wood"
         local v_fg = my_talk and T.ok_bright
             or ((v_mode == "vad") and { 196, 246, 206, 255 } or ((v_mode == "mute") and { 255, 220, 216, 255 } or T.gold_bright))
-        voice_btn_cx = cx + 44
-        add_btn("mp_voice_mode", s.mp_voice_label or "按V麦", cx, cy, 50, 24, v_style, { tiny = true, fg = v_fg })
-        cx = cx + 54
-        add_btn("mp_voice_panel", "调音", cx, cy, 32, 24, self.voice_panel_open and "azure" or "wood", {
-            tiny = true, fg = self.voice_panel_open and { 242, 250, 255, 255 } or T.gold_bright,
-        })
-        cx = cx + 36
+        local vw = is_mob and 52 or 50
+        voice_btn_cx = cx + (is_mob and (vw * 0.5) or 44)
+        add_btn("mp_voice_mode", s.mp_voice_label or "按V麦", cx, cy, vw, bh, v_style, { tiny = true, fg = v_fg })
+        cx = cx + vw + gap
+        if not is_mob then
+            add_btn("mp_voice_panel", "调音", cx, cy, 32, bh, self.voice_panel_open and "azure" or "wood", {
+                tiny = true, fg = self.voice_panel_open and { 242, 250, 255, 255 } or T.gold_bright,
+            })
+            cx = cx + 32 + gap
+        end
     end
 
     local ch_en = (s.mp_chat_enabled ~= false)
@@ -436,42 +587,50 @@ local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_
     local ch_fg = ch_arm and { 255, 248, 136, 255 }
         or ((not ch_en) and { 255, 224, 218, 255 }
             or ((ch_on or ch_un > 0) and { 255, 252, 236, 255 } or T.gold_bright))
-    add_btn("mp_chat", ch_lbl, cx, cy, 32, 24, ch_style, { tiny = true, fg = ch_fg })
-    cx = cx + 36
+    local cw_ch = is_mob and 36 or 32
+    add_btn("mp_chat", ch_lbl, cx, cy, cw_ch, bh, ch_style, { tiny = true, fg = ch_fg })
+    cx = cx + cw_ch + gap
 
-    add_btn("mp_return_lobby", "战桌", cx, cy, 36, 24, "azure", { tiny = true })
-    cx = cx + 40
-    local leave_arm = now_hud < (self._leave_confirm_until or 0)
-    add_btn("mp_leave", leave_arm and "确认?" or "退出", cx, cy, 36, 24, "crimson", {
-        tiny = true, fg = leave_arm and { 255, 248, 136, 255 } or nil,
-    })
-    cx = cx + 40
-    add_btn("hide", "隐", cx, cy, 22, 24, "wood", { tiny = true })
+    if is_mob then
+        more_btn_cx = cx + 21
+        add_btn("mp_more_panel", self.more_panel_open and "收起" or "更多", cx, cy, 42, bh,
+            self.more_panel_open and "azure" or "wood", { tiny = true })
+    else
+        add_btn("mp_return_lobby", "战桌", cx, cy, 36, bh, "azure", { tiny = true })
+        cx = cx + 36 + gap
+        local leave_arm = now_hud < (self._leave_confirm_until or 0)
+        add_btn("mp_leave", leave_arm and "确认?" or "退出", cx, cy, 36, bh, "crimson", {
+            tiny = true, fg = leave_arm and { 255, 248, 136, 255 } or nil,
+        })
+        cx = cx + 36 + gap
+        add_btn("hide", "隐", cx, cy, 22, bh, "wood", { tiny = true })
+    end
 
     local rtt, d_ms = s.mp_rtt or 0, tonumber(s.mp_delay_ms) or 100
     local pill_w = 78
     local pill_x = x + w - 15 - pill_w
     G.setColor(22, 12, 5, 225)
-    G.rectangle("fill", pill_x, cy + 1, pill_w, 23, 6, 6)
+    G.rectangle("fill", pill_x, box_y, pill_w, box_h, 6, 6)
     if s.mp_weak_net then
         G.setColor(102, 188, 255, 225)
     else
         G.setColor(is_p1 and 188 or 136, is_p1 and 138 or 94, is_p1 and 62 or 44, 210)
     end
     G.setLineWidth(1.2)
-    G.rectangle("line", pill_x, cy + 1, pill_w, 23, 6, 6)
-    ui.draw_ping_dot(pill_x + 9, cy + 12.5, rtt, s.mp_phase ~= "DISCONNECTED" and s.mp_phase ~= "WAIT_RECONNECT")
-    local rtt_ty = cy + 1 + (23 - ui.font_h(font_map.tiny_bold)) * 0.5
+    G.rectangle("line", pill_x, box_y, pill_w, box_h, 6, 6)
+    ui.draw_ping_dot(pill_x + 9, box_y + box_h * 0.5, rtt, s.mp_phase ~= "DISCONNECTED" and s.mp_phase ~= "WAIT_RECONNECT")
+    local rtt_ty = box_y + (box_h - ui.font_h(font_map.tiny_bold)) * 0.5
     ui.print_shadow(string.format("%d·%d", rtt, d_ms), pill_x + 16, rtt_ty, T.ok_bright, pill_w - 18, "center", nil, font_map.tiny_bold)
-    add_btn("mp_cycle_delay", "", pill_x, cy, pill_w, 24, "wood", { no_draw = true })
-    return voice_btn_cx
+    add_btn("mp_cycle_delay", "", pill_x, cy, pill_w, bh, "wood", { no_draw = true })
+    return voice_btn_cx, gold_btn_cx, more_btn_cx
 end
 
-local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
+local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_mob, add_btn)
     local catchup_target = s.mp_catchup_target or 0
     local has_catchup_bar = (s.mp_phase == "CATCHING_UP" and catchup_target > 0)
     -- Debounce brief 16~450ms network micro-jitter so the Battle HUD NEVER flashes/strobes!
-    local now_hud = (love.timer and love.timer.getTime()) or 0
+    local now_hud = hud_now()
+    self:update_holds(now_hud)
     if s.mp_waiting and (s.mp_wait_secs or 0) >= 0.50 then
         self._wait_banner_until = now_hud + 0.35
     elseif not s.mp_waiting and (self._wait_banner_until or 0) <= now_hud then
@@ -483,12 +642,15 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
     local show_marks_btn = (s.mp_tower_mode == "owned")
     local show_voice_btn = (s.mp_voice_ok == true)
     if not show_voice_btn then self.voice_panel_open = false end
+    if not is_indep then self.gold_panel_open = false end
 
-    local w = math.min(show_voice_btn and 640 or 548, vsw - 16)
+    local base_w = math.max(req_w or 548, show_voice_btn and 640 or 548)
+    local w = math.min(base_w, math.max(req_w or 480, vsw - 16))
     local x = math.max(8, math.floor((vsw - w) / 2))
-    if vsw >= 920 and x < 180 then x = 180 end
+    if vsw >= 920 and x < 180 and (180 + w + 8) <= vsw then x = 180 end
     local y = 7
-    local h = has_catchup_bar and 66 or (is_alert and 64 or 42)
+    local base_h = is_mob and 46 or 42
+    local h = has_catchup_bar and (base_h + 24) or (is_alert and (base_h + 22) or base_h)
 
     -- Hanging chains + drop shadow + carved oak plaque
     G.setColor(24, 22, 20, 235)
@@ -515,14 +677,14 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
     G.setColor(T.ink_dark[1], T.ink_dark[2], T.ink_dark[3], 255)
     G.setLineWidth(2.4)
     G.rectangle("line", x, y, w, h, 10, 10)
-    ui.draw_brass_rivet(x + 9, y + 21, 3.2)
-    ui.draw_brass_rivet(x + w - 9, y + 21, 3.2)
+    ui.draw_brass_rivet(x + 9, y + math.floor(base_h * 0.5), 3.2)
+    ui.draw_brass_rivet(x + w - 9, y + math.floor(base_h * 0.5), 3.2)
 
     local is_p1 = (s.mp_pid == 1)
-    local voice_btn_cx = draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_indep, show_marks_btn, show_voice_btn, now_hud, add_btn)
-    draw_battle_status_row(G, T, font_map, s, x, y, w, is_p1, has_catchup_bar, is_alert, show_wait_alert, add_btn)
+    local voice_btn_cx, gold_btn_cx, more_btn_cx = draw_battle_controls(
+        self, G, T, font_map, s, x, y, w, is_p1, is_indep, show_marks_btn, show_voice_btn, is_mob, now_hud, add_btn)
+    draw_battle_status_row(G, T, font_map, s, x, y + (is_mob and 4 or 0), w, is_p1, has_catchup_bar, is_alert, show_wait_alert, add_btn)
 
-    local is_mob = proto.is_android()
     local hud_hover = (not is_mob) and (mx >= x and mx <= x + w and my >= y and my <= y + h)
     local ptt_btn_offset_y = 0
     if is_mob and s.mp_voice_ok and s.mp_voice_mode == "ptt" and not has_catchup_bar and not is_alert then
@@ -534,15 +696,21 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
     end
 
     self._last_voice_panel = nil
+    self._last_gold_panel = nil
+    self._last_more_panel = nil
     if self.voice_panel_open and show_voice_btn then
         widgets.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_btn_cx, ptt_btn_offset_y, is_mob, add_btn)
+    elseif self.gold_panel_open and is_indep then
+        widgets.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_cx, ptt_btn_offset_y, add_btn)
+    elseif self.more_panel_open and is_mob then
+        widgets.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_cx, ptt_btn_offset_y, show_marks_btn, show_voice_btn, now_hud, add_btn)
     elseif hud_hover and not has_catchup_bar and not is_alert then
         local tip_y = y + h + 5
         ui.draw_parchment_card(x + 12, tip_y, w - 24, 24, { radius = 6 })
         local net_lbl = s.mp_online and ("公网 #" .. tostring(s.mp_room_code or "----")) or "樱花/局域网"
         local phase_cn = PHASE_LABELS[s.mp_phase] or tostring(s.mp_phase)
         local chat_tip = (s.mp_chat_enabled == false) and "已禁聊(双击恢复)" or "T打字(右禁聊)"
-        ui.text(string.format("%s · %s · √%d · %s · Alt/G信号 · P暂停 · Space英雄 · 转50(右200)",
+        ui.text(string.format("%s · %s · √%d · %s · Alt/G信号 · P暂停 · Space英雄 · 转金(长按/右展开)",
             net_lbl, phase_cn, s.mp_sync_ok or 0, chat_tip),
             x + 16, tip_y + (24 - ui.font_h(font_map.tiny)) * 0.5, T.ink_text, font_map.tiny, w - 32, "center")
     elseif s.mp_voice_ok and (s.mp_voice_p1_talk or s.mp_voice_p2_talk) then
@@ -560,11 +728,19 @@ function overlay:draw()
     local prev_blend = G.getBlendMode()
     local sw = (G.getWidth and G.getWidth()) or 960
     local sh = (G.getHeight and G.getHeight()) or 540
-    local scale = ui.compute_hud_scale(sw, sh)
+    local s = self.state or {}
+    local is_mob = proto.is_android()
+    local req_w = nil
+    if s.mp_active then
+        req_w = compute_battle_bar_width(s.mp_econ == "independent", s.mp_tower_mode == "owned", s.mp_voice_ok == true, is_mob)
+    end
+    local scale = ui.compute_hud_scale(sw, sh, req_w and (req_w + 16) or nil)
+    if req_w and (sw / math.max(0.01, scale)) < (req_w + 16) then
+        scale = math.max(0.45, (sw - 4) / (req_w + 16))
+    end
     self._ui_scale = scale
     local vsw, vsh = sw / scale, sh / scale
     local font_map = ui.make_font_map(scale)
-    local s = self.state or {}
     local raw_mx, raw_my = 0, 0
     if love.mouse and love.mouse.getPosition then raw_mx, raw_my = love.mouse.getPosition() end
     local mx, my = raw_mx / scale, raw_my / scale
@@ -595,7 +771,7 @@ function overlay:draw()
 
     local x, y, w, h
     if s.mp_active then
-        x, y, w, h = draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, add_btn)
+        x, y, w, h = draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_mob, add_btn)
     else
         x, y, w, h = widgets.draw_idle_or_replay_hud(G, T, font_map, s, vsw, add_btn)
     end

@@ -10,7 +10,111 @@ local M = {}
 M._env_watchdog_sec = tonumber(os.getenv("KR_MP_WATCHDOG_SEC"))
 M.WATCHDOG_SEC = M._env_watchdog_sec or 12.0
 M.WATCHDOG_WEAK_SEC = tonumber(os.getenv("KR_MP_WATCHDOG_WEAK_SEC")) or 22.0
+M.STALL_FAST_WD_SEC = 8.0
+M.STALL_FAST_WD_WEAK_SEC = 14.0
+M.STALL_PROBE_SILENCE_SEC = 2.5
+M.STALL_PROBE_INTERVAL_SEC = 1.0
+M.MAX_COALESCE_BYTES = 16 * 1024 -- 16 KB application-level TCP write coalescing cap
 M.MAX_RECV_BUF = 4 * 1024 * 1024 -- 4 MB safety cap against non-newline binary probes
+
+local EMPTY_OPTS = {}
+
+-- O(1) ring-cursor queue helpers compatible with external/test direct table assignment (`conn.send_queue = { ... }`)
+local function sync_queue_bounds(conn, q_key, h_key, t_key)
+    local q = conn[q_key]
+    if not q then return nil, 1, 0 end
+    local h = conn[h_key] or 1
+    local t = conn[t_key] or 0
+    if (t < h or q[h] == nil) and #q > 0 then
+        h = 1
+        t = #q
+        conn[h_key] = 1
+        conn[t_key] = t
+    elseif t >= h and q[h] == nil then
+        h = 1
+        t = 0
+        conn[h_key] = 1
+        conn[t_key] = 0
+    end
+    return q, h, t
+end
+
+local function queue_len(conn, q_key, h_key, t_key)
+    local _, h, t = sync_queue_bounds(conn, q_key, h_key, t_key)
+    if t < h then return 0 end
+    return t - h + 1
+end
+
+local function queue_push(conn, q_key, h_key, t_key, val)
+    local q = conn[q_key]
+    if not q then
+        q = {}
+        conn[q_key] = q
+        conn[h_key] = 1
+        conn[t_key] = 0
+    end
+    local _, h, t = sync_queue_bounds(conn, q_key, h_key, t_key)
+    t = t + 1
+    q[t] = val
+    conn[t_key] = t
+    return t - h + 1
+end
+
+local function queue_pop(conn, q_key, h_key, t_key)
+    local q, h, t = sync_queue_bounds(conn, q_key, h_key, t_key)
+    if not q or t < h then return nil end
+    local v = q[h]
+    q[h] = nil
+    h = h + 1
+    if h > t then
+        conn[h_key] = 1
+        conn[t_key] = 0
+    else
+        conn[h_key] = h
+    end
+    return v
+end
+
+local function queue_peek(conn, q_key, h_key, t_key)
+    local q, h, t = sync_queue_bounds(conn, q_key, h_key, t_key)
+    if not q or t < h then return nil end
+    return q[h]
+end
+
+local function queue_clear(conn, q_key, h_key, t_key)
+    conn[q_key] = {}
+    conn[h_key] = 1
+    conn[t_key] = 0
+end
+
+local function coalesce_from_queue(conn, q_key, h_key, t_key)
+    local first = queue_pop(conn, q_key, h_key, t_key)
+    if not first then return nil end
+    local total = #first
+    if total >= M.MAX_COALESCE_BYTES then
+        return first
+    end
+    local nxt = queue_peek(conn, q_key, h_key, t_key)
+    if not nxt or (total + #nxt) > M.MAX_COALESCE_BYTES then
+        return first
+    end
+    local parts = conn._coalesce_parts
+    if not parts then
+        parts = {}
+        conn._coalesce_parts = parts
+    end
+    local n = 1
+    parts[1] = first
+    while nxt and (total + #nxt) <= M.MAX_COALESCE_BYTES do
+        n = n + 1
+        parts[n] = queue_pop(conn, q_key, h_key, t_key)
+        total = total + #nxt
+        nxt = queue_peek(conn, q_key, h_key, t_key)
+    end
+    local merged = table.concat(parts, "", 1, n)
+    for i = 1, n do parts[i] = nil end
+    return merged
+end
 
 M.DNS_WORKER_CODE = [[
 local channel_name, seq, host = ...
@@ -27,10 +131,58 @@ ch:push({ seq = seq, host = host, ip = ip, err = err })
 function M.reset_io_buffers(conn)
     conn.recv_buf = ""
     conn.send_queue = {}
+    conn.send_head = 1
+    conn.send_tail = 0
     conn.voice_queue = {}
+    conn.voice_head = 1
+    conn.voice_tail = 0
     conn.active_chunk = nil
     conn.send_offset = 1
     conn.malformed_count = 0
+    conn.stall_probe_count = 0
+    conn.srtt_ms = nil
+    conn.rttvar_ms = 0
+    conn.jitter_ms = 0
+    conn.rtt_samples = 0
+end
+
+-- Jacobson/Karels smoothed SRTT & RTTVAR (RFC 6298: alpha=1/8, beta=1/4)
+function M.record_rtt_sample(conn, sample_ms)
+    local r = tonumber(sample_ms)
+    if not r or r ~= r then return end
+    if r < 0 then r = 0 end
+    conn.rtt_ms = math.floor(r + 0.5)
+    local samples = (conn.rtt_samples or 0) + 1
+    conn.rtt_samples = samples
+    if samples == 1 or conn.srtt_ms == nil then
+        conn.srtt_ms = r
+        conn.rttvar_ms = 0
+    else
+        local diff = math.abs(r - conn.srtt_ms)
+        conn.rttvar_ms = conn.rttvar_ms * 0.75 + diff * 0.25
+        conn.srtt_ms = conn.srtt_ms * 0.875 + r * 0.125
+    end
+    conn.jitter_ms = conn.rttvar_ms
+end
+
+function M.get_rtt_stats(conn)
+    if not conn then return 0, 0, 0, 0 end
+    local raw = conn.rtt_ms or 0
+    local samples = conn.rtt_samples or 0
+    if samples > 0 and conn.srtt_ms ~= nil then
+        return conn.srtt_ms, conn.rttvar_ms or 0, raw, samples
+    end
+    return raw, 0, raw, (raw > 0) and 1 or 0
+end
+
+function M.get_send_queue_len(conn)
+    if not conn then return 0 end
+    return queue_len(conn, "send_queue", "send_head", "send_tail")
+end
+
+function M.get_voice_queue_len(conn)
+    if not conn then return 0 end
+    return queue_len(conn, "voice_queue", "voice_head", "voice_tail")
 end
 
 function M.configure_socket(sock)
@@ -59,7 +211,11 @@ function M.get_watchdog_sec(conn)
     if M._env_watchdog_sec then
         return M._env_watchdog_sec
     end
-    if M.is_weak_net(conn) then
+    local weak = M.is_weak_net(conn)
+    if M.is_lockstep_waiting(conn) and (conn.stall_probe_count or 0) >= 2 then
+        return weak and M.STALL_FAST_WD_WEAK_SEC or M.STALL_FAST_WD_SEC
+    end
+    if weak then
         return M.WATCHDOG_WEAK_SEC
     end
     return M.WATCHDOG_SEC
@@ -184,20 +340,26 @@ end
 
 function M.flush_send(conn, sock, on_error)
     if not sock then return end
-    while conn.active_chunk or #conn.send_queue > 0 or #conn.voice_queue > 0 do
+    while true do
         if not conn.active_chunk then
-            if #conn.send_queue > 0 then
-                conn.active_chunk = table.remove(conn.send_queue, 1)
+            local slen = queue_len(conn, "send_queue", "send_head", "send_tail")
+            if slen > 0 then
+                conn.active_chunk = coalesce_from_queue(conn, "send_queue", "send_head", "send_tail")
                 conn.send_offset = 1
-            elseif #conn.voice_queue > 0 then
-                local weak = M.is_weak_net(conn)
-                if M.is_lockstep_waiting(conn) or (weak and ((conn.rtt_ms or 0) >= 320)) then
-                    conn.voice_dropped = (conn.voice_dropped or 0) + #conn.voice_queue
-                    conn.voice_queue = {}
+            else
+                local vlen = queue_len(conn, "voice_queue", "voice_head", "voice_tail")
+                if vlen > 0 then
+                    local weak = M.is_weak_net(conn)
+                    if M.is_lockstep_waiting(conn) or (weak and ((conn.rtt_ms or 0) >= 320)) then
+                        conn.voice_dropped = (conn.voice_dropped or 0) + vlen
+                        queue_clear(conn, "voice_queue", "voice_head", "voice_tail")
+                        break
+                    end
+                    conn.active_chunk = coalesce_from_queue(conn, "voice_queue", "voice_head", "voice_tail")
+                    conn.send_offset = 1
+                else
                     break
                 end
-                conn.active_chunk = table.remove(conn.voice_queue, 1)
-                conn.send_offset = 1
             end
         end
         local sent, err, partial = sock:send(conn.active_chunk, conn.send_offset)
@@ -222,27 +384,29 @@ function M.send(conn, sock, msg, on_error)
     end
     if msg and msg.t == "VOICE" and msg.l ~= -1 then
         -- Anti-HoL QoS: always yield live audio to lockstep TURN/control traffic (l==-1 is reliable legacy chat fallback)
+        local slen = queue_len(conn, "send_queue", "send_head", "send_tail")
+        local vlen = queue_len(conn, "voice_queue", "voice_head", "voice_tail")
         local weak = M.is_weak_net(conn)
         local congested = weak
-            and (#conn.send_queue > 0 or #conn.voice_queue >= 1 or (conn.rtt_ms or 0) >= 320)
-            or (#conn.send_queue > 2 or #conn.voice_queue >= 2)
+            and (slen > 0 or vlen >= 1 or (conn.rtt_ms or 0) >= 320)
+            or (slen > 2 or vlen >= 2)
         if congested or M.is_lockstep_waiting(conn) then
             conn.voice_dropped = (conn.voice_dropped or 0) + 1
             return false
         end
-        conn.voice_queue[#conn.voice_queue + 1] = proto.encode(msg)
+        queue_push(conn, "voice_queue", "voice_head", "voice_tail", proto.encode(msg))
         M.flush_send(conn, sock, on_error)
         return true
     end
-    conn.send_queue[#conn.send_queue + 1] = proto.encode(msg)
+    queue_push(conn, "send_queue", "send_head", "send_tail", proto.encode(msg))
     M.flush_send(conn, sock, on_error)
     return true
 end
 
--- Non-blocking receive + O(N) newline JSON framing + PING/PONG RTT + 12s watchdog.
+-- Non-blocking receive + O(N) newline JSON framing + PING/PONG EMA RTT + 12s/22s (stall-fast 8s/14s) watchdog.
 -- Returns disconnect reason string if the link closed/timed out, else nil.
 function M.pump_connected(conn, get_sock, now, events, opts)
-    opts = opts or {}
+    opts = opts or EMPTY_OPTS
     local chunks = nil
     local closed_reason = nil
     for _ = 1, 64 do
@@ -252,6 +416,7 @@ function M.pump_connected(conn, get_sock, now, events, opts)
         local chunk = data or partial
         if chunk and #chunk > 0 then
             conn.last_recv_ts = now
+            conn.stall_probe_count = 0
             if not chunks then
                 chunks = (#conn.recv_buf > 0) and { conn.recv_buf, chunk } or { chunk }
             else
@@ -296,7 +461,8 @@ function M.pump_connected(conn, get_sock, now, events, opts)
                     if msg.t == "PING" then
                         conn:send({ t = "PONG", ts = msg.ts })
                     elseif msg.t == "PONG" and type(msg.ts) == "number" then
-                        conn.rtt_ms = math.floor((socket.gettime() - msg.ts) * 1000 + 0.5)
+                        local sample = (socket.gettime() - msg.ts) * 1000
+                        M.record_rtt_sample(conn, sample)
                         if conn.boot and conn.boot.diagnostics and conn.boot.diagnostics.record_rtt then
                             conn.boot.diagnostics:record_rtt(conn.rtt_ms)
                         end
@@ -325,16 +491,28 @@ function M.pump_connected(conn, get_sock, now, events, opts)
     end
 
     local sock = get_sock()
-    local wd_sec = M.get_watchdog_sec(conn)
-    if sock and conn.state == "connected" and (conn.last_recv_ts or 0) > 0 and (now - conn.last_recv_ts) >= wd_sec then
-        if opts.on_watchdog then opts.on_watchdog(now - conn.last_recv_ts) end
-        conn.pending_disconnect_reason = nil
-        return "watchdog_timeout"
-    end
+    if sock and conn.state == "connected" then
+        local silence = ((conn.last_recv_ts or 0) > 0) and (now - conn.last_recv_ts) or 0
+        local waiting = M.is_lockstep_waiting(conn)
+        if not waiting then
+            conn.stall_probe_count = 0
+        elseif silence >= M.STALL_PROBE_SILENCE_SEC and (now - (conn.last_ping_ts or 0)) >= M.STALL_PROBE_INTERVAL_SEC then
+            conn.last_ping_ts = now
+            conn.stall_probe_count = (conn.stall_probe_count or 0) + 1
+            conn:send({ t = "PING", ts = now })
+        end
 
-    if sock and conn.state == "connected" and now - (conn.last_ping_ts or 0) >= 1.5 then
-        conn.last_ping_ts = now
-        conn:send({ t = "PING", ts = now })
+        local wd_sec = M.get_watchdog_sec(conn)
+        if conn.state == "connected" and (conn.last_recv_ts or 0) > 0 and silence >= wd_sec then
+            if opts.on_watchdog then opts.on_watchdog(silence) end
+            conn.pending_disconnect_reason = nil
+            return "watchdog_timeout"
+        end
+
+        if conn.state == "connected" and now - (conn.last_ping_ts or 0) >= 1.5 then
+            conn.last_ping_ts = now
+            conn:send({ t = "PING", ts = now })
+        end
     end
     return nil
 end
