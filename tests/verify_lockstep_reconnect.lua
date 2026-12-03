@@ -227,7 +227,7 @@ do
     p1.turns_received[11] = { [2] = { { op = "EX11" } } }
 
     check("cold_req_accept", lr.handle_cold_reconnect_req(p1, { match_id = "match_42" }) == true)
-    check("cold_req_freezes_p1", p1.phase == "WAIT_RECONNECT" and p1.pre_disconnect_phase == "RUNNING" and p1.reconnect_deadline == 190)
+    check("cold_req_freezes_p1", p1.phase == "WAIT_RECONNECT" and p1.pre_disconnect_phase == "RUNNING" and p1.reconnect_deadline == 280 and p1.waiting_for_peer == false)
     local st_msg = p1.sent[1]
     check("cold_state_sorted_turns",
         st_msg and st_msg.t == "RECONNECT_STATE" and st_msg.target_turn == 10

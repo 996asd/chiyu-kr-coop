@@ -594,6 +594,7 @@ function M.handle_cold_reconnect_req(self, msg)
         self.pre_disconnect_phase = self.phase
     end
     self.phase = "WAIT_RECONNECT"
+    self.waiting_for_peer = false
     if game and game.store then game.store.paused = true end
 
     local target_turn = math.max(self.input_delay_turns - 1, self.highest_complete_turn)
@@ -631,7 +632,7 @@ function M.handle_cold_reconnect_req(self, msg)
 
     local my_next_send = math.max(self.input_delay_turns, self.peer_max_sent_turn + 1)
     local now = (love and love.timer and love.timer.getTime()) or os.clock()
-    self.reconnect_deadline = now + 90
+    self.reconnect_deadline = now + 180
     self:log("DIRECT COLD_RECONNECT accepted! target_turn=%d non_empty=%d extra=%d peer_next_send=%d",
         target_turn, #turns, #extra, my_next_send)
     self.transport:send({
@@ -656,6 +657,32 @@ end
 function M.handle_direct_reconnect_done(self, msg)
     if not self.active or self.local_pid ~= 1 then return false end
     if self.transport and self.transport:is_online() then return false end
+    local rtick = tonumber(msg.tick)
+    local rhash = (type(msg.hash) == "string" and msg.hash ~= "") and msg.hash or nil
+    local verify_tag = "unverified"
+    if rtick and rhash then
+        local loc = self.local_hashes and self.local_hashes[rtick]
+        local st = game and game.store
+        if not loc and st and st.tick == rtick and type(st.entities) == "table" then
+            loc = state_hash.compute(st, prng, self.coop)
+            if loc and loc.hash and self.local_hashes then
+                self.local_hashes[rtick] = loc
+            end
+        end
+        if loc and loc.hash then
+            if loc.hash ~= rhash then
+                self.reconnect_deadline = 0
+                self.direct_reconnect = false
+                self.waiting_for_peer = false
+                if st then st.paused = true end
+                self:log("!!! DIRECT RECONNECT HASH MISMATCH AT TICK %d !!! local=%s remote=%s (refusing silent resume)",
+                    rtick, tostring(loc.hash), tostring(rhash))
+                self:on_remote_hash(rtick, rhash)
+                return true
+            end
+            verify_tag = "verified=OK"
+        end
+    end
     local was_paused = (self.pre_disconnect_phase == "PAUSED")
     self.transport:send({
         t = "PEER_RECONNECTED",
@@ -669,8 +696,8 @@ function M.handle_direct_reconnect_done(self, msg)
     self.waiting_for_peer = false
     self.cold_reconnect_count = self.cold_reconnect_count + 1
     if game and game.store then game.store.paused = was_paused end
-    self:log("DIRECT RECONNECT_DONE from P2 at tick=%s hash=%s -> resuming %s!",
-        tostring(msg.tick), tostring(msg.hash), self.phase)
+    self:log("DIRECT RECONNECT_DONE from P2 at tick=%s hash=%s (%s) -> resuming %s!",
+        tostring(msg.tick), tostring(msg.hash), verify_tag, self.phase)
     if self.overlay then
         self.overlay:show_toast("2P 追帧重连成功，恢复实时联机！", 4.0)
     end
@@ -710,6 +737,7 @@ end
 
 function M.on_peer_disconnected(self, reason, can_reconnect, timeout_sec, is_direct, is_online_self_drop)
     if not self.active then return end
+    self.waiting_for_peer = false
     if self.boot and self.boot.diagnostics and self.boot.diagnostics.record_disconnect then
         local mode = (self.transport and self.transport:is_online()) and "online"
             or ((self.boot.lobby and self.boot.lobby.net_tab) or (is_direct and "direct" or "lan"))

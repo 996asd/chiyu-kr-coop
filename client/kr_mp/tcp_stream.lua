@@ -10,6 +10,7 @@ local M = {}
 M._env_watchdog_sec = tonumber(os.getenv("KR_MP_WATCHDOG_SEC"))
 M.WATCHDOG_SEC = M._env_watchdog_sec or 12.0
 M.WATCHDOG_WEAK_SEC = tonumber(os.getenv("KR_MP_WATCHDOG_WEAK_SEC")) or 22.0
+M.WATCHDOG_RECONNECT_SEC = tonumber(os.getenv("KR_MP_WATCHDOG_RECONNECT_SEC")) or 45.0
 M.STALL_FAST_WD_SEC = 8.0
 M.STALL_FAST_WD_WEAK_SEC = 14.0
 M.STALL_PROBE_SILENCE_SEC = 2.5
@@ -191,8 +192,18 @@ function M.configure_socket(sock)
     sock:settimeout(0)
 end
 
+function M.is_lockstep_reconnecting(conn)
+    local ls = conn and conn.boot and conn.boot.lockstep
+    if not (ls and ls.active ~= false) then return false end
+    local ph = ls.phase
+    return ph == "WAIT_RECONNECT" or ph == "LOADING" or ph == "CATCHING_UP" or ls.reconnect_mode == true
+end
+
 function M.is_lockstep_waiting(conn)
-    return conn.boot ~= nil and conn.boot.lockstep ~= nil and conn.boot.lockstep.waiting_for_peer == true
+    local ls = conn and conn.boot and conn.boot.lockstep
+    if not (ls and ls.active ~= false and ls.waiting_for_peer == true) then return false end
+    if M.is_lockstep_reconnecting(conn) then return false end
+    return ls.phase == nil or ls.phase == "RUNNING"
 end
 
 function M.is_weak_net(conn)
@@ -212,6 +223,10 @@ function M.get_watchdog_sec(conn)
         return M._env_watchdog_sec
     end
     local weak = M.is_weak_net(conn)
+    if M.is_lockstep_reconnecting(conn) then
+        local base = weak and M.WATCHDOG_WEAK_SEC or M.WATCHDOG_SEC
+        return math.max(M.WATCHDOG_RECONNECT_SEC, base)
+    end
     if M.is_lockstep_waiting(conn) and (conn.stall_probe_count or 0) >= 2 then
         return weak and M.STALL_FAST_WD_WEAK_SEC or M.STALL_FAST_WD_SEC
     end

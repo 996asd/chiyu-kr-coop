@@ -425,6 +425,116 @@ local s_mod_uh_only = telemetry.build_summary(make_clean_report({
 check(s_mod_uh_only.env_noise == false and s_mod_uh_only.fingerprint == "DESYNC:L59:enemy",
     "UH.lua-only loader edit does not hide real DESYNC behind ENV_NOISE:")
 
+-- 7. Network jitter vs spike/stall differentiation & 600ms max-buffer hint accuracy
+local function to_tag_set(tags)
+    local out = {}
+    for _, t in ipairs(tags or {}) do out[t] = true end
+    return out
+end
+
+-- 7a. Exact group_3_v262_L15.json scenario: p95=178 < buf=600, max=1701, nstall=2(60251ms), disc=10
+local s_spike_600 = telemetry.build_summary(make_clean_report({
+    reason = "manual",
+    runtime_snapshot = { delay_ms = 600, delay_turns = 6, turn_ticks = 6 },
+    network = {
+        mode = "lan",
+        peer_mod_ver = "2.5.13",
+        peer_os = "Windows",
+        rtt_stats = { samples = 190, avg = 133, p50 = 120, p95 = 178, min = 40, max = 1701, jitter_ms = 26 },
+        stalls = {
+            net = { count = 2, total_ms = 60251, max_ms = 30125, over_500ms = 2, over_2000ms = 2 },
+            loc = { count = 3, total_ms = 269, max_ms = 110, over_250ms = 0 },
+        },
+        disconnects = {
+            { code = "DISC_TCP_EOF", t = 100 },
+            { code = "DISC_WATCHDOG_TIMEOUT", t = 200 },
+        },
+    },
+}))
+local ts_spike_600 = to_tag_set(s_spike_600.tags)
+check(ts_spike_600.NET_SPIKE_OR_STALL == true and ts_spike_600.NET_JITTER_EXCEEDS_BUFFER ~= true,
+    "p95(178)<buf(600) with spike+stall tags NET_SPIKE_OR_STALL instead of NET_JITTER_EXCEEDS_BUFFER")
+check(ts_spike_600.NET_GATEWAY_RESET_LOOP == true, "still tags NET_GATEWAY_RESET_LOOP on repeated drops")
+check(type(s_spike_600.player_hint) == "string"
+    and s_spike_600.player_hint:find("超过当前缓冲", 1, true) == nil
+    and s_spike_600.player_hint:find("调高输入缓冲", 1, true) == nil
+    and s_spike_600.player_hint:find("调高缓冲", 1, true) == nil,
+    "600ms spike+stall hint never claims p95 exceeded buffer or advises raising buffer (" .. tostring(s_spike_600.player_hint) .. ")")
+check(s_spike_600.player_hint:find("极限 600ms", 1, true) ~= nil
+    and s_spike_600.player_hint:find("1701ms", 1, true) ~= nil
+    and s_spike_600.player_hint:find("178ms", 1, true) ~= nil,
+    "600ms spike+stall hint explains spike/max tier accurately (" .. tostring(s_spike_600.player_hint) .. ")")
+
+-- 7b. Sustained high P95 even at max 600ms buffer: tags NET_JITTER_EXCEEDS_BUFFER, does NOT advise raising buffer
+local s_p95_600 = telemetry.build_summary(make_clean_report({
+    runtime_snapshot = { delay_ms = 600, delay_turns = 6, turn_ticks = 6 },
+    network = {
+        mode = "online",
+        peer_mod_ver = "2.5.13",
+        peer_os = "Windows",
+        rtt_stats = { samples = 40, avg = 520, p50 = 490, p95 = 720, min = 300, max = 950, jitter_ms = 80 },
+        stalls = { net = { count = 1, total_ms = 400, max_ms = 400, over_500ms = 0 }, loc = { count = 0, max_ms = 0 } },
+    },
+}))
+local ts_p95_600 = to_tag_set(s_p95_600.tags)
+check(ts_p95_600.NET_JITTER_EXCEEDS_BUFFER == true, "p95(720)>buf(600)*1.1 still tags NET_JITTER_EXCEEDS_BUFFER")
+check(s_p95_600.player_hint:find("调高输入缓冲", 1, true) == nil
+    and s_p95_600.player_hint:find("极限 600ms", 1, true) ~= nil,
+    "p95>600ms at max buffer does not advise raising buffer (" .. tostring(s_p95_600.player_hint) .. ")")
+
+-- 7c. Sustained high P95 at 100ms buffer: DOES advise raising buffer tier
+local s_p95_100 = telemetry.build_summary(make_clean_report({
+    runtime_snapshot = { delay_ms = 100, delay_turns = 2, turn_ticks = 3 },
+    network = {
+        mode = "lan",
+        peer_mod_ver = "2.5.13",
+        peer_os = "Windows",
+        rtt_stats = { samples = 20, avg = 140, p50 = 135, p95 = 180, min = 90, max = 210, jitter_ms = 18 },
+        stalls = { net = { count = 0, total_ms = 0, max_ms = 0, over_500ms = 0 }, loc = { count = 0, max_ms = 0 } },
+    },
+}))
+check(to_tag_set(s_p95_100.tags).NET_JITTER_EXCEEDS_BUFFER == true
+    and s_p95_100.player_hint:find("建议调高输入缓冲档位", 1, true) ~= nil,
+    "p95>100ms at 100ms buffer advises raising input buffer (" .. tostring(s_p95_100.player_hint) .. ")")
+
+-- 7d. Disconnect loop alone at 600ms buffer: never advises raising buffer
+local s_disc_600 = telemetry.build_summary(make_clean_report({
+    runtime_snapshot = { delay_ms = 600, delay_turns = 6, turn_ticks = 6 },
+    network = {
+        mode = "lan",
+        peer_mod_ver = "2.5.13",
+        peer_os = "Windows",
+        rtt_stats = { samples = 30, avg = 80, p50 = 75, p95 = 110, min = 40, max = 200, jitter_ms = 12 },
+        stalls = { net = { count = 0, total_ms = 0, max_ms = 0, over_500ms = 0 }, loc = { count = 0, max_ms = 0 } },
+        disconnects = {
+            { code = "DISC_WATCHDOG_TIMEOUT", t = 100 },
+            { code = "DISC_TCP_EOF", t = 200 },
+        },
+    },
+}))
+check(to_tag_set(s_disc_600.tags).NET_GATEWAY_RESET_LOOP == true
+    and s_disc_600.player_hint:find("调高缓冲", 1, true) == nil
+    and s_disc_600.player_hint:find("极限 600ms", 1, true) ~= nil,
+    "disconnect loop at 600ms buffer does not advise raising buffer (" .. tostring(s_disc_600.player_hint) .. ")")
+
+-- 7e. get_live_player_hint at 600ms with p95<600 + heavy stalls
+local st_live = telemetry.new_state()
+for _ = 1, 10 do telemetry.record_rtt(st_live, 150) end
+telemetry.record_rtt(st_live, 1700)
+telemetry.begin_net_stall(st_live, 1.0, 100)
+telemetry.end_net_stall(st_live, 2.5, 100)
+telemetry.begin_net_stall(st_live, 5.0, 200)
+telemetry.end_net_stall(st_live, 7.2, 200)
+local live_600 = telemetry.get_live_player_hint(st_live, {
+    lobby = { peer_mod_ver = proto.MOD_VERSION },
+    lockstep = { input_delay_turns = 6, turn_ticks = 6 },
+}, { status = "clean" })
+check(type(live_600) == "string"
+    and live_600:find("超出当前缓冲", 1, true) == nil
+    and live_600:find("调高输入缓冲", 1, true) == nil
+    and live_600:find("极限 600ms", 1, true) ~= nil,
+    "get_live_player_hint respects p95<buf and 600ms max buffer (" .. tostring(live_600) .. ")")
+
 os.execute('powershell -NoProfile -Command "if (Test-Path \'' .. tmp_root .. '\') { Remove-Item -Recurse -Force \'' .. tmp_root .. '\' }"')
 print(string.format("VERIFY_DIAGNOSTICS_V2: PASS=%d FAIL=%d", pass, fail))
 if fail > 0 then error("suite failed: " .. tostring(fail) .. " failures") end

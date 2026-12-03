@@ -74,7 +74,9 @@ function net_lan.new(boot)
                 self._got_probe_msg = true
                 return
             end
-            self.ever_received_app_msg = true
+            if self.peer and self.state == "connected" then
+                self.ever_received_app_msg = true
+            end
         end,
         on_malformed = function(derr, count)
             self:log("Malformed msg: %s", tostring(derr))
@@ -349,7 +351,9 @@ function net_lan:handle_peer_disconnect(reason)
     end
     tcp_stream.reset_io_buffers(self)
     self.last_recv_ts = 0
+    self.connected_at_ts = 0
     self.peer_ip = nil
+    self.ever_received_app_msg = false
     self._peer_connected_emitted = false
     self._got_probe_msg = false
     self.state = (self.role == "host" and self.server) and "listening" or "closed"
@@ -448,13 +452,13 @@ local function reply_and_close_probe(sock, port, ready, busy)
     pcall(sock.close, sock)
 end
 
-function net_lan:_install_accepted_peer(client, now, pre_buf)
+function net_lan:_install_accepted_peer(client, now, pre_buf, fallback_ip)
     if self.accept_enabled == false then
         pcall(client.close, client)
         return false
     end
     tcp_stream.configure_socket(client)
-    local cip = select(1, client:getpeername()) or "?"
+    local cip = select(1, client:getpeername()) or fallback_ip or "?"
     self.peer = client
     self.peer_ip = cip
     self.state = "connected"
@@ -479,7 +483,7 @@ function net_lan:_poll_host_accept(now)
             local sp = self._side_probes[i]
             if sp and sp.is_waiter then
                 table.remove(self._side_probes, i)
-                return self:_install_accepted_peer(sp.sock, now, sp.buf)
+                return self:_install_accepted_peer(sp.sock, now, sp.buf, sp.peer_ip)
             end
         end
     end
@@ -524,7 +528,7 @@ function net_lan:_poll_side_probes(now)
             local c = self.server:accept()
             if not c then break end
             tcp_stream.configure_socket(c)
-            list[#list + 1] = { sock = c, buf = "", accepted_at = now, is_waiter = false }
+            list[#list + 1] = { sock = c, buf = "", accepted_at = now, is_waiter = false, peer_ip = select(1, c:getpeername()) }
         end
     end
     local has_waiter = false
@@ -639,7 +643,8 @@ function net_lan:poll()
             self:_finish_host_probe(events)
             -- Serve next queued connection (e.g. concurrent 4-line probe or real 2P guest) in this same poll
         else
-            if self.role == "host" and self.ever_received_app_msg and not self._peer_connected_emitted then
+            if not disc and self.peer and self.state == "connected"
+                and self.role == "host" and self.ever_received_app_msg and not self._peer_connected_emitted then
                 self._peer_connected_emitted = true
                 local cip = self.peer_ip or "?"
                 self:log("Guest connected from %s", tostring(cip))

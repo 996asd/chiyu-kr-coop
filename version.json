@@ -1,10 +1,10 @@
 {
-  "version": "2.6.2",
+  "version": "2.6.3",
   "server_version": "2.6.0",
   "protocol": 3,
   "fl_version": "8.2.0",
-  "released_at": "2026-12-02",
-  "notes": "v2.6.2 客户端热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：彻底修复 Windows 未开聊天按键盘左上角弹出原生输入法白框问题（#R-QEKW）——1) 绕开 SDL 2.28.5 双窗口/失焦场景下输入法上下文锁死缺陷，在非输入态彻底抑制原生 IMM32 候选白框弹出；2) 统一战桌弹窗关闭、开局切换与队聊收起时的输入焦点清理，保持中文正常打字与安卓端完整兼容。",
+  "released_at": "2026-12-03",
+  "notes": "v2.6.3 客户端热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：基于社区真实报错批量根治 6 项联机 DESYNC 与冷重连问题——1) 修复九尾狐地底追踪粒子（fx_hero_nine_tailed_fox_ground_trail）误走视觉随机导致无 RNG 偏差却友军差 1 HP 的 DESYNC；2) 修复多局/冷重连 E:load() 共享脚本表残留导致的友军回血分叉；3) 修复直连冷重连加载期被 14s 看门狗误踢死循环、追帧期局部点击隔离及 RECONNECT_DONE 落地哈希校验；4) 补齐全套索敌距离/权重 e.id 平局决胜；5) 修复断线清理误打 Guest connected from ? 干扰日志，以及 600ms 极限缓冲模式遥测误判提示。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "874C05A560AA2B80E595AEB00C7A1A99EF6002B59D80D5C2483E624A62AB1DD8",

@@ -493,5 +493,103 @@ do
         "expected watchdog_timeout at 8.1s")
 end
 
+-- === 8. Regression: Host disconnect (closed / watchdog_timeout / msg+EOF) MUST NEVER log "Guest connected from ?" ===
+do
+    local logs = {}
+    local boot = { log = function(_, fmt, ...) logs[#logs + 1] = string.format(fmt, ...) end }
+    local host = net_lan.new(boot)
+    local ok_h = host:start_host(17777, { name = "DisconnectNoGhostConnect" })
+    check("d8_host_started", ok_h == true, "start_host failed")
+
+    local function count_logs(substr)
+        local n = 0
+        for i = 1, #logs do
+            if logs[i]:find(substr, 1, true) then n = n + 1 end
+        end
+        return n
+    end
+
+    local function count_ev(evs, ev_type)
+        local n = 0
+        for i = 1, #evs do
+            if evs[i].type == ev_type then n = n + 1 end
+        end
+        return n
+    end
+
+    -- 8a. Connected guest -> clean EOF ("closed"): zero bogus peer_connected or "Guest connected from ?"
+    local g1 = make_mock_client_sock({
+        proto.encode({ t = "HELLO", proto = proto.PROTOCOL_VER, name = "P2_EOF" }),
+    }, "192.168.1.22", false)
+    pending_accepts[#pending_accepts + 1] = g1
+    local evs_c1 = host:poll()
+    check("d8a_guest1_connected_once",
+        count_ev(evs_c1, "peer_connected") == 1 and evs_c1[1].ip == "192.168.1.22"
+        and count_logs("Guest connected from 192.168.1.22") == 1,
+        "conn_ev=" .. tostring(count_ev(evs_c1, "peer_connected")))
+
+    g1:close()
+    local evs_d1 = host:poll()
+    check("d8a_eof_no_ghost_peer_connected_event",
+        count_ev(evs_d1, "peer_connected") == 0 and count_ev(evs_d1, "peer_disconnected") == 1
+        and evs_d1[1].reason == "closed",
+        string.format("conn=%d disc=%d", count_ev(evs_d1, "peer_connected"), count_ev(evs_d1, "peer_disconnected")))
+    check("d8a_eof_no_ghost_log_and_flags_reset",
+        count_logs("Guest connected from ?") == 0
+        and host.ever_received_app_msg == false and host._peer_connected_emitted == false,
+        "ghost_logs=" .. tostring(count_logs("Guest connected from ?"))
+        .. " ever=" .. tostring(host.ever_received_app_msg))
+
+    -- 8b. Connected guest -> dead-link watchdog timeout: zero bogus peer_connected or "Guest connected from ?"
+    local g2 = make_mock_client_sock({
+        proto.encode({ t = "HELLO", proto = proto.PROTOCOL_VER, name = "P2_WD" }),
+    }, "192.168.1.33", false)
+    pending_accepts[#pending_accepts + 1] = g2
+    local evs_c2 = host:poll()
+    check("d8b_guest2_connected_once",
+        count_ev(evs_c2, "peer_connected") == 1 and count_logs("Guest connected from 192.168.1.33") == 1,
+        "conn_ev=" .. tostring(count_ev(evs_c2, "peer_connected")))
+
+    -- Advance clock cleanly in small steps (<1.5s) so stall guard does not stretch watchdog
+    for _ = 1, 13 do
+        fake_now = fake_now + 1.0
+        local evs_step = host:poll()
+        if count_ev(evs_step, "peer_disconnected") > 0 then
+            check("d8b_watchdog_no_ghost_peer_connected",
+                count_ev(evs_step, "peer_connected") == 0 and evs_step[1].reason == "watchdog_timeout",
+                string.format("conn=%d reason=%s", count_ev(evs_step, "peer_connected"), tostring(evs_step[1].reason)))
+            break
+        end
+    end
+    check("d8b_watchdog_no_ghost_log_and_flags_reset",
+        host.peer == nil and count_logs("Guest connected from ?") == 0
+        and host.ever_received_app_msg == false and host._peer_connected_emitted == false,
+        "peer=" .. tostring(host.peer) .. " ghost_logs=" .. tostring(count_logs("Guest connected from ?")))
+
+    -- 8c. Connected guest sends final TURN + closes in the SAME poll(): delivers msg + peer_disconnected, NO ghost connect
+    local g3_chunks = { proto.encode({ t = "HELLO", proto = proto.PROTOCOL_VER, name = "P2_FIN" }) }
+    local g3 = make_mock_client_sock(g3_chunks, "192.168.1.44", false)
+    pending_accepts[#pending_accepts + 1] = g3
+    local evs_c3 = host:poll()
+    check("d8c_guest3_connected_once", count_ev(evs_c3, "peer_connected") == 1, "conn")
+
+    g3_chunks[#g3_chunks + 1] = proto.encode({ t = "TURN", turn = 77 })
+    g3_chunks[#g3_chunks + 1] = "__EOF__"
+    local evs_d3 = host:poll()
+    check("d8c_msg_and_eof_same_poll_no_ghost_connect",
+        count_ev(evs_d3, "peer_connected") == 0
+        and count_ev(evs_d3, "msg") == 1
+        and count_ev(evs_d3, "peer_disconnected") == 1
+        and count_logs("Guest connected from ?") == 0
+        and host.ever_received_app_msg == false
+        and host._peer_connected_emitted == false,
+        string.format("conn=%d msg=%d disc=%d ghost=%d ever=%s",
+            count_ev(evs_d3, "peer_connected"), count_ev(evs_d3, "msg"),
+            count_ev(evs_d3, "peer_disconnected"), count_logs("Guest connected from ?"),
+            tostring(host.ever_received_app_msg)))
+
+    host:close()
+end
+
 print(string.format("VERIFY_TCP_STREAM_HARDENING: PASS=%d FAIL=%d", PASS, FAIL))
 assert(FAIL == 0, "tcp_stream hardening tests failed: " .. tostring(FAIL))

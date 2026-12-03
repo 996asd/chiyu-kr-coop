@@ -123,18 +123,20 @@ function Show-ReportSummaryFallback([object]$doc, [string]$savedPath) {
 
 function Render-ReportListWithPython([string]$pyExe, [string]$rawListJson, [string]$url) {
     $tmpList = Join-Path $FetchedDir "_last_list.json"
+    $tmpPy = Join-Path $FetchedDir ("_render_list_{0}.py" -f $PID)
+    $tmpOut = Join-Path $FetchedDir ("_render_list_{0}.txt" -f $PID)
     [System.IO.File]::WriteAllText($tmpList, $rawListJson, (New-Object System.Text.UTF8Encoding($false)))
-    $pyCode = @"
+    $pyCode = @'
 import json, sys
-if hasattr(sys.stdout, 'reconfigure'):
-    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-data = json.load(open(sys.argv[1], encoding='utf-8'))
+with open(sys.argv[1], encoding='utf-8') as f:
+    data = json.load(f)
 url = sys.argv[2]
+out_path = sys.argv[3]
 reports = data.get('reports') or []
 count = data.get('count', len(reports))
-print(f'=== 云端报错工单列表 ({url} · 共 {count} 份) ===')
+lines = [f'=== 云端报错工单列表 ({url} · 共 {count} 份) ===']
 if not reports:
-    print('  (暂无报错工单)')
+    lines.append('  (暂无报错工单)')
 else:
     for r in reports:
         if not isinstance(r, dict):
@@ -151,7 +153,8 @@ else:
         if not flags:
             flags.append(str(r.get('reason') or '?'))
         lvl_idx = int(r.get('level_idx') or 0)
-        lvl_str = f"L{lvl_idx} {r.get('level_name') or ''}".strip() if lvl_idx > 0 else '大厅'
+        lvl_name = r.get('level_name') or ''
+        lvl_str = f'L{lvl_idx} {lvl_name}'.strip() if lvl_idx > 0 else '大厅'
         ver = r.get('ver') or r.get('mod_ver') or '?'
         arch = r.get('arch') or r.get('os') or ''
         arch_str = f'/{arch}' if arch else ''
@@ -160,16 +163,37 @@ else:
         note = (r.get('note') or '').strip()
         note_str = f' | 备注: {note}' if note else ''
         kb = float(r.get('bytes') or 0) / 1024.0
-        print(f"  #{r.get('code','?')}  [{','.join(flags)}]{fp_str}  v{ver}{arch_str}  {lvl_str}  ({kb:.1f} KB)  {r.get('received_at','')}{note_str}")
-"@
-    & $pyExe -c $pyCode $tmpList $url
-    return ($LASTEXITCODE -eq 0)
+        code = r.get('code', '?')
+        received_at = r.get('received_at', '')
+        flags_str = ','.join(flags)
+        lines.append(f'  #{code}  [{flags_str}]{fp_str}  v{ver}{arch_str}  {lvl_str}  ({kb:.1f} KB)  {received_at}{note_str}')
+with open(out_path, 'w', encoding='utf-8', newline='\n') as out_f:
+    out_f.write('\n'.join(lines) + '\n')
+'@
+    [System.IO.File]::WriteAllText($tmpPy, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        & $pyExe $tmpPy $tmpList $url $tmpOut
+        $ok = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $tmpOut)
+        if ($ok) {
+            $rendered = [System.IO.File]::ReadAllLines($tmpOut, [System.Text.Encoding]::UTF8)
+            for ($i = 0; $i -lt $rendered.Length; $i++) {
+                $color = if ($i -eq 0) { "Cyan" } elseif ($rendered[$i] -match '暂无报错工单') { "Gray" } else { "White" }
+                Write-Host $rendered[$i] -ForegroundColor $color
+            }
+        }
+        return $ok
+    } finally {
+        Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Extract-ReportReplayMetaWithPython([string]$pyExe, [string]$jsonPath) {
-    $pyCode = @"
+    $tmpPy = Join-Path $FetchedDir ("_extract_meta_{0}.py" -f $PID)
+    $pyCode = @'
 import json, sys
-doc = json.load(open(sys.argv[1], encoding='utf-8', errors='replace'))
+with open(sys.argv[1], encoding='utf-8', errors='replace') as f:
+    doc = json.load(f)
 bb = doc.get('blackbox') or {}
 cfg = bb.get('cfg') or {}
 print(json.dumps({
@@ -178,12 +202,17 @@ print(json.dumps({
     'truncated_tail': bool(bb.get('truncated_tail')),
     'omitted_reason': str(bb.get('omitted_reason') or ''),
 }))
-"@
-    $out = & $pyExe -c $pyCode $jsonPath 2>$null
-    if ($LASTEXITCODE -eq 0 -and $out) {
-        return ($out | ConvertFrom-Json)
+'@
+    [System.IO.File]::WriteAllText($tmpPy, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        $out = & $pyExe $tmpPy $jsonPath 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            return ($out | ConvertFrom-Json)
+        }
+        return $null
+    } finally {
+        Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
     }
-    return $null
 }
 
 $pyExe = Find-PythonExe

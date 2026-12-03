@@ -618,6 +618,66 @@ local function find_first_desync_sub(d)
     return diffs[1], diffs
 end
 
+local MAX_BUFFER_MS = 600
+
+local function diagnose_net_jitter(rtt, nst, delay_ms)
+    rtt = rtt or {}
+    nst = nst or {}
+    local samples = tonumber(rtt.samples) or 0
+    local p95 = tonumber(rtt.p95) or 0
+    local max_rtt = tonumber(rtt.max) or 0
+    local over_500ms = tonumber(nst.over_500ms) or 0
+    local stall_max_ms = tonumber(nst.max_ms) or 0
+    local buf_ms = math.floor((tonumber(delay_ms) or 100) + 0.5)
+    local is_max_buf = (buf_ms >= MAX_BUFFER_MS)
+
+    local p95_exceeds = (samples >= 5 and p95 > delay_ms * 1.1)
+    local max_spike = (samples >= 5 and max_rtt > delay_ms * 1.8)
+    local heavy_stall = (over_500ms >= 2)
+    if not p95_exceeds and not max_spike and not heavy_stall then
+        return nil, nil
+    end
+
+    if p95_exceeds then
+        if is_max_buf then
+            return "NET_JITTER_EXCEEDS_BUFFER", string.format(
+                "网络延迟持续超过当前缓冲（P95 延迟 %dms / 当前缓冲 %dms），当前已处极限 %dms 缓冲档，建议切换更稳定节点、改用有线/手机热点或排查网关/代理拥堵！",
+                p95, buf_ms, buf_ms)
+        end
+        return "NET_JITTER_EXCEEDS_BUFFER", string.format(
+            "网络延迟持续超过当前缓冲（P95 延迟 %dms / 当前缓冲 %dms），建议调高输入缓冲档位！",
+            p95, buf_ms)
+    end
+
+    local detail
+    if max_spike and heavy_stall then
+        local stall_part = (stall_max_ms > 0)
+            and string.format("长等待卡顿 %d 次（最长 %dms）", over_500ms, stall_max_ms)
+            or string.format("长等待卡顿 %d 次", over_500ms)
+        detail = string.format("峰值延迟 %dms、%s；常规 P95 仅 %dms / 当前缓冲 %dms",
+            max_rtt, stall_part, p95, buf_ms)
+    elseif max_spike then
+        detail = string.format("峰值延迟飙升至 %dms；常规 P95 仅 %dms / 当前缓冲 %dms",
+            max_rtt, p95, buf_ms)
+    else
+        local p95_part = (samples > 0)
+            and string.format("；常规 P95 仅 %dms / 当前缓冲 %dms", p95, buf_ms)
+            or string.format("；当前缓冲 %dms", buf_ms)
+        if stall_max_ms > 0 then
+            detail = string.format("%d 次 >=500ms 卡顿（最长 %dms）%s", over_500ms, stall_max_ms, p95_part)
+        else
+            detail = string.format("%d 次 >=500ms 卡顿%s", over_500ms, p95_part)
+        end
+    end
+
+    local prefix = (max_spike and heavy_stall) and "检测到偶发延迟尖峰与网络等待卡顿"
+        or (max_spike and "检测到偶发网络延迟尖峰" or "检测到多次长时间网络等待卡顿")
+    local advice = is_max_buf
+        and string.format("，当前已处极限 %dms 缓冲档，建议切换更稳定节点、改用有线/手机热点或排查网关/代理断流！", buf_ms)
+        or "，建议切换更稳定节点或适当调高输入缓冲档位。"
+    return "NET_SPIKE_OR_STALL", string.format("%s（%s）%s", prefix, detail, advice)
+end
+
 function M.build_summary(report)
     local env = report.env or {}
     local integ = report.integrity or {}
@@ -691,15 +751,14 @@ function M.build_summary(report)
     local nst = stalls.net or {}
     local lst = stalls.loc or {}
     local delay_ms = tonumber(rs.delay_ms) or ((tonumber(net.delay_turns) or 2) * (tonumber(rs.turn_ticks) or proto.TURN_TICKS) * (1000 / 60))
-    if (tonumber(rtt.samples) or 0) >= 5 and (
-        (tonumber(rtt.p95) or 0) > delay_ms * 1.1
-        or (tonumber(rtt.max) or 0) > delay_ms * 1.8
-        or (tonumber(nst.over_500ms) or 0) >= 2
-    ) then
-        add_tag("NET_JITTER_EXCEEDS_BUFFER")
+    if delay_ms <= 0 then delay_ms = 100 end
+    local buf_ms = math.floor(delay_ms + 0.5)
+    local is_max_buf = (buf_ms >= MAX_BUFFER_MS)
+    local net_tag, net_hint = diagnose_net_jitter(rtt, nst, delay_ms)
+    if net_tag then
+        add_tag(net_tag)
         if severity == "info" then severity = "warn" end
-        hints[#hints + 1] = string.format("网络抖动超过当前缓冲（P95 延迟 %dms / 当前缓冲 %dms），建议调高输入缓冲档位！",
-            tonumber(rtt.p95) or 0, math.floor(delay_ms + 0.5))
+        if net_hint then hints[#hints + 1] = net_hint end
     end
 
     local discs = net.disconnects or {}
@@ -714,7 +773,13 @@ function M.build_summary(report)
     if drop_cnt >= 2 then
         add_tag("NET_GATEWAY_RESET_LOOP")
         if severity == "info" then severity = "warn" end
-        hints[#hints + 1] = "检测到多次网络断线/超时（常见于校园网晚高峰或节点波动），建议调高缓冲或更换节点/热点。"
+        if is_max_buf then
+            hints[#hints + 1] = string.format(
+                "检测到多次网络断线/超时（常见于校园网晚高峰或节点波动），当前已处极限 %dms 缓冲档，建议切换更稳定节点、改用有线/手机热点或排查网关/代理断流。",
+                buf_ms)
+        else
+            hints[#hints + 1] = "检测到多次网络断线/超时（常见于校园网晚高峰或节点波动），建议调高缓冲或更换节点/热点。"
+        end
     elseif drop_cnt == 1 and last_disc_code == "DISC_WATCHDOG_TIMEOUT" then
         add_tag("NET_WATCHDOG_TIMEOUT")
         if severity == "info" then severity = "warn" end
@@ -798,14 +863,22 @@ function M.get_live_player_hint(st, boot, integ)
     local r = M.export_rtt_stats(st)
     local ls = boot and boot.lockstep
     local delay_ms = (ls and (ls.input_delay_turns or 2) * (ls.turn_ticks or proto.TURN_TICKS) * (1000 / 60)) or 100
-    if r and r.samples >= 5 and (r.p95 > delay_ms * 1.1 or (st.net_stalls and st.net_stalls.over_500ms >= 2)) then
-        return string.format("自检提示：P95 延迟 %dms 超出当前缓冲 %dms，建议调高输入缓冲档位。", r.p95, math.floor(delay_ms + 0.5))
+    if delay_ms <= 0 then delay_ms = 100 end
+    local buf_ms = math.floor(delay_ms + 0.5)
+    local _, net_hint = diagnose_net_jitter(r, st.net_stalls, delay_ms)
+    if net_hint then
+        return "自检提示：" .. net_hint
     end
     if st.local_stalls and (st.local_stalls.count >= 3 or st.local_stalls.max_ms >= 350) then
         return string.format("自检提示：本机画面曾多次卡顿（最长 %dms），可先关闭后台高占用软件。", st.local_stalls.max_ms)
     end
     local discs = st.disconnects and st.disconnects.count or 0
     if discs >= 2 then
+        if buf_ms >= MAX_BUFFER_MS then
+            return string.format(
+                "自检提示：近期断线较频繁（常见于校园网晚高峰），当前已处极限 %dms 缓冲档，建议切换更稳定节点、改用有线/手机热点或排查网关/代理断流。",
+                buf_ms)
+        end
         return "自检提示：近期断线较频繁（常见于校园网晚高峰），可尝试提高缓冲或切换手机热点。"
     end
     return nil

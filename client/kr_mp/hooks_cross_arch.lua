@@ -313,6 +313,123 @@ local function install_utils_xarch_guards(hooks, U, P_fallback)
             end
         end)
     end
+
+    -- Canonical e.id tie-breakers on remaining unstable table.sort targeting helpers across all 8 FL utils* modules.
+    if type(U.find_nearest_enemy) == "function" then
+        hooks.wrap_once(U, "find_nearest_enemy", "det_xarch_fne", function(orig_fne)
+            return function(entities, origin, min_range, max_range, flags, bans, filter_func)
+                local first, targets = orig_fne(entities, origin, min_range, max_range, flags, bans, filter_func)
+                if hooks:is_sync_active() and type(targets) == "table" and #targets > 1
+                    and type(origin) == "table" and origin.x and origin.y then
+                    local ox, oy = origin.x, origin.y
+                    stable_sort(targets, function(e1, e2)
+                        local p1, p2 = e1 and e1.pos, e2 and e2.pos
+                        local d1 = p1 and ((p1.x - ox) * (p1.x - ox) + (p1.y - oy) * (p1.y - oy)) or math.huge
+                        local d2 = p2 and ((p2.x - ox) * (p2.x - ox) + (p2.y - oy) * (p2.y - oy)) or math.huge
+                        if d1 ~= d2 then return d1 < d2 end
+                        return (e1 and e1.id or 0) < (e2 and e2.id or 0)
+                    end)
+                    first = targets[1]
+                end
+                return first, targets
+            end
+        end)
+    end
+
+    if type(U.find_nearest_soldier) == "function" then
+        hooks.wrap_once(U, "find_nearest_soldier", "det_xarch_fns", function(orig_fns)
+            return function(entities, origin, min_range, max_range, flags, bans, filter_func)
+                if not hooks:is_sync_active() or type(U.find_soldiers_in_range) ~= "function"
+                    or type(origin) ~= "table" or not origin.x or not origin.y then
+                    return orig_fns(entities, origin, min_range, max_range, flags, bans, filter_func)
+                end
+                local soldiers = U.find_soldiers_in_range(entities, origin, min_range, max_range, flags, bans, filter_func)
+                if not soldiers or #soldiers == 0 then return nil end
+                if #soldiers > 1 then
+                    local ox, oy = origin.x, origin.y
+                    stable_sort(soldiers, function(e1, e2)
+                        local p1, p2 = e1 and e1.pos, e2 and e2.pos
+                        local d1 = p1 and ((p1.x - ox) * (p1.x - ox) + (p1.y - oy) * (p1.y - oy)) or math.huge
+                        local d2 = p2 and ((p2.x - ox) * (p2.x - ox) + (p2.y - oy) * (p2.y - oy)) or math.huge
+                        if d1 ~= d2 then return d1 < d2 end
+                        return (e1 and e1.id or 0) < (e2 and e2.id or 0)
+                    end)
+                end
+                return soldiers[1]
+            end
+        end)
+    end
+
+    if type(U.find_enemies_in_paths) == "function" then
+        hooks.wrap_once(U, "find_enemies_in_paths", "det_xarch_feip", function(orig_feip)
+            return function(entities, origin, min_node_range, max_node_range, max_path_dist, flags, bans, only_upstream, filter_func)
+                local result = orig_feip(entities, origin, min_node_range, max_node_range, max_path_dist, flags, bans, only_upstream, filter_func)
+                if hooks:is_sync_active() and type(result) == "table" and #result > 1 then
+                    local P = P_fallback or package.loaded["path_db"]
+                    if P and P.nodes_to_goal then
+                        stable_sort(result, function(a, b)
+                            local p1 = a and a.enemy and a.enemy.nav_path
+                            local p2 = b and b.enemy and b.enemy.nav_path
+                            local n1 = p1 and P:nodes_to_goal(p1.pi, p1.spi, p1.ni) or math.huge
+                            local n2 = p2 and P:nodes_to_goal(p2.pi, p2.spi, p2.ni) or math.huge
+                            if n1 ~= n2 then return n1 < n2 end
+                            local id1 = (a and a.enemy and a.enemy.id) or 0
+                            local id2 = (b and b.enemy and b.enemy.id) or 0
+                            if id1 ~= id2 then return id1 < id2 end
+                            local o1, o2 = a and a.origin, b and b.origin
+                            if o1 and o2 then
+                                if (o1[1] or 0) ~= (o2[1] or 0) then return (o1[1] or 0) < (o2[1] or 0) end
+                                if (o1[2] or 0) ~= (o2[2] or 0) then return (o1[2] or 0) < (o2[2] or 0) end
+                                return (o1[3] or 0) < (o2[3] or 0)
+                            end
+                            return false
+                        end)
+                    end
+                end
+                return result
+            end
+        end)
+    end
+
+    if type(U.find_entity_most_surrounded) == "function" then
+        hooks.wrap_once(U, "find_entity_most_surrounded", "det_xarch_fems", function(orig_fems)
+            return function(entities)
+                if not hooks:is_sync_active() or type(entities) ~= "table" then
+                    return orig_fems(entities)
+                end
+                local n = #entities
+                if n <= 1 then
+                    return entities[1], (n == 1) and { entities[1] } or {}
+                end
+                local scored = {}
+                for i = 1, n do
+                    local e1 = entities[i]
+                    local dist_sum = 0
+                    if e1 and e1.health and not e1.health.dead and e1.pos then
+                        local x1, y1 = e1.pos.x, e1.pos.y
+                        for j = 1, n do
+                            local e2 = entities[j]
+                            if e2 and e1.id ~= e2.id and e2.health and not e2.health.dead and e2.pos then
+                                local dx = e2.pos.x - x1
+                                local dy = e2.pos.y - y1
+                                dist_sum = dist_sum + math_sqrt(dx * dx + dy * dy)
+                            end
+                        end
+                    end
+                    scored[i] = { entity = e1, distance = dist_sum }
+                end
+                stable_sort(scored, function(a, b)
+                    if a.distance ~= b.distance then return a.distance < b.distance end
+                    return (a.entity and a.entity.id or 0) < (b.entity and b.entity.id or 0)
+                end)
+                local out = {}
+                for i = 1, n do
+                    out[i] = scored[i].entity
+                end
+                return out[1], out
+            end
+        end)
+    end
 end
 
 local function install_utils_lh_xarch_guards(hooks, ULH, P_fallback)
@@ -402,6 +519,10 @@ function M.install(hooks)
     end
 
     local ULH = package.loaded["utils_lh"]
+    if type(ULH) ~= "table" then
+        local ok_lh, loaded_lh = pcall(require, "utils_lh")
+        if ok_lh and type(loaded_lh) == "table" then ULH = loaded_lh end
+    end
     if type(ULH) == "table" then
         seen_utils_lh[ULH] = true
     end

@@ -284,6 +284,32 @@ local function install_local_ui_isolation(hooks, game_gui)
     hooks.wrap_local_ui(TowerTooltip, "show")
     hooks.wrap_local_ui(TowerMenuTooltip, "show")
     hooks.wrap_local_ui(TowerMenu, "show")
+
+    -- Isolate game_gui:update & pointer events during active sync / catch-up so hover/drag/power-check helpers
+    -- (e.g. selected_power_can_fire creating temp entities or UI math.random) never pollute E.last_id or sim PRNG,
+    -- and ignore stray battlefield clicks/drags while P2 is fast-forwarding in CATCHING_UP.
+    for _, mname in ipairs({ "update", "mousemoved", "mousepressed", "mousereleased" }) do
+        if type(game_gui[mname]) == "function" then
+            local block_during_catchup = (mname == "mousepressed" or mname == "mousereleased")
+            hooks.wrap_once(game_gui, mname, "sync_gui_iso", function(orig_fn)
+                return function(self_gui, ...)
+                    if not hooks:is_sync_active() then
+                        return orig_fn(self_gui, ...)
+                    end
+                    if block_during_catchup and hooks.lockstep and hooks.lockstep:is_catching_up() then
+                        return
+                    end
+                    hooks.local_entity_depth = hooks.local_entity_depth + 1
+                    prng:enter_visual()
+                    local ok_u, r1, r2, r3 = pcall(orig_fn, self_gui, ...)
+                    prng:exit_visual()
+                    hooks.local_entity_depth = hooks.local_entity_depth - 1
+                    if not ok_u then error(r1) end
+                    return r1, r2, r3
+                end
+            end)
+        end
+    end
 end
 
 local function install_coop_menu_guards(hooks, game_gui)

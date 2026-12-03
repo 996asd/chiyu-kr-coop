@@ -92,6 +92,22 @@ local function hash_sub_extra(h_sub, health, e)
     return h_sub
 end
 
+-- Must stay aligned with hooks.is_combat_particle_entity so combat particle_system entities
+-- (e.g. ps_nine_tailed_fox_underground_trail) are counted & hashed instead of skipped as pure visual emitters.
+local function is_combat_entity(e)
+    if e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health then
+        return true
+    end
+    if e.particle_system and (e.motion or e.nav_path or e.spawner
+        or e.dps or e.hps or e.attacks or e.ranged or e.melee
+        or e.timed_attacks or e.powers
+        or e.damage_min ~= nil or e.damage_max ~= nil
+        or e.damage_type ~= nil or e.damage_radius ~= nil) then
+        return true
+    end
+    return false
+end
+
 function state_hash.compute(store, prng, coop)
     local h = FNV_OFFSET
     local tick = store.tick or 0
@@ -119,7 +135,7 @@ function state_hash.compute(store, prng, coop)
             if id >= LOCAL_ID_BASE then break end
             local e = entities[id]
             if e and not e._kr_mp_local then
-                local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
+                local is_combat = is_combat_entity(e)
                 if is_combat or not e.particle_system then
                     sim_ent_count = sim_ent_count + 1
                 end
@@ -141,7 +157,7 @@ function state_hash.compute(store, prng, coop)
         local need_diag_sort = false
         for id, e in pairs(entities) do
             if type(id) == "number" and e and not e._kr_mp_local and id < LOCAL_ID_BASE then
-                local is_combat = e.enemy or e.soldier or e.hero or e.tower or e.bullet or e.modifier or e.health
+                local is_combat = is_combat_entity(e)
                 -- In FL 8.2.0, particle_system ticks inside render-rate prepare_render() with visual PRNG lifetimes,
                 -- so pure visual emitters (no combat components) may expire on slightly different ticks without affecting sim.
                 if is_combat or not e.particle_system then

@@ -125,17 +125,28 @@ function hooks.is_local_template(t)
     return false
 end
 
+-- Combat / simulation-bearing particle_system emitters (e.g. ps_nine_tailed_fox_underground_trail,
+-- ps_missile_tank, ps_murglun_ultimate) must stay in simulation PRNG & state_hash, never visual isolation.
+function hooks.is_combat_particle_entity(e)
+    if not e then return false end
+    return (e.enemy or e.soldier or e.hero or e.tower
+        or e.bullet or e.modifier or e.health or e.aura
+        or e.motion or e.nav_path or e.spawner
+        or e.dps or e.hps or e.attacks or e.ranged or e.melee
+        or e.timed_attacks or e.powers
+        or e.damage_min ~= nil or e.damage_max ~= nil
+        or e.damage_type ~= nil or e.damage_radius ~= nil) and true or false
+end
+
 -- Entities whose main_script must NEVER enter FL 8.2.0's swap-remove simulation main_script array:
 -- 1) pure local UI controllers/markers (_kr_mp_local / LOCAL_ID_BASE), and
--- 2) pure visual particle_system emitters that expire at render FPS via visual PRNG.
+-- 2) pure visual particle_system emitters (with zero combat/gameplay components) that expire at render FPS.
 function hooks.is_isolated_main_script_entity(e)
     if not e then return false end
     if e._kr_mp_local then return true end
     if type(e.id) == "number" and e.id >= LOCAL_ID_BASE then return true end
     if hooks.is_local_template(e) then return true end
-    if e.particle_system
-        and not e.enemy and not e.soldier and not e.hero and not e.tower
-        and not e.bullet and not e.modifier and not e.health and not e.aura then
+    if e.particle_system and not hooks.is_combat_particle_entity(e) then
         return true
     end
     return false

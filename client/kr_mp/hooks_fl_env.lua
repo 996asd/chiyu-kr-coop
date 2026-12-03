@@ -9,14 +9,49 @@ local M = {}
 local ANIM_DB_MODULES = { "animation_db", "animation_db_5", "klove.animation_db" }
 local MAGE_BRILLIANCE_BULLETS = { "bolt_1", "bolt_2", "bolt_3", "bolt_archmage", "bolt_necromancer" }
 local PRESERVED_UTIL_NAMES = { "utils_5", "script_utils_5", "script_utils" }
+-- All FL 8.2.0 script modules that share/overwrite mutable `scripts*` tables across E:load().
+-- hero_enhance_mod:clear_hero_script_packages() misses game_scripts-45 / 45e / 45h / 55 / 56 / 57 / 6 / upgrades_FL etc.,
+-- causing 2nd+ E:load() (e.g. after lobby hero-skills or Match 1) to bind elves_soldier_harasser to game_scripts-45e's
+-- overwritten scripts_5.kr4_soldier_barrack (script_utils_pld barrack_courage heal) while 1st E:load() binds game_scripts-45!
+local FL_SHARED_SCRIPT_PACKAGES = {
+    "scripts", "scripts_123", "scripts_4", "scripts_5",
+    "scripts_55", "scripts_56", "scripts_57", "scripts_6", "scripts_pld", "scripts_v",
+    "game_scripts", "game_scripts-1", "game_scripts-1-rebbborn", "game_scripts-2",
+    "game_scripts-4", "game_scripts-5", "game_scripts-40", "game_scripts-43",
+    "game_scripts-45", "game_scripts-45e", "game_scripts-45h",
+    "game_scripts-55", "game_scripts-56", "game_scripts-57", "game_scripts-5_pld",
+    "game_scripts-6", "game_scripts-v", "game_scripts_2", "game_scripts_3",
+    "game_scripts_4", "game_scripts_conquest", "game_scripts_v1",
+    "custom_scripts_0", "custom_scripts_1", "custom_scripts_2",
+    "upgrade_scripts3", "upgrades_FL", "upgrades_lockson",
+}
+local RUNTIME_MUTATED_TEMPLATES = {
+    { name = "decal_light_priestess_skill_a", comps = { "aura" } },
+    { name = "b_volt", comps = { "bullet" } },
+    { name = "dracolich_spine", comps = { "bullet" } },
+    { name = "fireball_dracolich", comps = { "bullet" } },
+    { name = "mod_shotgun_bullets", comps = { "modifier", "bullet" } },
+}
+local BALANCE_SINGLETON_MODS = {
+    "balance/balance",
+    "data/balance/balance_6",
+    "data.balance.balance_6",
+}
 
 local clean_tpl_backups = nil
 local clean_module_singletons = {
     dove43 = nil,
     balance_towers = nil,
+    balances = {},
 }
 local preserved_clean_utils = {}
 local fma_disabled = false
+
+function M.clear_shared_script_packages()
+    for i = 1, #FL_SHARED_SCRIPT_PACKAGES do
+        package.loaded[FL_SHARED_SCRIPT_PACKAGES[i]] = nil
+    end
+end
 
 function M.disable_jit_fma(hooks)
     if fma_disabled then return true end
@@ -138,6 +173,15 @@ function M.snapshot_clean_singletons(hooks)
             clean_module_singletons.dove43 = clone_fn(s123.dove43_config)
         end
     end
+    for i = 1, #BALANCE_SINGLETON_MODS do
+        local bmod = BALANCE_SINGLETON_MODS[i]
+        if clean_module_singletons.balances[bmod] == nil then
+            local bal = package.loaded[bmod]
+            if type(bal) == "table" then
+                clean_module_singletons.balances[bmod] = clone_fn(bal)
+            end
+        end
+    end
     if clean_module_singletons.balance_towers == nil then
         local bal = package.loaded["balance/balance"]
         if type(bal) == "table" and type(bal.towers) == "table" then
@@ -153,6 +197,16 @@ function M.restore_clean_singletons(hooks)
             restore_table_in_place(s123.dove43_config, clean_module_singletons.dove43, hooks)
         end
     end
+    for i = 1, #BALANCE_SINGLETON_MODS do
+        local bmod = BALANCE_SINGLETON_MODS[i]
+        local snap = clean_module_singletons.balances[bmod]
+        if snap ~= nil then
+            local bal = package.loaded[bmod]
+            if type(bal) == "table" then
+                restore_table_in_place(bal, snap, hooks)
+            end
+        end
+    end
     if clean_module_singletons.balance_towers ~= nil then
         local bal = package.loaded["balance/balance"]
         if type(bal) == "table" and type(bal.towers) == "table" then
@@ -164,15 +218,19 @@ end
 function M.reset_clean_singleton_cache()
     clean_module_singletons.dove43 = nil
     clean_module_singletons.balance_towers = nil
+    clean_module_singletons.balances = {}
 end
 
 function M.snapshot_clean_templates(hooks, E)
     if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
+    local clone_fn = hooks and hooks.deep_clone_raw
     local bk = {
         _entities_ref = E.entities,
         mage_bullets = {},
         ashbite = {},
         cfg_bullets = {},
+        extra_tpls = {},
+        mages_l4b = {},
     }
     for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
         local t = E:get_template(bn)
@@ -198,13 +256,38 @@ function M.snapshot_clean_templates(hooks, E)
         bk.ashbite.armor_sunder = ma.dps.armor_sunder
         bk.ashbite.has_mod = true
     end
+    if clone_fn then
+        for i = 1, #RUNTIME_MUTATED_TEMPLATES do
+            local spec = RUNTIME_MUTATED_TEMPLATES[i]
+            local t = E:get_template(spec.name)
+            if type(t) == "table" then
+                local saved = {}
+                for j = 1, #spec.comps do
+                    local ck = spec.comps[j]
+                    if type(t[ck]) == "table" then
+                        saved[ck] = clone_fn(t[ck])
+                    end
+                end
+                if next(saved) ~= nil then
+                    bk.extra_tpls[spec.name] = saved
+                end
+            end
+        end
+    end
     for name, t in hooks.orig_pairs(E.entities) do
-        if type(t) == "table" and type(t.bullet) == "table"
-            and (t.bullet.damage_min_config ~= nil or t.bullet.damage_max_config ~= nil) then
-            bk.cfg_bullets[name] = {
-                min = t.bullet.damage_min,
-                max = t.bullet.damage_max,
-            }
+        if type(t) == "table" and type(t.bullet) == "table" then
+            if t.bullet.damage_min_config ~= nil or t.bullet.damage_max_config ~= nil then
+                bk.cfg_bullets[name] = {
+                    min = t.bullet.damage_min,
+                    max = t.bullet.damage_max,
+                }
+            end
+            if t.bullet._mages_l4b_damage_min ~= nil or t.bullet._mages_l4b_damage_max ~= nil then
+                bk.mages_l4b[name] = {
+                    min = t.bullet._mages_l4b_damage_min,
+                    max = t.bullet._mages_l4b_damage_max,
+                }
+            end
         end
     end
     clean_tpl_backups = bk
@@ -240,11 +323,37 @@ function M.reset_dirty_templates(hooks, E)
         local ma = E:get_template("mod_ashbite_skill_b_burn")
         if ma and ma.dps then ma.dps.armor_sunder = clean_tpl_backups.ashbite.armor_sunder end
     end
+    for name, saved in hooks.orig_pairs(clean_tpl_backups.extra_tpls or {}) do
+        local t = E:get_template(name)
+        if type(t) == "table" then
+            for ck, sval in hooks.orig_pairs(saved) do
+                if type(t[ck]) == "table" then
+                    restore_table_in_place(t[ck], sval, hooks)
+                end
+            end
+        end
+    end
     for name, bk in hooks.orig_pairs(clean_tpl_backups.cfg_bullets) do
         local t = E:get_template(name)
         if t and t.bullet then
             t.bullet.damage_min = bk.min
             t.bullet.damage_max = bk.max
+        end
+    end
+    for name, t in hooks.orig_pairs(E.entities) do
+        if type(t) == "table" and type(t.bullet) == "table" then
+            local mb = clean_tpl_backups.mages_l4b and clean_tpl_backups.mages_l4b[name]
+            if mb then
+                t.bullet.damage_min = mb.min
+                t.bullet.damage_max = mb.max
+                t.bullet._mages_l4b_damage_min = mb.min
+                t.bullet._mages_l4b_damage_max = mb.max
+            elseif t.bullet._mages_l4b_damage_min ~= nil or t.bullet._mages_l4b_damage_max ~= nil then
+                if t.bullet._mages_l4b_damage_min ~= nil then t.bullet.damage_min = t.bullet._mages_l4b_damage_min end
+                if t.bullet._mages_l4b_damage_max ~= nil then t.bullet.damage_max = t.bullet._mages_l4b_damage_max end
+                t.bullet._mages_l4b_damage_min = nil
+                t.bullet._mages_l4b_damage_max = nil
+            end
         end
     end
 end
@@ -332,6 +441,7 @@ function M.install_entity_db_load_guard(hooks, E)
                     end
                 end
                 if hooks:is_sync_active() then
+                    M.clear_shared_script_packages()
                     M.restore_clean_singletons(hooks)
                 end
                 local res = orig_eload(self_e, ...)
@@ -359,6 +469,7 @@ function M.install_entity_db_load_guard(hooks, E)
             return function(self_e, ...)
                 if hooks:is_sync_active() then
                     M.guard_hero_enhance_mod(hooks)
+                    M.clear_shared_script_packages()
                     M.restore_clean_singletons(hooks)
                 end
                 local res = orig_outer(self_e, ...)
