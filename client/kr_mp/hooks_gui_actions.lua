@@ -20,23 +20,16 @@ local function prune_pending_powers(now)
     local w = 0
     for i = 1, #pending_power_ops do
         local op = pending_power_ops[i]
-        if op and now <= op.expire_ts then
-            w = w + 1
-            pending_power_ops[w] = op
-        end
+        if op and now <= op.expire_ts then w = w + 1; pending_power_ops[w] = op end
     end
-    for i = w + 1, #pending_power_ops do
-        pending_power_ops[i] = nil
-    end
+    for i = w + 1, #pending_power_ops do pending_power_ops[i] = nil end
 end
 
 local function get_pending_power_delta(entity_id, arg)
     local cnt = 0
     for i = 1, #pending_power_ops do
         local op = pending_power_ops[i]
-        if op and op.entity_id == entity_id and op.arg == arg then
-            cnt = cnt + 1
-        end
+        if op and op.entity_id == entity_id and op.arg == arg then cnt = cnt + 1 end
     end
     return cnt
 end
@@ -62,9 +55,7 @@ local function consume_pending_power(entity_id, arg)
 end
 
 local function clear_pending_powers()
-    for i = #pending_power_ops, 1, -1 do
-        pending_power_ops[i] = nil
-    end
+    for i = #pending_power_ops, 1, -1 do pending_power_ops[i] = nil end
 end
 
 local function sync_power_button_visuals(self_btn, entity, item, power, eff_level, eff_gold, play_fx)
@@ -386,6 +377,12 @@ local function install_rally_hooks(hooks, game_gui, deps)
     end)
 end
 
+local function is_pick_passthrough_mode(mode)
+    return mode ~= nil and (mode == GUI_MODE_RALLY_TOWER or mode == GUI_MODE_RALLY_HERO
+        or mode == GUI_MODE_POWER_1 or mode == GUI_MODE_POWER_2 or mode == GUI_MODE_POWER_3
+        or mode == GUI_MODE_POWER_A or mode == GUI_MODE_POWER_S)
+end
+
 local function install_pick_view_hooks(hooks, game_gui, deps)
     local S = deps.S
     hooks.wrap_once(PickView, "on_down", "gui_act", function(orig_pv_down)
@@ -394,8 +391,10 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                 return orig_pv_down(self_pv, button, x, y)
             end
             if hooks.replay and hooks.replay:is_replaying() then return true end
+            if button ~= 1 then return orig_pv_down(self_pv, button, x, y) end
 
-            if button == 1 and game_gui.mode == "free_holder" then
+            local mode = game_gui.mode
+            if mode == "free_holder" then
                 local wx, wy = game_gui:u2g({ x = x, y = y })
                 wx, wy = commands.quantize(wx), commands.quantize(wy)
                 local st = game_gui.game and game_gui.game.store
@@ -408,7 +407,7 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                     game_gui:show_invalid_point_cross(x, y)
                 end
                 return true
-            elseif button == 1 and game_gui.mode == GUI_MODE_SELECT_POINT then
+            elseif mode == GUI_MODE_SELECT_POINT then
                 local wx, wy = game_gui:u2g({ x = x, y = y })
                 wx, wy = commands.quantize(wx), commands.quantize(wy)
                 local e = game_gui.selected_entity
@@ -419,41 +418,55 @@ local function install_pick_view_hooks(hooks, game_gui, deps)
                         return true
                     end
                     if hooks:submit_command({ op = "TW_USER_SEL", id = e.id, phase = "point_confirm", wx = wx, wy = wy }) then coop_hud.notify_local_action(hooks, "cast", wx, wy) end
-                    game_gui:deselect_entity()
-                    return true
                 end
-            elseif button == 1 and (game_gui.mode == GUI_MODE_IDLE or game_gui.mode == GUI_MODE_SWAP_TOWER) then
-                -- Handle IDLE & SWAP_TOWER clicks directly so orig_pv_down NEVER mutates e.ui.clicked = true locally
-                local wx, wy = game_gui:u2g({ x = x, y = y })
-                local e = game_gui:entity_at_pos(wx, wy)
-                if e and e.hero and hooks:is_mp_active() and not hooks.coop:can_control_hero(hooks.coop.local_pid, e) then
-                    if hooks.overlay then
-                        local other = (hooks.coop.local_pid == 1) and 2 or 1
-                        hooks.overlay:show_toast(string.format("那是 %dP 队友的英雄！", other), 2.0)
-                    end
-                    return true
+                game_gui:deselect_entity()
+                return true
+            elseif is_pick_passthrough_mode(mode) then
+                return orig_pv_down(self_pv, button, x, y)
+            end
+
+            -- Whitelist-only passthrough: every other button-1 mode (IDLE, SWAP_TOWER, or stuck
+            -- DRAG_ENTITY / DRAG_RALLY_TOWER / CINEMATIC_LOCK) is intercepted here so orig_pv_down
+            -- NEVER falls through to e.ui.clicked = true locally and triggers DESYNC.
+            if (game_gui.is_dragging and game_gui:is_dragging())
+                or (mode ~= nil and (mode == GUI_MODE_DRAG_ENTITY or mode == GUI_MODE_DRAG_RALLY_TOWER)) then
+                local dv = game_gui.drag_view
+                if dv then
+                    dv.is_pressing, dv.pressed_entity, dv.selected_entity = false, nil, nil
+                    if dv.disable_drag_line then dv:disable_drag_line() end
                 end
-                if e and e.ui and e.ui.can_click then
-                    local has_proxies = (type(e.ui.click_proxies) == "table" and #e.ui.click_proxies > 0)
-                    local needs_click_sync = (not e.tower and not e.hero and not e.soldier and not e.enemy)
-                        or (e.clicks_to_destroy ~= nil)
-                        or (e.tap_decal ~= nil)
-                        or (e.click_play ~= nil)
-                        or has_proxies
-                    if needs_click_sync then
-                        hooks:submit_command({ op = "CLICK_ENTITY", id = e.id })
-                    end
-                    if e ~= game_gui.selected_entity then
-                        game_gui:select_entity(e)
-                    elseif not e.enemy then
-                        game_gui:deselect_entity()
-                    end
-                else
-                    game_gui:deselect_entity()
+                if mode == GUI_MODE_DRAG_RALLY_TOWER and game_gui.hide_rally_range then
+                    game_gui:hide_rally_range()
+                end
+                game_gui:set_mode(GUI_MODE_IDLE)
+            end
+
+            local wx, wy = game_gui:u2g({ x = x, y = y })
+            local e = game_gui:entity_at_pos(wx, wy)
+            if e and e.hero and hooks:is_mp_active() and not hooks.coop:can_control_hero(hooks.coop.local_pid, e) then
+                if hooks.overlay then
+                    local other = (hooks.coop.local_pid == 1) and 2 or 1
+                    hooks.overlay:show_toast(string.format("那是 %dP 队友的英雄！", other), 2.0)
                 end
                 return true
             end
-            return orig_pv_down(self_pv, button, x, y)
+            if e and e.ui and e.ui.can_click then
+                local has_proxies = (type(e.ui.click_proxies) == "table" and #e.ui.click_proxies > 0)
+                local needs_click_sync = (not e.tower and not e.hero and not e.soldier and not e.enemy)
+                    or (e.clicks_to_destroy ~= nil) or (e.tap_decal ~= nil)
+                    or (e.click_play ~= nil) or has_proxies
+                if needs_click_sync then
+                    hooks:submit_command({ op = "CLICK_ENTITY", id = e.id })
+                end
+                if e ~= game_gui.selected_entity then
+                    game_gui:select_entity(e)
+                elseif not e.enemy then
+                    game_gui:deselect_entity()
+                end
+            else
+                game_gui:deselect_entity()
+            end
+            return true
         end
     end)
 end
@@ -759,35 +772,28 @@ local function install_tower_menu_hooks(hooks, game_gui, deps)
 
     hooks.wrap_once(game_gui, "c_swap_tower", "gui_act", function(orig_swap)
         commands.orig_c_swap_tower = orig_swap
+        local function finish_swap()
+            game_gui:deselect_entity()
+            game_gui.swap_entity = nil
+            game_gui:set_mode(GUI_MODE_IDLE)
+            game_gui:hide_ghost_hover()
+        end
         return function(self_gui, e)
-            if not hooks:is_sync_active() then
-                return orig_swap(self_gui, e)
-            end
+            if not hooks:is_sync_active() then return orig_swap(self_gui, e) end
             if hooks.replay and hooks.replay:is_replaying() then return end
             if e and game_gui.swap_entity and e ~= game_gui.swap_entity then
                 local st = game_gui.game and game_gui.game.store
                 if not commands.can_swap_towers(st, game_gui.swap_entity, e) then
                     if hooks.overlay then hooks.overlay:show_toast("该塔位当前无法换位！", 2.0) end
-                    game_gui:deselect_entity()
-                    game_gui.swap_entity = nil
-                    game_gui:set_mode(GUI_MODE_IDLE)
-                    game_gui:hide_ghost_hover()
-                    return
+                    return finish_swap()
                 end
                 if hooks:is_mp_active() and (not hooks.coop:can_control_tower(hooks.coop.local_pid, e, "swap")
                     or not hooks.coop:can_control_tower(hooks.coop.local_pid, game_gui.swap_entity, "swap")) then
                     if hooks.overlay then hooks.overlay:show_toast("不能与队友的防御塔换位（红蓝保护模式）！", 2.5) end
-                    game_gui:deselect_entity()
-                    game_gui.swap_entity = nil
-                    game_gui:set_mode(GUI_MODE_IDLE)
-                    game_gui:hide_ghost_hover()
-                    return
+                    return finish_swap()
                 end
                 hooks:submit_command({ op = "TW_SWAP", id1 = game_gui.swap_entity.id, id2 = e.id })
-                game_gui:deselect_entity()
-                game_gui.swap_entity = nil
-                game_gui:set_mode(GUI_MODE_IDLE)
-                game_gui:hide_ghost_hover()
+                finish_swap()
             end
         end
     end)
@@ -971,13 +977,8 @@ end
 
 function M.install(hooks, game_gui)
     local deps = {
-        S = require("sound_db"),
-        V = require("hump.vector-light"),
-        U = require("utils"),
-        P = require("path_db"),
-        GR = require("grid_db"),
-        E = require("entity_db"),
-        bit = require("bit"),
+        S = require("sound_db"), V = require("hump.vector-light"), U = require("utils"),
+        P = require("path_db"), GR = require("grid_db"), E = require("entity_db"), bit = require("bit"),
     }
     install_power_and_hero_hooks(hooks, game_gui)
     install_rally_hooks(hooks, game_gui, deps)

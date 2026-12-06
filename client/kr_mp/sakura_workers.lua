@@ -264,6 +264,19 @@ local function wininet_request_once(ffi, bit, wi, access_type, host, method, pat
     return table.concat(chunks), tonumber(status_code[0]) or 0, nil
 end
 
+local function is_proxy_http_err(body, code)
+    if code == 407 or code == 502 or code == 503 or code == 504 then
+        return true
+    end
+    if code == 401 then
+        local obj = (type(body) == "string" and #body > 0) and proto.decode(body) or nil
+        if type(obj) ~= "table" then
+            return true
+        end
+    end
+    return false
+end
+
 local function wininet_request(host, method, path, auth_token, body_str)
     local ok_ffi, ffi = pcall(require, "ffi")
     local ok_bit, bit = pcall(require, "bit")
@@ -285,13 +298,20 @@ local function wininet_request(host, method, path, auth_token, body_str)
 
     local first_mode = _prefer_direct and 1 or 0
     local body, code, err = wininet_request_once(ffi, bit, wi, first_mode, host, method, path, auth_token, body_str)
-    if err and (not _prefer_direct) and (err == "wininet_open_fail" or err == "connect_fail" or err == "send_fail") then
+    local retry_direct = (not _prefer_direct) and (
+        (err and (err == "wininet_open_fail" or err == "connect_fail" or err == "send_fail"))
+        or ((not err) and is_proxy_http_err(body, code))
+    )
+    if retry_direct then
         local b2, c2, e2 = wininet_request_once(ffi, bit, wi, 1, host, method, path, auth_token, body_str)
         if not e2 and c2 > 0 then
-            _prefer_direct = true
-            return b2, c2, nil
+            if not is_proxy_http_err(b2, c2) then
+                _prefer_direct = true
+                return b2, c2, nil
+            end
+            if err then return b2, c2, nil end
         end
-        if c2 and c2 > 0 then return b2, c2, e2 end
+        if err and c2 and c2 > 0 then return b2, c2, e2 end
     end
     return body, code, err
 end
@@ -722,8 +742,10 @@ function M.parse_api_refresh(res, default_tcp_port)
     local nodes_by_id, rec = {}, {}
     if type(res.nodes) == "table" then
         for id_k, nd in pairs(res.nodes) do
-            local nid = tonumber(id_k) or tonumber(nd.id)
-            if nid and type(nd) == "table" and nd.host then
+            local nid = tonumber(id_k) or (type(nd) == "table" and tonumber(nd.id))
+            local host = (type(nd) == "table" and type(nd.host) == "string")
+                and nd.host:gsub("^%s+", ""):gsub("%s+$", "") or ""
+            if nid and #host > 0 then
                 local fl = tonumber(nd.flag) or 0
                 local name = tostring(nd.name or ("节点#" .. nid))
                 local st = stats_by_id[nid] or {}
@@ -733,7 +755,7 @@ function M.parse_api_refresh(res, default_tcp_port)
                 local is_mainland = (bit.band(fl, 8) ~= 0)
                 local is_public_ok = (bit.band(fl, 2048) ~= 0) or (name:find("多线", 1, true) ~= nil)
                 local entry = {
-                    id = nid, name = name, host = tostring(nd.host),
+                    id = nid, name = name, host = host,
                     vip = tonumber(nd.vip) or 0, flag = fl, online = online, load = load_pct,
                     allow_create = allow_create, is_mainland = is_mainland, is_public_ok = is_public_ok,
                 }
@@ -750,9 +772,9 @@ function M.parse_api_refresh(res, default_tcp_port)
         for _, t in ipairs(res.tunnels) do
             if type(t) == "table" and (t.type == "tcp" or t.type == "etcp") then
                 local nd = nodes_by_id[tonumber(t.node)]
-                local host = nd and nd.host or nil
+                local host = (nd and type(nd.host) == "string" and #nd.host > 0) and nd.host or nil
                 local remote_s = tostring(t.remote or "")
-                local addr = (host and remote_s:match("^%d+$")) and (host .. ":" .. remote_s) or nil
+                local addr = (host and #host > 0 and remote_s:match("^%d+$")) and (host .. ":" .. remote_s) or nil
                 tlist[#tlist + 1] = {
                     id = tonumber(t.id) or 0,
                     name = tostring(t.name or "tunnel"),

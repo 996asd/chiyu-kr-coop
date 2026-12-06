@@ -285,12 +285,16 @@ end
 
 function diagnostics:on_match_start(local_pid, cfg, is_reconnect, net_mode)
     telemetry.reset_match_metrics(self.telemetry)
+    self.prev_issue_fname = nil
+    local lb = self.boot and self.boot.lobby
     self.active_match = {
         started_at = os.date("%Y-%m-%d %H:%M:%S"),
         pid = tonumber(local_pid) or 1,
         net_mode = tostring(net_mode or "lan"),
         is_reconnect = (is_reconnect == true),
         cfg = deep_copy(cfg or {}),
+        peer_mod_ver = (lb and lb.peer_mod_ver) or nil,
+        peer_os = (lb and lb.peer_os) or nil,
         recent_cmds = ring_new(MAX_RECENT_CMDS),
         recent_hashes = ring_new(MAX_RECENT_HASHES),
         last_tick = 0,
@@ -386,6 +390,17 @@ function diagnostics:on_match_end(phase, lockstep_ref)
     if not m then return end
     m.ended_at = os.date("%Y-%m-%d %H:%M:%S")
     m.end_phase = tostring(phase or "ENDED")
+    local lb = self.boot and self.boot.lobby
+    if lb and lb.peer_mod_ver then m.peer_mod_ver = lb.peer_mod_ver end
+    if lb and lb.peer_os then m.peer_os = lb.peer_os end
+    local st = _G.game and _G.game.store
+    local go = st and st.game_outcome
+    if type(go) == "table" then
+        if go.victory == true then m.outcome = "victory"
+        elseif go.victory == false then m.outcome = "defeat" end
+    elseif type(go) == "string" and #go > 0 then
+        m.outcome = go
+    end
     local now_t = (love and love.timer and love.timer.getTime and love.timer.getTime()) or os.clock()
     if lockstep_ref then
         m.sync_ok_count = tonumber(lockstep_ref.sync_ok_count) or m.sync_ok_count
@@ -397,7 +412,12 @@ function diagnostics:on_match_end(phase, lockstep_ref)
     end
     m.rtt_stats = telemetry.export_rtt_stats(self.telemetry)
     m.stalls = telemetry.export_stalls(self.telemetry, now_t)
-    m.runtime_snapshot = telemetry.capture_runtime_snapshot(self.boot)
+    local rsnap = telemetry.capture_runtime_snapshot(self.boot)
+    if type(rsnap) == "table" then
+        rsnap.end_phase = rsnap.phase or m.end_phase
+        rsnap.phase = "ENDED"
+    end
+    m.runtime_snapshot = rsnap
     telemetry.add_breadcrumb(self.telemetry, "flow",
         string.format("match_end phase=%s tick=%d sync_ok=%d", m.end_phase, m.last_tick or 0, m.sync_ok_count or 0),
         m.last_tick or 0)
@@ -453,6 +473,20 @@ end
 
 -- === Manifest SHA-256 Integrity Verification ===
 
+-- Official historical client/UH.lua SHA-256 whitelist (LF + CRLF).
+-- OTA intentionally does not overwrite UH.lua (updater.lua), so upgrading players legitimately retain older official loaders.
+local LEGACY_OFFICIAL_UH_HASHES = {
+    ["ACDF15C561E994B2918B4A3FFAB4A0A660743DBC0ECA839730EC462B01E72701"] = "0cc699e_lf",   -- v2.5.13..v2.6.3 LF
+    ["733A079D1459F1BF820694C83E8934916731052F792EF83D9D7B6CB3350D02A4"] = "0cc699e_crlf", -- v2.5.13..v2.6.3 CRLF
+    ["A82B223417543319A341FBA23E26FE39C474C058131DB90CC812C128A0D3D4E5"] = "36d742b_lf",   -- v2.2.0..v2.5.12 LF
+    ["B2A8898BAB56D8137C40B87BA9167F36F839D57976889AF3A87955C5084426CD"] = "36d742b_crlf", -- v2.2.0..v2.5.12 CRLF
+    ["886129F681E80DFDA8034E5D3E9EED24DEB0029A8F8EE08FDD1EEEE97E4D0287"] = "c060997_lf",   -- v2.0.0..v2.1.1 LF
+    ["80B11C3E785F29A1D228B16F5BDD6167AA2407A6698EAA6C9F56F1B5D3CC645F"] = "c060997_crlf", -- v2.0.0..v2.1.1 CRLF
+    ["3882E31CD11E8E784FF9A9F73056336B6949F38609BE39B7DAF22A435F57CF07"] = "113fac3_lf",   -- v1.0.0..v1.2.0 LF
+    ["1A5795B0E8958261CB474554FD628DB6F26114AE5BECC713FE7404A4006CCE9C"] = "113fac3_crlf", -- v1.0.0..v1.2.0 CRLF
+}
+diagnostics.LEGACY_OFFICIAL_UH_HASHES = LEGACY_OFFICIAL_UH_HASHES
+
 local function read_installed_client_file(rel)
     if proto.is_android() then
         if love and love.filesystem and love.filesystem.read then
@@ -487,7 +521,7 @@ function diagnostics:check_manifest(force)
     end
     local ok_u, updater = pcall(require, "kr_mp.updater")
     local sha256_fn = (ok_u and updater and updater.sha256_hex) or nil
-    local ok_cnt, modified, missing = 0, {}, {}
+    local ok_cnt, modified, missing, legacy_uh = 0, {}, {}, nil
     local rels = {}
     for rel in pairs(mf.files) do rels[#rels + 1] = tostring(rel) end
     table.sort(rels)
@@ -498,9 +532,12 @@ function diagnostics:check_manifest(force)
         if not bytes then
             missing[#missing + 1] = rel
         elseif sha256_fn then
-            local actual = sha256_fn(bytes)
+            local actual = tostring(sha256_fn(bytes) or ""):upper()
             if actual == expected then
                 ok_cnt = ok_cnt + 1
+            elseif rel == "UH.lua" and LEGACY_OFFICIAL_UH_HASHES[actual] then
+                ok_cnt = ok_cnt + 1
+                legacy_uh = actual:sub(1, 10)
             else
                 modified[#modified + 1] = rel .. "(" .. actual:sub(1, 10) .. ")"
             end
@@ -515,6 +552,7 @@ function diagnostics:check_manifest(force)
         ok_count = ok_cnt,
         modified = modified,
         missing = missing,
+        legacy_uh = legacy_uh,
     }
     return self._manifest_cache
 end
@@ -567,6 +605,8 @@ function diagnostics:build_report(reason, extra)
             screen_w = sw,
             screen_h = sh,
             is_android = proto.is_android(),
+            render_timsort_status = (b and b.hooks and b.hooks.render_timsort_status) or nil,
+            render_timsort_err = (b and b.hooks and b.hooks.render_timsort_err) or nil,
         },
         integrity = self:check_manifest(false),
         network = {
@@ -577,8 +617,8 @@ function diagnostics:build_report(reason, extra)
             delay_ms = delay_ms,
             hot_resumes = (use_frozen_m and m.hot_resumes) or (ls and ls.hot_resume_count) or 0,
             cold_reconnects = (use_frozen_m and m.cold_reconnects) or (ls and ls.cold_reconnect_count) or 0,
-            peer_mod_ver = (b and b.lobby and b.lobby.peer_mod_ver) or nil,
-            peer_os = (b and b.lobby and b.lobby.peer_os) or nil,
+            peer_mod_ver = (use_frozen_m and m.peer_mod_ver) or (b and b.lobby and b.lobby.peer_mod_ver) or (m and m.peer_mod_ver) or nil,
+            peer_os = (use_frozen_m and m.peer_os) or (b and b.lobby and b.lobby.peer_os) or (m and m.peer_os) or nil,
             rtt_stats = (use_frozen_m and m.rtt_stats) or telemetry.export_rtt_stats(self.telemetry),
             stalls = (use_frozen_m and m.stalls) or telemetry.export_stalls(self.telemetry, now_t),
             disconnects = telemetry.export_disconnects(self.telemetry, diagnostics.sanitize_text, secrets),
@@ -613,6 +653,7 @@ function diagnostics:build_report(reason, extra)
             started_at = m.started_at,
             ended_at = m.ended_at,
             end_phase = m.end_phase or (ls and ls.phase) or nil,
+            outcome = m.outcome,
             is_reconnect = m.is_reconnect,
             level_idx = lvl,
             level_name = (lvl > 0 and catalog.get_stage_label) and catalog.get_stage_label(lvl) or tostring(lvl),
@@ -746,10 +787,33 @@ function diagnostics:on_crash(traceback_str)
     return ok_w and path or nil, banner
 end
 
+local function sanitize_user_note(diag, max_bytes)
+    local raw_note = diag.upload and type(diag.upload.note) == "string" and diag.upload.note or ""
+    if #raw_note == 0 then return "" end
+    local clean_n = diagnostics.sanitize_text(raw_note, diag:_collect_secrets())
+        :gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if #clean_n > max_bytes then
+        local cut = max_bytes
+        while cut > 0 do
+            local b = clean_n:byte(cut)
+            if b < 0x80 or b >= 0xC0 then break end
+            cut = cut - 1
+        end
+        if cut > 0 then
+            local b = clean_n:byte(cut)
+            local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+            cut = ((cut + need - 1) > max_bytes) and (cut - 1) or (cut + need - 1)
+        end
+        clean_n = clean_n:sub(1, math.max(0, cut))
+    end
+    return clean_n
+end
+
 function diagnostics:export_user_report(reason)
     local reason_tag = tostring(reason or "manual")
     local stamp = os.date("%Y%m%d_%H%M%S")
     local report, json_bytes, archive_name, archive_path, lvl_tag, tick_tag, reused_prev
+    local clean_n = sanitize_user_note(self, 200)
 
     -- If player just restarted after a crash/desync and clicks "导出报错" before starting a new match,
     -- automatically export that preserved crash/desync report instead of an empty lobby log!
@@ -759,7 +823,12 @@ function diagnostics:export_user_report(reason)
         local prev_doc = prev_raw and proto.decode(prev_raw) or nil
         if type(prev_doc) == "table" and prev_doc.format == REPORT_FORMAT then
             report = prev_doc
-            json_bytes = prev_raw
+            if #clean_n > 0 then
+                report.note = clean_n
+                json_bytes = proto.encode(report)
+            else
+                json_bytes = prev_raw
+            end
             archive_name = self.prev_issue_fname
             archive_path = prev_path
             reused_prev = true
@@ -772,26 +841,7 @@ function diagnostics:export_user_report(reason)
 
     if not reused_prev then
         report = self:build_report(reason_tag)
-        local raw_note = self.upload and type(self.upload.note) == "string" and self.upload.note or ""
-        if #raw_note > 0 then
-            local clean_n = diagnostics.sanitize_text(raw_note, self:_collect_secrets())
-                :gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-            if #clean_n > 200 then
-                local cut = 200
-                while cut > 0 do
-                    local b = clean_n:byte(cut)
-                    if b < 0x80 or b >= 0xC0 then break end
-                    cut = cut - 1
-                end
-                if cut > 0 then
-                    local b = clean_n:byte(cut)
-                    local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
-                    cut = ((cut + need - 1) > 200) and (cut - 1) or (cut + need - 1)
-                end
-                clean_n = clean_n:sub(1, cut)
-            end
-            if #clean_n > 0 then report.note = clean_n end
-        end
+        if #clean_n > 0 then report.note = clean_n end
         local m = report.match
         lvl_tag = (m and tonumber(m.level_idx) and m.level_idx > 0) and ("L" .. tostring(m.level_idx)) or "Lobby"
         tick_tag = (m and m.desync and m.desync.tick) and ("T" .. tostring(m.desync.tick))
@@ -821,12 +871,14 @@ function diagnostics:export_user_report(reason)
         end
         win_util.reveal_in_explorer(exported_path)
     end
+    if reused_prev and #clean_n > 0 and not on_desktop then
+        write_report_file(exported_path, json_bytes)
+    end
 
     self.last_export_path = exported_path
     self.has_unread_issue = false
-    if reused_prev then
-        self.prev_issue_fname = nil
-    end
+    -- Keep self.prev_issue_fname until next match start or cloud upload succeeds,
+    -- so exporting locally first never prevents uploading the same preserved crash/desync report afterward!
 
     local clip_ok = false
     if love and love.system and love.system.setClipboardText then

@@ -10,10 +10,18 @@ local M = {}
 
 function M.is_room_link_alive(self)
     if not self.transport then return false end
-    if self.transport:is_online() then
-        return self.server_connected == true and self.transport:is_connected() and (not self.online_reconnecting_room)
+    local tr = self.transport
+    if tr:is_online() then
+        return self.server_connected == true and tr:is_connected() and (not self.online_reconnecting_room)
     end
-    return self.transport:is_connected()
+    if self.role == "host" then
+        if tr.get_role then
+            local st = tr.get_state and tr:get_state() or nil
+            return tr:get_role() == "host" and (st == "listening" or tr:is_connected())
+        end
+        return tr:is_connected()
+    end
+    return tr:is_connected()
 end
 
 function M.exit_dead_online_room(self, reason_toast)

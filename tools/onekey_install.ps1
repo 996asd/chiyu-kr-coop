@@ -175,6 +175,29 @@ function Install-OfficialSakuraLauncher {
     return $true
 }
 
+function Test-Pe64Dll([string]$DllPath) {
+    if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) { return "missing" }
+    try {
+        $fs = [System.IO.File]::Open($DllPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buf = New-Object byte[] 4096
+            $n = $fs.Read($buf, 0, $buf.Length)
+        } finally {
+            $fs.Dispose()
+        }
+        if ($n -lt 64 -or $buf[0] -ne 0x4D -or $buf[1] -ne 0x5A) { return "bad_pe" }
+        $peOff = [BitConverter]::ToUInt32($buf, 60)
+        if ($peOff -lt 64 -or $peOff -gt ($n - 6)) { return "bad_pe" }
+        $off = [int]$peOff
+        if ($buf[$off] -ne 0x50 -or $buf[$off + 1] -ne 0x45 -or $buf[$off + 2] -ne 0 -or $buf[$off + 3] -ne 0) { return "bad_pe" }
+        $machine = [BitConverter]::ToUInt16($buf, $off + 4)
+        if ($machine -ne 0x8664) { return "bad_pe" }
+        return "ok"
+    } catch {
+        return "bad_pe"
+    }
+}
+
 function New-DesktopShortcut([string]$GameDir, [string]$ExeFullPath) {
     $desktop = [Environment]::GetFolderPath("Desktop")
     if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) { return "" }
@@ -573,6 +596,19 @@ try {
             }
         }
         Write-Host "[校验] 全部 $checked 个补丁与资源文件 SHA-256 校验通过 √" -ForegroundColor Green
+    }
+
+    # Clear MOTW (Zone.Identifier) on root *.dll (including render_timsort.dll) and validate PE64 header
+    Get-ChildItem -LiteralPath $TargetDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } catch {}
+    }
+    $timsortPath = Join-Path $TargetDir "render_timsort.dll"
+    $timsortCheck = Test-Pe64Dll -DllPath $timsortPath
+    if ($timsortCheck -eq "ok") {
+        Write-Host "[自检] 已解除根目录 DLL 安全标记，render_timsort.dll (PE64) 校验通过 √" -ForegroundColor Green
+    } else {
+        Write-Host "[警告] 游戏目录 render_timsort.dll 缺失或文件头损坏（状态: $timsortCheck）！" -ForegroundColor Yellow
+        Write-Host "  · KR-MP 已内置兜底渲染排序，游戏仍可正常启动游玩；建议后续重新完整解压 FL $TargetFlVersion 原包。" -ForegroundColor Yellow
     }
 
     # Remove obsolete FL 4.1.0 launcher if present

@@ -124,6 +124,11 @@ function M.init_win32()
         "typedef struct { uint32_t Data1; uint16_t Data2; uint16_t Data3; uint8_t Data4[8]; } KR_GUID;",
         "int32_t SHGetKnownFolderPath(const KR_GUID* rfid, uint32_t dwFlags, void* hToken, uint16_t** ppszPath);",
         "void CoTaskMemFree(void* pv);",
+        "uint32_t SetErrorMode(uint32_t uMode);",
+        "uint32_t GetLastError(void);",
+        "void* LoadLibraryExW(const uint16_t* lpLibFileName, void* hFile, uint32_t dwFlags);",
+        "int32_t FreeLibrary(void* hLibModule);",
+        "int32_t SetDllDirectoryW(const uint16_t* lpPathName);",
     }
     for _, decl in ipairs(cdefs) do pcall(ffi.cdef, decl) end
     local ok_k, k32 = pcall(ffi.load, "kernel32")
@@ -232,36 +237,36 @@ function M.ensure_dir(path)
     return M.dir_exists(norm)
 end
 
+local function write_win32_handle(ffi, k32, h, bytes)
+    local total = #bytes
+    if total == 0 then return true end
+    local ptr = ffi.cast("const uint8_t*", bytes)
+    local off = 0
+    local written = ffi.new("uint32_t[1]")
+    while off < total do
+        written[0] = 0
+        local chunk = math.min(65536, total - off)
+        local r = k32.WriteFile(h, ptr + off, chunk, written, nil)
+        local nw = tonumber(written[0]) or 0
+        if r == 0 or nw <= 0 then return false end
+        off = off + nw
+    end
+    return true
+end
+
 function M.write_file_utf8(path, bytes)
     if type(path) ~= "string" or #path == 0 or type(bytes) ~= "string" then
         return false, "invalid_args"
     end
     local ok, ffi, k32 = M.init_win32()
     if ok and k32 and ffi then
-        local norm = path:gsub("/", "\\")
-        local wp = M.utf8_to_wide(norm)
+        local wp = M.utf8_to_wide(path:gsub("/", "\\"))
         if wp then
             local h = k32.CreateFileW(wp, 0x40000000, 1, nil, 2, 0x80, nil)
-            local inv = ffi.cast("void*", -1)
-            if h ~= nil and h ~= inv then
-                local ptr = ffi.cast("const uint8_t*", bytes)
-                local total = #bytes
-                local off = 0
-                local written = ffi.new("uint32_t[1]")
-                local write_ok = true
-                while off < total do
-                    written[0] = 0
-                    local chunk = math.min(65536, total - off)
-                    local r = k32.WriteFile(h, ptr + off, chunk, written, nil)
-                    local nw = tonumber(written[0]) or 0
-                    if r == 0 or nw <= 0 then
-                        write_ok = false
-                        break
-                    end
-                    off = off + nw
-                end
+            if h ~= nil and h ~= ffi.cast("void*", -1) then
+                local wok = write_win32_handle(ffi, k32, h, bytes)
                 k32.CloseHandle(h)
-                if write_ok then return true, nil end
+                if wok then return true, nil end
                 return false, "win32_write_failed"
             end
         end
@@ -313,12 +318,9 @@ function M.delete_file_utf8(path)
     local ok, _, k32 = M.init_win32()
     if ok and k32 then
         local wp = M.utf8_to_wide(path:gsub("/", "\\"))
-        if wp and k32.DeleteFileW(wp) ~= 0 then
-            return true
-        end
+        if wp and k32.DeleteFileW(wp) ~= 0 then return true end
     end
-    local ok_rm = os.remove(path)
-    return ok_rm == true
+    return os.remove(path) == true
 end
 
 function M.remove_dir_utf8(path)
@@ -326,29 +328,9 @@ function M.remove_dir_utf8(path)
     local ok, _, k32 = M.init_win32()
     if ok and k32 then
         local wp = M.utf8_to_wide(path:gsub("/", "\\"))
-        if wp and k32.RemoveDirectoryW(wp) ~= 0 then
-            return true
-        end
+        if wp and k32.RemoveDirectoryW(wp) ~= 0 then return true end
     end
-    local ok_rm = os.remove(path)
-    return ok_rm == true
-end
-
-local function write_win32_handle(ffi, k32, h, bytes)
-    local total = #bytes
-    if total == 0 then return true end
-    local ptr = ffi.cast("const uint8_t*", bytes)
-    local off = 0
-    local written = ffi.new("uint32_t[1]")
-    while off < total do
-        written[0] = 0
-        local chunk = math.min(65536, total - off)
-        local r = k32.WriteFile(h, ptr + off, chunk, written, nil)
-        local nw = tonumber(written[0]) or 0
-        if r == 0 or nw <= 0 then return false end
-        off = off + nw
-    end
-    return true
+    return os.remove(path) == true
 end
 
 function M.append_file_utf8(path, bytes)
@@ -569,8 +551,61 @@ function M.reveal_in_explorer(file_path)
     local w_exe = M.utf8_to_wide("explorer.exe")
     local w_arg = M.utf8_to_wide('/select,"' .. norm .. '"')
     if not (w_op and w_exe and w_arg) then return false end
-    local ok_s = pcall(sh32.ShellExecuteW, nil, w_op, w_exe, w_arg, nil, 1)
-    return ok_s == true
+    return pcall(sh32.ShellExecuteW, nil, w_op, w_exe, w_arg, nil, 1) == true
+end
+
+function M.with_suppressed_error_box(fn)
+    if type(fn) ~= "function" then return nil end
+    if not M.is_windows() then return fn() end
+    local ok_w, _, k32 = M.init_win32()
+    local ok_b, bit = pcall(require, "bit")
+    if not (ok_w and k32 and ok_b and bit) then return fn() end
+    local mask = bit.bor(0x0001, 0x8000) -- SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX
+    local ok_s, old = pcall(k32.SetErrorMode, 0)
+    if ok_s then pcall(k32.SetErrorMode, bit.bor(tonumber(old) or 0, mask)) end
+    local ok_fn, r1, r2, r3, r4 = pcall(fn)
+    if ok_s then pcall(k32.SetErrorMode, tonumber(old) or 0) end
+    if not ok_fn then error(r1, 0) end
+    return r1, r2, r3, r4
+end
+
+function M.probe_dll_load(dll_path)
+    if type(dll_path) ~= "string" or #dll_path == 0 or not M.file_exists(dll_path) then return "missing", 0 end
+    local hdr = M.read_file_utf8(dll_path, 4096)
+    if type(hdr) ~= "string" or #hdr < 64 or hdr:byte(1) ~= 0x4D or hdr:byte(2) ~= 0x5A then return "bad_pe", 0 end
+    local b1, b2, b3, b4 = hdr:byte(61, 64)
+    local pe_off = b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+    if pe_off < 64 or pe_off + 6 > #hdr or hdr:sub(pe_off + 1, pe_off + 4) ~= "PE\0\0" then return "bad_pe", 0 end
+    local m1, m2 = hdr:byte(pe_off + 5, pe_off + 6)
+    if (m1 + m2 * 256) ~= 0x8664 then return "bad_pe", 0 end
+    if not M.is_windows() then return "ok", 0 end
+    local ok_w, ffi, k32 = M.init_win32()
+    if not ok_w or not k32 then return "load_failed", 0 end
+    local wp = M.utf8_to_wide(dll_path:gsub("/", "\\"))
+    if not wp then return "load_failed", 0 end
+    return M.with_suppressed_error_box(function()
+        local h = k32.LoadLibraryExW(wp, nil, 0)
+        if h ~= nil then
+            pcall(k32.FreeLibrary, h)
+            return "ok", 0
+        end
+        local err = tonumber(k32.GetLastError()) or 0
+        if err == 0 and ffi and ffi.errno then err = tonumber(ffi.errno()) or 0 end
+        if err == 4551 then return "sac_blocked_4551", 4551 end
+        return "load_failed", err
+    end)
+end
+
+function M.add_base_dll_dir(dir)
+    if not M.is_windows() or type(dir) ~= "string" or #dir == 0 then return false end
+    local norm = dir:gsub("/", "\\"):gsub("\\+$", "")
+    if not M.dir_exists(norm) then return false end
+    local ok_w, _, k32 = M.init_win32()
+    if not ok_w or not k32 then return false end
+    local wp = M.utf8_to_wide(norm)
+    if not wp then return false end
+    local ok_s, res = pcall(k32.SetDllDirectoryW, wp)
+    return ok_s and res ~= 0
 end
 
 -- === Shared WinINet FFI Client (callable inside love.thread or main thread) ===
@@ -735,6 +770,11 @@ local function kr_wininet_fetch_once(wininet, hNet, url, max_bytes)
     return nil, "wininet_empty", status
 end
 
+local function kr_wininet_is_proxy_err(status)
+    return status == 0 or status == 401 or status == 403 or status == 407
+        or status == 502 or status == 503 or status == 504
+end
+
 local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
     local ua = user_agent or "KR-MP-Updater/2.5"
     local to = tonumber(timeout_ms) or 12000
@@ -750,8 +790,8 @@ local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
         st.wininet, st.hNet = wi, hNet
     end
     local body, tag, status = kr_wininet_fetch_once(st.wininet, st.hNet, url, max_bytes)
-    -- If PRECONFIG (system proxy) failed to connect (e.g. stale/closed local proxy), retry DIRECT once!
-    if not body and tag == "wininet_openurl_fail" and not st.direct then
+    -- If PRECONFIG (system proxy) failed or hit proxy auth/gateway error (401/403/407/502/503/504), retry DIRECT once!
+    if not body and not st.direct and (tag == "wininet_openurl_fail" or kr_wininet_is_proxy_err(status)) then
         local wi2, hNet2 = kr_wininet_open(ua, to, 1)
         if wi2 and hNet2 ~= nil then
             local b2, t2, s2 = kr_wininet_fetch_once(wi2, hNet2, url, max_bytes)
@@ -761,7 +801,9 @@ local function kr_wininet_get(url, max_bytes, user_agent, timeout_ms, state)
                 body, tag, status = b2, "wininet_direct", s2
             else
                 pcall(wi2.InternetCloseHandle, hNet2)
-                if s2 and s2 ~= 0 then tag, status = t2, s2 end
+                if s2 and ((s2 >= 200 and s2 < 300) or ((not status or status == 0) and s2 ~= 0)) then
+                    tag, status = t2, s2
+                end
             end
         end
     end
@@ -873,25 +915,36 @@ local function kr_wininet_post_once(wininet, access_type, url, body_str, content
     return table.concat(chunks), "wininet", status
 end
 
+local function kr_post_needs_direct(rbody, tag, status)
+    if not rbody then
+        return tag == "wininet_open_fail" or tag == "wininet_connect_fail" or tag == "wininet_send_fail"
+    end
+    local st = tonumber(status) or 0
+    if st == 0 or st == 401 or st == 403 or st == 407 or st == 502 or st == 503 or st == 504 then
+        return true
+    end
+    return st >= 400 and (type(rbody) ~= "string" or rbody:match("^%s*(.)") ~= "{")
+end
+
+local function kr_post_direct_is_better(rbody, status, b2, t2, s2)
+    local st1, st2 = tonumber(status) or 0, tonumber(s2) or 0
+    if not rbody then return b2 ~= nil or st2 ~= 0 end
+    if st2 >= 200 and st2 < 300 then return true end
+    if not b2 or st2 == 0 then return false end
+    if st1 == 0 or not kr_post_needs_direct(b2, t2, st2) then return true end
+    local j1 = type(rbody) == "string" and rbody:match("^%s*{") ~= nil
+    local j2 = type(b2) == "string" and b2:match("^%s*{") ~= nil
+    return (not j1) and j2
+end
+
 -- Supports both contract signature kr_wininet_post(url, body, timeout_ms, extra_headers)
 -- and legacy signature kr_wininet_post(url, body, content_type, user_agent, timeout_ms[, extra_headers]).
 local function kr_wininet_post(url, body, timeout_ms, extra_headers, a5, a6)
     local content_type, user_agent, eff_timeout, eff_extra
-    if type(timeout_ms) == "string" then
-        content_type = timeout_ms
+    if type(timeout_ms) == "string" or timeout_ms == nil then
+        if type(timeout_ms) == "string" then content_type = timeout_ms end
         if a5 ~= nil or a6 ~= nil then
-            user_agent = extra_headers
-            eff_timeout = a5
-            if type(a6) == "string" and #a6 > 0 then eff_extra = a6 end
-        elseif type(extra_headers) == "string" and extra_headers:find(":", 1, true) then
-            eff_extra = extra_headers
-        else
-            user_agent = extra_headers
-        end
-    elseif timeout_ms == nil then
-        if a5 ~= nil or a6 ~= nil then
-            user_agent = extra_headers
-            eff_timeout = a5
+            user_agent, eff_timeout = extra_headers, a5
             if type(a6) == "string" and #a6 > 0 then eff_extra = a6 end
         elseif type(extra_headers) == "string" and extra_headers:find(":", 1, true) then
             eff_extra = extra_headers
@@ -904,8 +957,7 @@ local function kr_wininet_post(url, body, timeout_ms, extra_headers, a5, a6)
     end
     local ok_ffi, ffi = pcall(require, "ffi")
     if not ok_ffi or not ffi or ffi.os ~= "Windows" then return nil, "non_windows", 0 end
-    local ok_bit = pcall(require, "bit")
-    if not ok_bit then return nil, "no_bit", 0 end
+    if not pcall(require, "bit") then return nil, "no_bit", 0 end
     pcall(ffi.cdef, [=[
         void* InternetOpenA(const char* lpszAgent, uint32_t dwAccessType, const char* lpszProxy, const char* lpszProxyBypass, uint32_t dwFlags);
         void* InternetConnectA(void* hInternet, const char* lpszServerName, uint16_t nServerPort, const char* lpszUserName, const char* lpszPassword, uint32_t dwService, uint32_t dwFlags, uintptr_t dwContext);
@@ -919,9 +971,9 @@ local function kr_wininet_post(url, body, timeout_ms, extra_headers, a5, a6)
     local ok_lib, wininet = pcall(ffi.load, "wininet")
     if not ok_lib or not wininet then return nil, "wininet_load_fail", 0 end
     local rbody, tag, status = kr_wininet_post_once(wininet, 0, url, body, content_type, user_agent, eff_timeout, eff_extra)
-    if not rbody and (tag == "wininet_open_fail" or tag == "wininet_connect_fail" or tag == "wininet_send_fail") then
+    if kr_post_needs_direct(rbody, tag, status) then
         local b2, t2, s2 = kr_wininet_post_once(wininet, 1, url, body, content_type, user_agent, eff_timeout, eff_extra)
-        if b2 or (s2 and s2 ~= 0) then
+        if kr_post_direct_is_better(rbody, status, b2, t2, s2) then
             return b2, (t2 == "wininet") and "wininet_direct" or t2, s2
         end
     end

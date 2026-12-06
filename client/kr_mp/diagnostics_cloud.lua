@@ -209,9 +209,17 @@ end
 
 function M.get_preview_summary(diag)
     local integ = diag:check_manifest(false)
-    local integ_txt = (integ.status == "clean")
-        and string.format("文件校验:正常(%d)", tonumber(integ.ok_count) or 0)
-        or string.format("文件校验:%s(改%d/缺%d)", tostring(integ.status or "?"), #(integ.modified or {}), #(integ.missing or {}))
+    local integ_txt
+    if integ.status == "clean" then
+        integ_txt = integ.legacy_uh
+            and string.format("文件校验:正常(%d·旧引导器)", tonumber(integ.ok_count) or 0)
+            or string.format("文件校验:正常(%d)", tonumber(integ.ok_count) or 0)
+    elseif integ.status == "modified" and not telemetry.has_non_uh_modification(integ) then
+        integ_txt = string.format("文件校验:正常(%d·引导器差异)", tonumber(integ.ok_count) or 0)
+    else
+        integ_txt = string.format("文件校验:%s(改%d/缺%d)",
+            tostring(integ.status or "?"), #(integ.modified or {}), #(integ.missing or {}))
+    end
     local detail = string.format("v%s · %s · 已自动脱敏(隐藏樱花密钥/用户名/外网IP)", tostring(proto.MOD_VERSION), integ_txt)
     local hint = telemetry.get_live_player_hint(diag.telemetry, diag.boot, integ)
 
@@ -595,6 +603,22 @@ local function sanitize_target_spec(raw)
     return addr, "tcp"
 end
 
+local function utf8_clip_bytes(s, max_bytes)
+    if type(s) ~= "string" or #s <= max_bytes then return tostring(s or "") end
+    local cut = max_bytes
+    while cut > 0 do
+        local b = s:byte(cut)
+        if b < 0x80 or b >= 0xC0 then break end
+        cut = cut - 1
+    end
+    if cut > 0 then
+        local b = s:byte(cut)
+        local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+        cut = ((cut + need - 1) > max_bytes) and (cut - 1) or (cut + need - 1)
+    end
+    return s:sub(1, math.max(0, cut))
+end
+
 function M.handle_http_result(diag, res)
     local u = diag.upload
     if not u then return end
@@ -606,6 +630,15 @@ function M.handle_http_result(diag, res)
     if status >= 200 and status < 300 and type(obj) == "table" and obj.ok == true and type(obj.code) == "string" and #obj.code > 0 then
         M.on_ok(diag, { code = obj.code, bytes = tonumber(obj.bytes) or u._http_bytes or 0 })
         return
+    end
+
+    if type(obj) ~= "table" and status > 0 and diag.boot and diag.boot.log then
+        local secrets = diag._collect_secrets and diag:_collect_secrets() or nil
+        local raw_head = body:sub(1, 200)
+        local safe_head = (diag.sanitize_text and diag.sanitize_text(raw_head, secrets) or raw_head)
+            :gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        diag.boot:log("[DIAG] Non-JSON HTTP error: status=%d tag=%s body=%s",
+            status, tostring(res and res.tag or "?"), utf8_clip_bytes(safe_head, 100))
     end
 
     if type(obj) == "table" and type(obj.error) == "string" and #obj.error > 0 then
@@ -632,20 +665,7 @@ function M.start(diag, lobby, server_addr_override, note_override, reason)
         return false, "busy"
     end
 
-    local use_note = (note_override ~= nil) and tostring(note_override) or tostring(u.note or "")
-    local report, clean_note, meta, reused_prev = M.prepare_upload_report(diag, reason or "cloud_upload", use_note)
-    u.note = use_note
-    u.code = nil
-    u.err = nil
-    u.bytes = 0
-    u.summary_text = nil
-    u._reused_prev = reused_prev
-    u._report_meta = meta
-    u.started_ts = diag_now()
-
-    local packet = { t = "BUG_REPORT", note = clean_note, report = report }
-
-    -- Determine upload destination cleanly:
+    -- Determine upload destination FIRST so we only build & archive the report ONCE with the right budget:
     --   Path A: Reuse active Online Relay TCP if currently connected to a report_ok relay server (and not overridden).
     --   Path B: Built-in zero-config EdgeOne HTTPS POST (default for SakuraFrp / LAN / offline / Android / https:// URL).
     --   Path C: Isolated temporary net_online TCP socket ONLY for an explicit custom host:port relay address.
@@ -658,9 +678,30 @@ function M.start(diag, lobby, server_addr_override, note_override, reason)
         or ""
     local want_spec, want_kind = sanitize_target_spec(raw_want)
 
+    local use_active = (active_online and lobby.server_report_ok == true
+        and (want_spec == "" or (want_kind == "tcp" and want_spec == cur_addr)))
+    local use_https = (not use_active) and (
+        (want_spec == "")
+        or (want_kind == "https")
+        or ((not active_online) and want_spec == "127.0.0.1:17780")
+    )
+
+    -- Build & archive once: use 1.35 MB source budget directly when Path B has native Gzip available.
+    local use_note = (note_override ~= nil) and tostring(note_override) or tostring(u.note or "")
+    local want_budget = (use_https and M.can_gzip()) and MAX_GZIP_SOURCE_JSON_BYTES or MAX_UPLOAD_JSON_BYTES
+    local report, clean_note, meta, reused_prev = M.prepare_upload_report(diag, reason or "cloud_upload", use_note, want_budget)
+    u.note = use_note
+    u.code = nil
+    u.err = nil
+    u.bytes = 0
+    u.summary_text = nil
+    u._reused_prev = reused_prev
+    u._report_meta = meta
+    u.started_ts = diag_now()
+
     -- Path A: Reuse active Online Relay TCP socket with zero room/match disruption
-    if active_online and lobby.server_report_ok == true
-        and (want_spec == "" or (want_kind == "tcp" and want_spec == cur_addr)) then
+    if use_active then
+        local packet = { t = "BUG_REPORT", note = clean_note, report = report }
         u.via = "active"
         u.state = "sending"
         u.server_addr = cur_addr or want_spec
@@ -676,23 +717,14 @@ function M.start(diag, lobby, server_addr_override, note_override, reason)
     end
 
     -- Path B: Built-in zero-config EdgeOne HTTPS POST (never touches SakuraFrp/LAN rooms!)
-    local use_https = (want_spec == "")
-        or (want_kind == "https")
-        or ((not active_online) and want_spec == "127.0.0.1:17780")
     if use_https then
         local target_url = (want_kind == "https") and want_spec or M.get_default_cloud_url()
-        -- When native Gzip is available, rebuild with 1.35 MB source budget so long-match blackboxes
-        -- upload 100% intact (6-8x smaller on the wire, safely under 512 KB wire / 1.5 MB gunzip caps).
-        local https_report = report
-        if M.can_gzip() then
-            local big_rep = M.prepare_upload_report(diag, reason or "cloud_upload", use_note, MAX_GZIP_SOURCE_JSON_BYTES)
-            https_report = big_rep
-        end
-        local body_json = proto.encode({ note = clean_note, report = https_report })
+        local body_json = proto.encode({ note = clean_note, report = report })
         local wire_body, is_gzip, gz_backend = M.try_gzip_compress(body_json)
         if #wire_body > MAX_UPLOAD_JSON_BYTES then
-            -- Compressed payload still over 480 KB wire budget: fall back to strict 480 KB trimmed report
-            body_json = proto.encode({ note = clean_note, report = report })
+            -- Compressed payload still over 480 KB wire budget: trim existing report in-memory (no second build/archive!)
+            local tight_rep = trim_report_to_budget(report, MAX_UPLOAD_JSON_BYTES)
+            body_json = proto.encode({ note = clean_note, report = tight_rep })
             wire_body, is_gzip, gz_backend = M.try_gzip_compress(body_json)
         end
         M.close_temp(diag)
@@ -727,6 +759,7 @@ function M.start(diag, lobby, server_addr_override, note_override, reason)
     end
 
     -- Path C: Isolated temporary non-blocking net_online socket for custom host:port relay
+    local packet = { t = "BUG_REPORT", note = clean_note, report = report }
     u.server_addr = want_spec
     local ok_no, net_online = pcall(require, "kr_mp.net_online")
     if not ok_no or not net_online then

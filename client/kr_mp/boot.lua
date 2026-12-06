@@ -776,6 +776,14 @@ function boot:on_hud_action(action_id, arg)
     if fn then fn(self, arg) end
 end
 
+local TIMSORT_STATUS_TOASTS = {
+    sac_blocked_4551 = "检测到 render_timsort.dll 被 Win11 智能应用控制拦截，已自动切换内置渲染排序，可正常游玩",
+    bad_pe = "检测到游戏目录 render_timsort.dll 缺失或损坏，已自动启用兜底渲染排序（建议重新完整解压原游戏）",
+    missing = "检测到游戏目录 render_timsort.dll 缺失或损坏，已自动启用兜底渲染排序（建议重新完整解压原游戏）",
+    load_failed = "render_timsort.dll 加载失败，已自动切换内置渲染排序，可正常游玩",
+}
+boot._TIMSORT_STATUS_TOASTS = TIMSORT_STATUS_TOASTS
+
 local function lock_boot_60hz()
     local prev_draw_fps = DRAW_FPS
     local prev_param_fps = main and main.params and main.params.fps
@@ -955,6 +963,12 @@ function boot:init(source)
     -- Wrap LÖVE callbacks only after all fatal core modules loaded cleanly (prevents dangling wrappers on rollback)
     self:wrap_love_callbacks()
 
+    local ts_status = self.hooks and self.hooks.render_timsort_status
+    local ts_toast = (ts_status and ts_status ~= "ok") and (TIMSORT_STATUS_TOASTS[ts_status] or TIMSORT_STATUS_TOASTS.load_failed) or nil
+    if ts_toast then
+        self:log("[RENDER] %s (status=%s, err=%s)", ts_toast, tostring(ts_status), tostring(self.hooks.render_timsort_err))
+    end
+
     local rb = _G.KR_MP_OTA_ROLLED_BACK
     if type(rb) == "table" then
         _G.KR_MP_OTA_ROLLED_BACK = nil
@@ -962,6 +976,8 @@ function boot:init(source)
             tostring(rb.version), proto.MOD_VERSION, tostring(rb.reason))
         overlay:show_toast(string.format("检测到热更版本 v%s 启动异常，已自动回滚至稳定版 v%s！",
             tostring(rb.version), proto.MOD_VERSION), 7.0)
+    elseif ts_toast then
+        overlay:show_toast(ts_toast, 7.5)
     elseif proto.is_android() then
         overlay:show_toast("王国保卫战 FL 联机补丁已就绪！点左上角「联机大厅」即可双人开黑！", 4.5)
     else

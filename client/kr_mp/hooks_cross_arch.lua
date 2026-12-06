@@ -17,6 +17,7 @@ local M = {}
 local math_sqrt = math.sqrt
 local math_ceil = math.ceil
 local math_floor = math.floor
+local math_huge = math.huge
 local det_sin = det_math.det_sin
 local det_cos = det_math.det_cos
 local det_atan2 = det_math.det_atan2
@@ -148,14 +149,28 @@ local function install_vector_xarch_guards(hooks, V)
     end
 end
 
-local function cmp_nearest_node(a, b)
-    local da = math_floor((a[4] or 0) * 1e6 + 0.5)
-    local db = math_floor((b[4] or 0) * 1e6 + 0.5)
-    if da ~= db then return da < db end
-    if (a[1] or 0) ~= (b[1] or 0) then return (a[1] or 0) < (b[1] or 0) end
-    if (a[2] or 0) ~= (b[2] or 0) then return (a[2] or 0) < (b[2] or 0) end
-    return (a[3] or 0) < (b[3] or 0)
+local function quantize_nearest_dist(d)
+    if type(d) ~= "number" or d ~= d or d == math_huge then
+        return math_huge
+    end
+    if d == -math_huge then
+        return -math_huge
+    end
+    return math_floor(d * 1e6 + 0.5)
 end
+
+local function cmp_nearest_node(a, b)
+    local da = quantize_nearest_dist(a and a[4])
+    local db = quantize_nearest_dist(b and b[4])
+    if da ~= db then return da < db end
+    local pi_a, pi_b = (a and a[1]) or 0, (b and b[1]) or 0
+    if pi_a ~= pi_b then return pi_a < pi_b end
+    local spi_a, spi_b = (a and a[2]) or 0, (b and b[2]) or 0
+    if spi_a ~= spi_b then return spi_a < spi_b end
+    return ((a and a[3]) or 0) < ((b and b[3]) or 0)
+end
+
+M.cmp_nearest_node = cmp_nearest_node
 
 local function install_path_db_xarch_guards(hooks, P)
     if type(P) ~= "table" then return end
@@ -188,8 +203,8 @@ local function install_path_db_xarch_guards(hooks, P)
 
     if type(P.nearest_nodes) == "function" then
         hooks.wrap_once(P, "nearest_nodes", "det_xarch_nn", function(orig_nn)
-            return function(self_p, a1, a2, a3, a4, a5, a6)
-                local nodes = orig_nn(self_p, a1, a2, a3, a4, a5, a6)
+            return function(self_p, a1, a2, a3, a4, a5, a6, a7, a8)
+                local nodes = orig_nn(self_p, a1, a2, a3, a4, a5, a6, a7, a8)
                 if hooks:is_sync_active() and type(nodes) == "table" and #nodes > 1 then
                     stable_sort(nodes, cmp_nearest_node)
                 end
@@ -500,8 +515,13 @@ function M.install(hooks)
         if ok_p then P_main = p end
     end
     if type(P_main) == "table" then seen_path_dbs[P_main] = true end
-    if type(package.loaded["path_db_123"]) == "table" then
-        seen_path_dbs[package.loaded["path_db_123"]] = true
+    local P_123 = package.loaded["path_db_123"]
+    if type(P_123) ~= "table" then
+        local ok_p123, p123 = pcall(require, "path_db_123")
+        if ok_p123 and type(p123) == "table" then P_123 = p123 end
+    end
+    if type(P_123) == "table" then
+        seen_path_dbs[P_123] = true
     end
     for P_tbl in orig_pairs(seen_path_dbs) do
         install_path_db_xarch_guards(hooks, P_tbl)

@@ -16,6 +16,19 @@ local function get_commands()
     return _commands_mod
 end
 
+local _ui_sprites_mod = nil
+local function get_safe_insets(sw, sh)
+    if _ui_sprites_mod == nil then
+        local ok, m = pcall(require, "kr_mp.ui_sprites")
+        _ui_sprites_mod = (ok and type(m) == "table") and m or false
+    end
+    if _ui_sprites_mod and type(_ui_sprites_mod.get_safe_insets) == "function" then
+        return _ui_sprites_mod.get_safe_insets(sw, sh)
+    end
+    sw, sh = tonumber(sw) or 960, tonumber(sh) or 540
+    return { l = 0, r = 0, t = 0, b = 0, safe_x = 0, safe_y = 0, safe_w = sw, safe_h = sh }
+end
+
 local M = {}
 
 local GOLD_REQ_COOLDOWN_SEC = 1.5
@@ -492,10 +505,17 @@ function M.draw_teammate_hud(coop, G, sw_scr, sh_scr, bs, badge_font)
         widths[i] = math.ceil(w)
         total_w = total_w + widths[i] + ((i > 1) and gap or 0)
     end
+    local ins = get_safe_insets(sw_scr, sh_scr)
+    local safe_l = math.max(10 * bs, (ins.l or 0) + 6 * bs)
+    local safe_r = math.max(10 * bs, (ins.r or 0) + 6 * bs)
+    local safe_t = math.max(54 * bs, (ins.t or 0) + 54 * bs)
+    local safe_b = math.max(12 * bs, (ins.b or 0) + 8 * bs)
     local bh = math.floor(21 * bs + 0.5)
-    local bx = math.floor(math.max(10 * bs, math.min(sw_scr - total_w - 10 * bs, (anchor_x or (12 * bs)))))
-    local by = math.floor(math.max(54 * bs, math.min(sh_scr - bh - 12 * bs,
-        anchor_y and (anchor_y - bh - 5 * bs) or (sh_scr - bh - 112 * bs))))
+    local fb_x = math.max(12 * bs, (ins.l or 0) + 8 * bs)
+    local fb_y = sh_scr - bh - math.max(112 * bs, (ins.b or 0) + 112 * bs)
+    local bx = math.floor(math.max(safe_l, math.min(sw_scr - total_w - safe_r, (anchor_x or fb_x))))
+    local by = math.floor(math.max(safe_t, math.min(sh_scr - bh - safe_b,
+        anchor_y and (anchor_y - bh - 5 * bs) or fb_y)))
 
     G.setColor(10, 14, 22, 214)
     G.rectangle("fill", bx, by, total_w, bh, 6 * bs, 6 * bs)
@@ -527,9 +547,9 @@ function M.draw_teammate_hud(coop, G, sw_scr, sh_scr, bs, badge_font)
         local cw_btn = math.ceil(lw + pad_x * 2 + 4 * bs)
         local cb_x = bx + total_w + math.floor(7 * bs + 0.5)
         local cb_y = by
-        if cb_x + cw_btn > sw_scr - 10 * bs then
+        if cb_x + cw_btn > sw_scr - safe_r then
             cb_x = bx
-            cb_y = math.max(54 * bs, by - bh - math.floor(5 * bs + 0.5))
+            cb_y = math.max(safe_t, by - bh - math.floor(5 * bs + 0.5))
         end
         local cr, cg, cb = (dst_pid == 1) and 76 or 255, (dst_pid == 1) and 188 or 96, (dst_pid == 1) and 255 or 92
         G.setColor(24, 16, 10, 232)

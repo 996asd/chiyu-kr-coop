@@ -962,20 +962,27 @@ function chat:draw(lobby, coop)
         ui.end_transform()
     else
         local scale = ui.compute_hud_scale(sw, sh)
+        local ins = (ui and type(ui.get_safe_insets) == "function") and ui.get_safe_insets(sw, sh)
+            or { l = 0, r = 0, t = 0, b = 0, safe_x = 0, safe_y = 0, safe_w = sw, safe_h = sh }
         local vsw, vsh = sw / scale, sh / scale
         local fm = ui.make_font_map(scale)
         local mx, my = raw_mx / scale, raw_my / scale
         ui.begin_transform(scale, 0, 0)
-        local bottom_y = math.max(245, math.floor(vsh - 126))
+        local left_x = math.max(12, math.floor((ins.l or 0) / scale) + 8)
+        local right_pad = math.max(12, math.floor((ins.r or 0) / scale) + 8)
+        local bot_ins, top_ins = math.floor((ins.b or 0) / scale), math.floor((ins.t or 0) / scale)
+        local bottom_y = math.max(245, math.floor(vsh - bot_ins - 126))
         if self.input_open then
-            local dw = math.min(324, math.max(240, math.floor(vsw - 24)))
-            local dh = math.min(198, math.max(150, bottom_y - 62))
-            local dx, dy = 12, ime_win.compute_android_chat_drawer_y("battle", bottom_y - dh, dh, vsh)
-            draw_chat_drawer(self, G, T, fm, scale, 0, 0, dx, dy, dw, dh, "battle", mx, my, now)
+            local dw = math.min(324, math.max(240, math.floor(vsw - left_x - right_pad)))
+            local dh = math.min(198, math.max(150, bottom_y - top_ins - 62))
+            local dy = ime_win.compute_android_chat_drawer_y("battle", bottom_y - dh, dh, vsh)
+            if top_ins > 0 then dy = math.max(dy, top_ins + 8) end
+            draw_chat_drawer(self, G, T, fm, scale, 0, 0, left_x, dy, dw, dh, "battle", mx, my, now)
         else
             self._panel_rect = nil
             self._buttons = {}
-            draw_passive_feed(self, G, T, fm, scale, 12, bottom_y, math.min(316, math.floor(vsw * 0.42)), now)
+            local feed_w = math.min(316, math.floor(math.min(vsw * 0.42, vsw - left_x - right_pad)))
+            draw_passive_feed(self, G, T, fm, scale, left_x, bottom_y, feed_w, now)
         end
         ui.end_transform()
     end

@@ -80,15 +80,62 @@ local proto = require("kr_mp.proto")
 
 local _tf = { s = 1, ox = 0, oy = 0 }
 
+-- Safe-area insets (physical screen px): 0 on desktop; Android merges love.window.getSafeArea()
+-- cutout bounds with rounded-corner floor margins (LÖVE Android APK lacks getRoundedCorner).
+function ui.get_safe_insets(sw, sh, opts)
+    if not (tonumber(sw) and tonumber(sh)) then
+        local G = love and love.graphics
+        local dw, dh
+        if G and G.getDimensions then dw, dh = G.getDimensions()
+        elseif G then dw, dh = G.getWidth and G.getWidth(), G.getHeight and G.getHeight() end
+        sw, sh = tonumber(sw) or dw, tonumber(sh) or dh
+    end
+    sw = math.max(1, math.floor((tonumber(sw) or 960) + 0.5))
+    sh = math.max(1, math.floor((tonumber(sh) or 540) + 0.5))
+    local o = (type(opts) == "table") and opts or nil
+    local is_and
+    if o and o.is_android ~= nil then
+        is_and = (o.is_android == true)
+    else
+        local ok_o, osn = (not proto.is_android()) and love and love.system and love.system.getOS and pcall(love.system.getOS)
+        is_and = proto.is_android() or (ok_o == true and osn == "Android")
+    end
+    if not is_and then return { l = 0, r = 0, t = 0, b = 0, safe_x = 0, safe_y = 0, safe_w = sw, safe_h = sh } end
+    local cut_l, cut_r, cut_t, cut_b, ok_sa, sx, sy, rw, rh = 0, 0, 0, 0, false, nil, nil, nil, nil
+    if o and type(o.safe_area) == "table" then
+        ok_sa, sx, sy, rw, rh = true, o.safe_area[1], o.safe_area[2], o.safe_area[3], o.safe_area[4]
+    elseif love and love.window and love.window.getSafeArea then
+        ok_sa, sx, sy, rw, rh = pcall(love.window.getSafeArea)
+    end
+    sx, sy, rw, rh = tonumber(sx), tonumber(sy), tonumber(rw), tonumber(rh)
+    if ok_sa and sx and sy and rw and rh and sx == sx and sy == sy and rw == rw and rh == rh
+        and rw > 0 and rh > 0 and rw <= sw + 2 and rh <= sh + 2
+        and sx >= -2 and sy >= -2 and (sx + rw) <= sw + 2 and (sy + rh) <= sh + 2 then
+        cut_l, cut_t = math.max(0, math.floor(sx + 0.5)), math.max(0, math.floor(sy + 0.5))
+        cut_r, cut_b = math.max(0, math.floor(sw - (sx + rw) + 0.5)), math.max(0, math.floor(sh - (sy + rh) + 0.5))
+    end
+    local wide = (sw / sh) >= 1.85
+    local min_x = wide and math.floor(math.max(24, math.min(sw * 0.032, 48))) or math.floor(math.min(sw * 0.012, 16))
+    local min_y = wide and math.floor(math.max(8, math.min(sh * 0.018, 18))) or math.floor(math.min(sh * 0.010, 10))
+    local l, r = math.max(cut_l, min_x), math.max(cut_r, min_x)
+    local t, b = math.max(cut_t, min_y), math.max(cut_b, min_y)
+    local max_lr, max_tb = math.floor(sw * 0.35), math.floor(sh * 0.35)
+    if (l + r) > max_lr and (l + r) > 0 then local k = max_lr / (l + r); l, r = math.floor(l * k), math.floor(r * k) end
+    if (t + b) > max_tb and (t + b) > 0 then local k = max_tb / (t + b); t, b = math.floor(t * k), math.floor(b * k) end
+    return { l = l, r = r, t = t, b = b, safe_x = l, safe_y = t, safe_w = sw - l - r, safe_h = sh - t - b }
+end
+
 -- Responsive scale for the 780x486 Ironhide War-Table Lobby (scales cleanly from phone HD to 1080p/2K/4K)
 function ui.compute_lobby_scale(sw, sh)
     sw = tonumber(sw) or 960
     sh = tonumber(sh) or 540
-    local s = math.min((sw * 0.88) / 780, (sh * 0.86) / 486)
+    local ins = ui.get_safe_insets(sw, sh)
+    local eff_w, eff_h = ins.safe_w, ins.safe_h
+    local s = math.min((eff_w * 0.88) / 780, (eff_h * 0.86) / 486)
     if not proto.is_android() then
-        s = math.min((sw * 0.86) / 780, (sh * 0.84) / 486)
+        s = math.min((eff_w * 0.86) / 780, (eff_h * 0.84) / 486)
     end
-    if s < 1.0 and sw >= 812 and sh >= 526 then
+    if s < 1.0 and eff_w >= 812 and eff_h >= 526 then
         s = 1.0
     end
     s = math.floor(s * 20 + 0.5) / 20
@@ -101,21 +148,23 @@ end
 function ui.compute_hud_scale(sw, sh, min_logical_w)
     sw = tonumber(sw) or 960
     sh = tonumber(sh) or 540
+    local ins = ui.get_safe_insets(sw, sh)
+    local eff_w, eff_h = ins.safe_w, ins.safe_h
     local need_w = tonumber(min_logical_w) or 664
     local s = proto.is_android()
-        and math.min(sw / 1060, sh / 570)
-        or math.min(sw / 1180, sh / 660)
-    if s < 1.0 and sw >= need_w and sh >= 420 then
+        and math.min(eff_w / 1060, eff_h / 570)
+        or math.min(eff_w / 1180, eff_h / 660)
+    if s < 1.0 and eff_w >= need_w and eff_h >= 420 then
         s = 1.0
     end
-    if need_w > 0 and sw > 0 and (sw / math.max(0.01, s)) < need_w then
-        s = sw / need_w
+    if need_w > 0 and eff_w > 0 and (eff_w / math.max(0.01, s)) < need_w then
+        s = eff_w / need_w
     end
     s = math.floor(s * 20 + 0.5) / 20
-    if need_w > 0 and sw > 0 and (sw / math.max(0.01, s)) < need_w then
-        s = math.floor((sw / need_w) * 100) / 100
+    if need_w > 0 and eff_w > 0 and (eff_w / math.max(0.01, s)) < need_w then
+        s = math.floor((eff_w / need_w) * 100) / 100
     end
-    local min_s = (need_w > 0 and sw < need_w) and 0.50 or (proto.is_android() and 0.65 or 0.8)
+    local min_s = (need_w > 0 and eff_w < need_w) and 0.50 or (proto.is_android() and 0.65 or 0.8)
     return math.max(min_s, math.min(2.6, s))
 end
 
@@ -198,9 +247,7 @@ ui.SEAL_STYLES = {
 function ui.get_seal_style_info(id)
     id = id or ui.seal_style
     for i = 1, #ui.SEAL_STYLES do
-        if ui.SEAL_STYLES[i].id == id then
-            return ui.SEAL_STYLES[i], i
-        end
+        if ui.SEAL_STYLES[i].id == id then return ui.SEAL_STYLES[i], i end
     end
     return ui.SEAL_STYLES[1], 1
 end
@@ -213,9 +260,9 @@ end
 
 function ui.cycle_seal_style()
     local _, idx = ui.get_seal_style_info(ui.seal_style)
-    local next_idx = (idx % #ui.SEAL_STYLES) + 1
-    ui.seal_style = ui.SEAL_STYLES[next_idx].id
-    return ui.SEAL_STYLES[next_idx]
+    local next_info = ui.SEAL_STYLES[(idx % #ui.SEAL_STYLES) + 1]
+    ui.seal_style = next_info.id
+    return next_info
 end
 
 -- Cached physical-pixel font map keyed by (theme, disp_scale, scale) -> zero per-frame table churn
@@ -457,16 +504,8 @@ function ui.text(text, x, y, col, font, align_w, align)
     G.pop()
 end
 
-local _base_dir = nil
-local _atlas_meta = {}
-local _img_cache = {}
-local _sprite_cache = {}
-local _ext_cache = {}
-local _grad_cache = {}
-local _hero_data = nil
-local _hero_data_tried = false
-local _sound_db = nil
-local _sound_tried = false
+local _base_dir, _hero_data, _hero_data_tried, _sound_db, _sound_tried = nil, nil, false, nil, false
+local _atlas_meta, _img_cache, _sprite_cache, _ext_cache, _grad_cache = {}, {}, {}, {}, {}
 
 local function get_source_base_dir()
     if love and love.filesystem and love.filesystem.getSourceBaseDirectory then
@@ -516,18 +555,11 @@ function ui.play_sfx(kind)
     end
     if not _sound_db then return end
     local map = {
-        click     = "GUIButtonCommon",
-        tab       = "GUINotificationPaperOver",
-        open      = "GUINotificationOpen",
-        close     = "GUINotificationClose",
-        coin      = "GUICoins",
-        stamp     = "GUIButtonCommon",
-        start     = "GUINextWaveReady",
+        click = "GUIButtonCommon", tab = "GUINotificationPaperOver", open = "GUINotificationOpen",
+        close = "GUINotificationClose", coin = "GUICoins", stamp = "GUIButtonCommon", start = "GUINextWaveReady",
     }
     local sid = map[kind] or kind
-    if sid then
-        pcall(_sound_db.queue, _sound_db, sid)
-    end
+    if sid then pcall(_sound_db.queue, _sound_db, sid) end
 end
 
 -- Load external 4x-supersampled PNG plate from kr_mp/assets/<name> (supports both Android game.love & PC loose files)
@@ -941,9 +973,8 @@ function ui.draw_sprite_box(sp, x, y, w, h, opts)
     end
 end
 
-function ui.draw_hero_portrait(hero_idx, x, y, w, h, opts)
-    ui.draw_sprite_box(ui.get_hero_sprite(hero_idx), x, y, w, h, opts)
-end
+function ui.draw_hero_portrait(hero_idx, x, y, w, h, opts) ui.draw_sprite_box(ui.get_hero_sprite(hero_idx), x, y, w, h, opts) end
+function ui.draw_tower_icon(tower_idx, x, y, w, h, opts) ui.draw_sprite_box(ui.get_tower_sprite(tower_idx), x, y, w, h, opts) end
 
 function ui.draw_hero_big_portrait(hero_idx, x, y, w, h, opts)
     local o = {}
@@ -951,10 +982,6 @@ function ui.draw_hero_big_portrait(hero_idx, x, y, w, h, opts)
     if o.cover == nil then o.cover = true end
     if o.align_top == nil then o.align_top = true end
     ui.draw_sprite_box(ui.get_hero_big_sprite(hero_idx), x, y, w, h, o)
-end
-
-function ui.draw_tower_icon(tower_idx, x, y, w, h, opts)
-    ui.draw_sprite_box(ui.get_tower_sprite(tower_idx), x, y, w, h, opts)
 end
 
 function ui.draw_stage_thumb(level_idx, x, y, w, h, opts)

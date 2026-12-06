@@ -25,9 +25,14 @@ local FL_SHARED_SCRIPT_PACKAGES = {
     "custom_scripts_0", "custom_scripts_1", "custom_scripts_2",
     "upgrade_scripts3", "upgrades_FL", "upgrades_lockson",
 }
+local NIL_SENTINEL = {}
+local VOLTAIRE_TEMPLATES = { "hero_voltaire", "hero_voltaire_2" }
 local RUNTIME_MUTATED_TEMPLATES = {
     { name = "decal_light_priestess_skill_a", comps = { "aura" } },
     { name = "b_volt", comps = { "bullet" } },
+    { name = "mini_tesla", fields = { "attack_count" } },
+    { name = "mod_stun_volt", comps = { "modifier" } },
+    { name = "fx_b_volt_hit", comps = { "render" } },
     { name = "dracolich_spine", comps = { "bullet" } },
     { name = "fireball_dracolich", comps = { "bullet" } },
     { name = "mod_shotgun_bullets", comps = { "modifier", "bullet" } },
@@ -69,10 +74,26 @@ function M.disable_jit_fma(hooks)
     return ok
 end
 
+local function get_clone_fn(hooks)
+    if hooks and type(hooks.deep_clone_raw) == "function" then
+        return hooks.deep_clone_raw
+    end
+    local orig_pairs = (hooks and hooks.orig_pairs) or pairs
+    local function clone(v)
+        if type(v) ~= "table" then return v end
+        local out = {}
+        for k, val in orig_pairs(v) do
+            out[k] = clone(val)
+        end
+        return out
+    end
+    return clone
+end
+
 local function restore_table_in_place(dst, src, hooks)
     if type(dst) ~= "table" or type(src) ~= "table" then return end
     local orig_pairs = (hooks and hooks.orig_pairs) or pairs
-    local clone_fn = (hooks and hooks.deep_clone_raw) or function(v) return v end
+    local clone_fn = get_clone_fn(hooks)
     for k, sv in orig_pairs(src) do
         local dv = dst[k]
         if type(sv) == "table" and type(dv) == "table" then
@@ -223,7 +244,8 @@ end
 
 function M.snapshot_clean_templates(hooks, E)
     if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
-    local clone_fn = hooks and hooks.deep_clone_raw
+    local orig_pairs = (hooks and hooks.orig_pairs) or pairs
+    local clone_fn = get_clone_fn(hooks)
     local bk = {
         _entities_ref = E.entities,
         mage_bullets = {},
@@ -256,25 +278,44 @@ function M.snapshot_clean_templates(hooks, E)
         bk.ashbite.armor_sunder = ma.dps.armor_sunder
         bk.ashbite.has_mod = true
     end
-    if clone_fn then
-        for i = 1, #RUNTIME_MUTATED_TEMPLATES do
-            local spec = RUNTIME_MUTATED_TEMPLATES[i]
-            local t = E:get_template(spec.name)
-            if type(t) == "table" then
-                local saved = {}
+    for i = 1, #RUNTIME_MUTATED_TEMPLATES do
+        local spec = RUNTIME_MUTATED_TEMPLATES[i]
+        local t = E:get_template(spec.name)
+        if type(t) == "table" then
+            local saved_comps = nil
+            if spec.comps then
                 for j = 1, #spec.comps do
                     local ck = spec.comps[j]
                     if type(t[ck]) == "table" then
-                        saved[ck] = clone_fn(t[ck])
+                        if not saved_comps then saved_comps = {} end
+                        saved_comps[ck] = clone_fn(t[ck])
                     end
                 end
-                if next(saved) ~= nil then
-                    bk.extra_tpls[spec.name] = saved
+            end
+            local saved_fields = nil
+            if spec.fields then
+                saved_fields = {}
+                for j = 1, #spec.fields do
+                    local fk = spec.fields[j]
+                    local fv = t[fk]
+                    if fv == nil then
+                        saved_fields[fk] = NIL_SENTINEL
+                    elseif type(fv) == "table" then
+                        saved_fields[fk] = clone_fn(fv)
+                    else
+                        saved_fields[fk] = fv
+                    end
                 end
+            end
+            if saved_comps or saved_fields then
+                bk.extra_tpls[spec.name] = {
+                    comps = saved_comps,
+                    fields = saved_fields,
+                }
             end
         end
     end
-    for name, t in hooks.orig_pairs(E.entities) do
+    for name, t in orig_pairs(E.entities) do
         if type(t) == "table" and type(t.bullet) == "table" then
             if t.bullet.damage_min_config ~= nil or t.bullet.damage_max_config ~= nil then
                 bk.cfg_bullets[name] = {
@@ -294,13 +335,51 @@ function M.snapshot_clean_templates(hooks, E)
     M.snapshot_clean_singletons(hooks)
 end
 
+-- Fix FL 8.2.0 hero_voltaire.level_up reading undeclared global `_G.sl` instead of local `l`
+-- (game_scripts-1-rebbborn.lua:4588 & scripts_UH.lua:1601), which causes XP desync when one peer
+-- previously ran hero_denas.level_up (leaking `_G.sl = 1..3`) while the other peer has `_G.sl == nil`.
+function M.patch_voltaire_level_up(hooks, E)
+    if not (hooks and hooks.wrap_once and type(E) == "table" and type(E.get_template) == "function") then
+        return
+    end
+    for i = 1, #VOLTAIRE_TEMPLATES do
+        local t = E:get_template(VOLTAIRE_TEMPLATES[i])
+        if type(t) == "table" and type(t.hero) == "table" and type(t.hero.fn_level_up) == "function" then
+            hooks.wrap_once(t.hero, "fn_level_up", "det_voltaire_level_up", function(orig_lu)
+                return function(this, store, initial)
+                    local res = orig_lu(this, store, initial)
+                    local h = this and this.hero
+                    local s = h and h.skills and h.skills.tesla
+                    if type(s) == "table" then
+                        local ov = this._mp_skill_overrides and this._mp_skill_overrides.tesla
+                        if ov == 0 then
+                            s.level = 0
+                        elseif type(s.xp_level_steps) == "table" and h.level ~= nil then
+                            local l = s.xp_level_steps[h.level]
+                            if l ~= nil then
+                                s.level = l
+                            end
+                        end
+                    end
+                    return res
+                end
+            end)
+        end
+    end
+end
+
 function M.reset_dirty_templates(hooks, E)
+    -- Clear FL 8.2.0 leaked skill-level global (`hero_denas.level_up` omits `local sl`).
+    _G.sl = nil
     M.restore_clean_singletons(hooks)
     if not E or type(E.entities) ~= "table" or type(E.get_template) ~= "function" then return end
+    local orig_pairs = (hooks and hooks.orig_pairs) or pairs
     if not clean_tpl_backups or clean_tpl_backups._entities_ref ~= E.entities then
         M.snapshot_clean_templates(hooks, E)
     end
+    M.patch_voltaire_level_up(hooks, E)
     if not clean_tpl_backups then return end
+    local clone_fn = get_clone_fn(hooks)
     for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
         local t = E:get_template(bn)
         local bk = clean_tpl_backups.mage_bullets[bn]
@@ -323,24 +402,43 @@ function M.reset_dirty_templates(hooks, E)
         local ma = E:get_template("mod_ashbite_skill_b_burn")
         if ma and ma.dps then ma.dps.armor_sunder = clean_tpl_backups.ashbite.armor_sunder end
     end
-    for name, saved in hooks.orig_pairs(clean_tpl_backups.extra_tpls or {}) do
+    for name, saved in orig_pairs(clean_tpl_backups.extra_tpls or {}) do
         local t = E:get_template(name)
         if type(t) == "table" then
-            for ck, sval in hooks.orig_pairs(saved) do
-                if type(t[ck]) == "table" then
-                    restore_table_in_place(t[ck], sval, hooks)
+            if saved.comps then
+                for ck, sval in orig_pairs(saved.comps) do
+                    if type(t[ck]) == "table" then
+                        restore_table_in_place(t[ck], sval, hooks)
+                    else
+                        t[ck] = clone_fn(sval)
+                    end
+                end
+            end
+            if saved.fields then
+                for fk, fval in orig_pairs(saved.fields) do
+                    if fval == NIL_SENTINEL then
+                        t[fk] = nil
+                    elseif type(fval) == "table" then
+                        if type(t[fk]) == "table" then
+                            restore_table_in_place(t[fk], fval, hooks)
+                        else
+                            t[fk] = clone_fn(fval)
+                        end
+                    else
+                        t[fk] = fval
+                    end
                 end
             end
         end
     end
-    for name, bk in hooks.orig_pairs(clean_tpl_backups.cfg_bullets) do
+    for name, bk in orig_pairs(clean_tpl_backups.cfg_bullets) do
         local t = E:get_template(name)
         if t and t.bullet then
             t.bullet.damage_min = bk.min
             t.bullet.damage_max = bk.max
         end
     end
-    for name, t in hooks.orig_pairs(E.entities) do
+    for name, t in orig_pairs(E.entities) do
         if type(t) == "table" and type(t.bullet) == "table" then
             local mb = clean_tpl_backups.mages_l4b and clean_tpl_backups.mages_l4b[name]
             if mb then
@@ -366,6 +464,7 @@ end
 
 local function refresh_after_entity_db_load(hooks, self_e)
     M.snapshot_clean_templates(hooks, self_e)
+    M.patch_voltaire_level_up(hooks, self_e)
     cross_arch.install(hooks)
     if hooks and hooks.refresh_runtime_hooks then
         hooks:refresh_runtime_hooks()

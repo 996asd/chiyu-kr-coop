@@ -3,15 +3,67 @@
 local prng = require("kr_mp.prng")
 local fl_env = require("kr_mp.hooks_fl_env")
 local cross_arch = require("kr_mp.hooks_cross_arch")
+local ok_ffi_mod, ffi_mod = pcall(require, "ffi")
 
 local M = {}
 
+-- Stable O(N log N) merge sort over 0-indexed FFI struct slice [left, right) reusing tmp buffer.
+-- Fixes FL 8.2.0 systems.lua:4638 calling 3-arg ULH.ffi_timsort with 4 args (arr, tmp, 0, n) when render_timsort.dll fails to load.
+local function ffi_stable_merge_sort(ffi, arr, tmp, left, right, cmp, elem_size)
+    if right - left <= 1 then return end
+    local mid = math.floor((left + right) / 2)
+    ffi_stable_merge_sort(ffi, arr, tmp, left, mid, cmp, elem_size)
+    ffi_stable_merge_sort(ffi, arr, tmp, mid, right, cmp, elem_size)
+    if not cmp(arr[mid], arr[mid - 1]) then return end
+    local i, j, k = left, mid, left
+    while i < mid and j < right do
+        if not cmp(arr[j], arr[i]) then
+            ffi.copy(tmp + k, arr + i, elem_size)
+            i = i + 1
+        else
+            ffi.copy(tmp + k, arr + j, elem_size)
+            j = j + 1
+        end
+        k = k + 1
+    end
+    if i < mid then
+        ffi.copy(tmp + k, arr + i, (mid - i) * elem_size)
+    elseif j < right then
+        ffi.copy(tmp + k, arr + j, (right - j) * elem_size)
+    end
+    ffi.copy(arr + left, tmp + left, (right - left) * elem_size)
+end
+
 -- Dedicated deterministic wrapper for sys.render:
--- 1) on_insert uses sim PRNG for non-local entities (so s.random_ts stays 100% synced), visual PRNG for local ones.
--- 2) prepare_frame runs at render FPS and must NEVER mutate simulation-read sprite fields (runs/frame_idx/sync_flag/hidden).
+-- 1) init wraps self.ffi_sort to accept both 4-arg (arr, tmp, left, right) and 3-arg (arr, n, cmp) calls.
+-- 2) on_insert uses sim PRNG for non-local entities (so s.random_ts stays 100% synced), visual PRNG for local ones.
+-- 3) prepare_frame runs at render FPS and must NEVER mutate simulation-read sprite fields (runs/frame_idx/sync_flag/hidden).
 local function wrap_render_system(hooks, S_sys, E)
     local rsys = S_sys and S_sys.render
     if not rsys then return end
+    hooks.wrap_once(rsys, "init", "compat_ffi_sort", function(orig_init)
+        return function(self_r, store, ...)
+            local res = orig_init(self_r, store, ...)
+            local orig_sort = self_r and self_r.ffi_sort
+            if self_r and (type(orig_sort) == "function" or type(self_r.ffi_cmp) == "function") then
+                self_r.ffi_sort = function(a1, a2, a3, a4)
+                    if type(a2) == "cdata" and type(a3) == "number" and type(a4) == "number" then
+                        local left, right = math.floor(a3), math.floor(a4)
+                        if not a1 or right - left <= 1 then return end
+                        local cmp = self_r.ffi_cmp
+                        if type(cmp) == "function" and ok_ffi_mod and ffi_mod then
+                            ffi_stable_merge_sort(ffi_mod, a1, a2, left, right, cmp, ffi_mod.sizeof(a1[left]))
+                        end
+                        return
+                    end
+                    if type(orig_sort) == "function" then
+                        return orig_sort(a1, a2, a3)
+                    end
+                end
+            end
+            return res
+        end
+    end)
     hooks.wrap_once(rsys, "on_insert", "det_render", function(orig_ins)
         return function(self_r, entity, store)
             local is_loc = not entity or entity._kr_mp_local or hooks.is_isolated_main_script_entity(entity)

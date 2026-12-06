@@ -7,6 +7,7 @@ local perf = require("kr_mp.hooks_perf")
 local det_math = require("kr_mp.det_math")
 local cross_arch = require("kr_mp.hooks_cross_arch")
 local state_hash = require("kr_mp.state_hash")
+local win_util = require("kr_mp.win_util")
 
 local M = {}
 
@@ -857,11 +858,27 @@ local function install_catchup_audio_guard(hooks, sound_db_ref)
 end
 
 function M.install_simulation(hooks)
-    local sim = require("simulation")
+    if win_util.is_windows() then
+        local dll_path = win_util.get_base_dir() .. "\\render_timsort.dll"
+        local ts_status, ts_err = win_util.probe_dll_load(dll_path)
+        hooks.render_timsort_status = ts_status
+        hooks.render_timsort_err = ts_err
+        if ts_status ~= "ok" and hooks.boot and hooks.boot.log then
+            hooks.boot:log("[RENDER] render_timsort.dll probe: status=%s err=%s path=%s",
+                tostring(ts_status), tostring(ts_err), dll_path)
+        end
+    end
+    local sim = win_util.with_suppressed_error_box(function()
+        return require("simulation")
+    end)
     if not sim then return end
 
     local km = require("klua.macros")
     local E = require("entity_db")
+    local S_loaded = package.loaded["systems"]
+    if type(S_loaded) == "table" then
+        compat.wrap_render_system(hooks, S_loaded, E)
+    end
 
     if not install_sim_init_hook(hooks, sim, E) then return end
     install_catchup_audio_guard(hooks)

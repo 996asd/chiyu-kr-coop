@@ -293,7 +293,14 @@ local function draw_room_footer(ctx, y, is_host, link_ok)
     local sw_x = cx + main_w + 8
     local chat_x = sw_w > 0 and (sw_x + sw_w + 8) or (cx + main_w + 8)
     local rep_x = chat_x + chat_w + 8
-    local disc_lbl = lobby.transport:is_online() and "公网连接断开 · 重连中..." or "已与房主断开连接"
+    local disc_lbl
+    if lobby.transport:is_online() then
+        disc_lbl = lobby.online_reconnecting_room and "公网连接断开 · 重连中..." or "已与服务器断开连接"
+    elseif is_host then
+        disc_lbl = "房间监听已关闭"
+    else
+        disc_lbl = "已与房主断开连接"
+    end
     if is_host then
         local can_start = link_ok and lobby.peer_connected
         if not link_ok then
@@ -468,10 +475,18 @@ function M.draw(lobby)
     local G = love.graphics
     local T = ui.THEME
     local sw, sh = G.getWidth(), G.getHeight()
+    local ins = (ui and type(ui.get_safe_insets) == "function")
+        and ui.get_safe_insets(sw, sh)
+        or { l = 0, r = 0, t = 0, b = 0, safe_x = 0, safe_y = 0, safe_w = sw, safe_h = sh }
     local scale = ui.compute_lobby_scale(sw, sh)
     local pw, ph = 780, 486
-    local ox = math.floor((sw - pw * scale) * 0.5)
-    local oy = math.max(math.floor(28 * scale), math.floor((sh - ph * scale) * 0.5 + 12 * scale))
+    local ox = math.floor(ins.safe_x + (ins.safe_w - pw * scale) * 0.5)
+    local close_overhang_r = math.ceil(10 * scale)
+    if (ins.l > 0 or ins.r > 0) and (ox + pw * scale + close_overhang_r) > (ins.safe_x + ins.safe_w) then
+        ox = math.max(ins.safe_x, math.floor(ins.safe_x + ins.safe_w - pw * scale - close_overhang_r))
+    end
+    local oy = math.max(ins.safe_y + math.floor(28 * scale),
+        math.floor(ins.safe_y + (ins.safe_h - ph * scale) * 0.5 + 12 * scale))
     local focus_ly = lobby._focus_rect_logical and lobby._focus_rect_logical.y or nil
     oy = ime_win.compute_android_lobby_oy(oy, scale, sh, lobby.focused_field, focus_ly)
     local px, py = 0, 0

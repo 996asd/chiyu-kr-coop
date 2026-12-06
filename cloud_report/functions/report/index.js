@@ -199,14 +199,65 @@ function cleanNote(raw) {
   return raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, 200);
 }
 
+function normalizeArch(raw) {
+  if (typeof raw !== "string") return "";
+  const low = raw.trim().toLowerCase();
+  if (!low || low === "unknown" || low === "?") return "";
+  if (low === "x86_64" || low === "x64" || low === "amd64" || low === "win64") return "x86_64";
+  if (low === "arm64" || low === "aarch64" || low === "arm64-v8a") return "arm64";
+  if (low === "x86" || low === "i386" || low === "i686" || low === "win32") return "x86";
+  if (low === "arm" || low === "armeabi-v7a" || low === "armv7") return "arm";
+  return low.slice(0, 24);
+}
+
 function inferArch(envObj, osName) {
-  if (envObj && typeof envObj.arch === "string" && envObj.arch.trim()) {
-    return envObj.arch.trim().slice(0, 24);
-  }
-  const low = String(osName || "").toLowerCase();
-  if ((envObj && envObj.is_android) || low === "android") return "arm64";
+  const explicit = normalizeArch(envObj && envObj.arch);
+  if (explicit) return explicit;
+  if (envObj && envObj.is_android) return "arm64";
+  const low = String(osName || "").trim().toLowerCase();
+  if (low === "android" || low === "ios") return "arm64";
   if (low === "windows") return "x86_64";
-  return String(osName || "").slice(0, 24);
+  return "";
+}
+
+function hasNonUhModification(integ) {
+  if (!integ || typeof integ !== "object" || integ.status !== "modified") return false;
+  const mods = Array.isArray(integ.modified) ? integ.modified : [];
+  const miss = Array.isArray(integ.missing) ? integ.missing : [];
+  if (miss.length > 0) return true;
+  if (mods.length === 0) return true;
+  for (const item of mods) {
+    const clean = String(item || "").replace(/\([^)]*\)$/, "").replace(/\\/g, "/").trim().toLowerCase();
+    if (clean && clean !== "uh.lua" && !clean.endsWith("/uh.lua")) return true;
+  }
+  return false;
+}
+
+function extractCrashLocFallback(tb) {
+  if (typeof tb !== "string" || !tb) return "";
+  const lines = tb.split(/\r?\n/);
+  const headMatch = (lines[0] || "").match(/([\w.-]+\.lua):(\d+)/);
+  const isWrapFile = (f) => {
+    const low = String(f || "").toLowerCase();
+    return low === "boot.lua" || low === "hooks.lua";
+  };
+  let firstApp = "";
+  let firstAny = "";
+  for (let i = 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^\s*\[C\]:/.test(ln) || /in function '(?:xpcall|pcall|error|assert)'/i.test(ln)) continue;
+    const m = ln.match(/([\w.-]+\.lua):(\d+)/);
+    if (m) {
+      const loc = `${m[1]}:${m[2]}`;
+      if (!firstAny) firstAny = loc;
+      if (!isWrapFile(m[1]) && !firstApp) firstApp = loc;
+    }
+  }
+  if (headMatch && !isWrapFile(headMatch[1])) return `${headMatch[1]}:${headMatch[2]}`;
+  if (firstApp) return firstApp;
+  if (firstAny) return firstAny;
+  if (headMatch) return `${headMatch[1]}:${headMatch[2]}`;
+  return "";
 }
 
 function toUint8Array(value) {
@@ -513,8 +564,48 @@ export async function onRequest({ request, env }) {
     const revTs = String(Math.max(0, REV_TS_MAX - nowMs)).padStart(13, "0");
     const idxKey = "idx/" + revTs + "_" + code + ".json";
     const envObj = (report.env && typeof report.env === "object") ? report.env : {};
-    const osName = String(envObj.os || "");
-    const modVer = String(envObj.mod_version || "");
+    const sumObj = (report._summary && typeof report._summary === "object") ? report._summary : {};
+    const netObj = (report.network && typeof report.network === "object") ? report.network : {};
+    const matchObj = (report.match && typeof report.match === "object") ? report.match : {};
+    const osName = String(envObj.os || sumObj.os || "");
+    const modVer = String(envObj.mod_version || sumObj.ver || "");
+    const arch = String(normalizeArch(sumObj.arch) || inferArch(envObj, osName) || "");
+    const peerVer = String(sumObj.peer_ver || netObj.peer_mod_ver || "");
+    const peerOs = String(sumObj.peer_os || netObj.peer_os || "");
+    const peerArch = String(
+      normalizeArch(sumObj.peer_arch) ||
+      normalizeArch(netObj.peer_arch) ||
+      inferArch(null, peerOs) ||
+      ""
+    );
+    const mode = String(netObj.mode || matchObj.net_mode || "");
+    const matchSeed = Number(
+      matchObj.seed ?? (report.blackbox && report.blackbox.cfg && report.blackbox.cfg.seed) ?? 0
+    ) || 0;
+    const crashTb = (report.crash && typeof report.crash.traceback === "string") ? report.crash.traceback : "";
+    const hasCrash = crashTb.length > 0;
+    const crashLoc = String(sumObj.crash_loc || (crashTb ? extractCrashLocFallback(crashTb) : "") || "");
+    const fingerprint = String(sumObj.fingerprint || "");
+    const tags = Array.isArray(sumObj.tags) ? sumObj.tags : [];
+    const desyncTick = Number((matchObj.desync && matchObj.desync.tick) || 0) || 0;
+    let envNoise = false;
+    if (typeof sumObj.env_noise === "boolean") {
+      envNoise = sumObj.env_noise;
+    } else if (fingerprint.startsWith("ENV_NOISE:")) {
+      envNoise = true;
+    } else if (tags.includes("ENV_NOISE") || tags.includes("PEER_VERSION_MISMATCH")) {
+      envNoise = true;
+    } else if (modVer && peerVer && modVer !== peerVer) {
+      envNoise = true;
+    } else if (hasNonUhModification(report.integrity)) {
+      envNoise = true;
+    }
+    const envNoiseReason = String(
+      sumObj.env_noise_reason ||
+      (envNoise && modVer && peerVer && modVer !== peerVer ? "peer_version_mismatch" : "") ||
+      (envNoise && hasNonUhModification(report.integrity) ? "modified_client_files" : "") ||
+      ""
+    );
     const summary = {
       code,
       filename: code + ".json",
@@ -523,19 +614,27 @@ export async function onRequest({ request, env }) {
       mod_ver: modVer,
       ver: modVer,
       reason: String(report.reason || ""),
-      level_idx: Number((report.match && report.match.level_idx) || 0) || 0,
-      level_name: String((report.match && report.match.level_name) || ""),
-      seed: Number((report.match && report.match.seed) || 0) || 0,
-      pid: Number((report.match && report.match.pid) || 0) || 0,
-      desync_tick: Number((report.match && report.match.desync && report.match.desync.tick) || 0) || 0,
-      has_crash: Boolean(report.crash && typeof report.crash.traceback === "string" && report.crash.traceback.length > 0),
+      mode,
+      level_idx: Number(matchObj.level_idx || sumObj.level_idx || 0) || 0,
+      level_name: String(matchObj.level_name || sumObj.level || ""),
+      seed: matchSeed,
+      match_seed: matchSeed,
+      pid: Number(matchObj.pid || 0) || 0,
+      desync_tick: desyncTick,
+      has_crash: hasCrash,
+      crash_loc: crashLoc,
       note,
       os: osName,
-      arch: inferArch(envObj, osName),
-      fingerprint: String((report._summary && report._summary.fingerprint) || ""),
-      fp_hash: String((report._summary && report._summary.fp_hash) || ""),
-      desync_first_sub: String((report._summary && report._summary.desync_first_sub) || ""),
-      severity: String((report._summary && report._summary.severity) || ""),
+      arch,
+      peer_ver: peerVer,
+      peer_os: peerOs,
+      peer_arch: peerArch,
+      env_noise: envNoise,
+      env_noise_reason: envNoiseReason,
+      fingerprint,
+      fp_hash: String(sumObj.fp_hash || ""),
+      desync_first_sub: String(sumObj.desync_first_sub || ""),
+      severity: String(sumObj.severity || (hasCrash || desyncTick > 0 ? "critical" : "info")),
       has_blackbox: Boolean(report.blackbox && report.blackbox.cfg),
       compressed: isGzip,
     };

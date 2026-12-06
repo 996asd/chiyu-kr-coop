@@ -126,11 +126,26 @@ function overlay:set_status(state)
     self.state = state or {}
 end
 
+local function get_safe_insets(sw, sh)
+    if ui and type(ui.get_safe_insets) == "function" then
+        return ui.get_safe_insets(sw, sh)
+    end
+    sw = tonumber(sw) or 960
+    sh = tonumber(sh) or 540
+    return { l = 0, r = 0, t = 0, b = 0, safe_x = 0, safe_y = 0, safe_w = sw, safe_h = sh }
+end
+
 local function clamp_mini_pos(self, mx, my, vsw, vsh)
-    local max_x = math.max(6, math.floor((vsw or 960) - MINI_W - 6))
-    local max_y = math.max(6, math.floor((vsh or 540) - MINI_H - 6))
-    local x = math.max(6, math.min(max_x, math.floor((mx or 10) + 0.5)))
-    local y = math.max(6, math.min(max_y, math.floor((my or 10) + 0.5)))
+    local s = (tonumber(self._ui_scale) and self._ui_scale > 0) and self._ui_scale or 1
+    local sw = (love and love.graphics and love.graphics.getWidth and love.graphics.getWidth()) or math.floor((vsw or 960) * s + 0.5)
+    local sh = (love and love.graphics and love.graphics.getHeight and love.graphics.getHeight()) or math.floor((vsh or 540) * s + 0.5)
+    local ins = get_safe_insets(sw, sh)
+    local min_x = math.ceil((ins.l or 0) / s) + 6
+    local min_y = math.ceil((ins.t or 0) / s) + 6
+    local max_x = math.max(min_x, math.floor((vsw or (sw / s)) - math.ceil((ins.r or 0) / s) - MINI_W - 6))
+    local max_y = math.max(min_y, math.floor((vsh or (sh / s)) - math.ceil((ins.b or 0) / s) - MINI_H - 6))
+    local x = math.max(min_x, math.min(max_x, math.floor((mx or (min_x + 4)) + 0.5)))
+    local y = math.max(min_y, math.min(max_y, math.floor((my or (min_y + 4)) + 0.5)))
     return x, y
 end
 
@@ -625,7 +640,7 @@ local function draw_battle_controls(self, G, T, font_map, s, x, y, w, is_p1, is_
     return voice_btn_cx, gold_btn_cx, more_btn_cx
 end
 
-local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_mob, add_btn)
+local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_mob, add_btn, ins, scale)
     local catchup_target = s.mp_catchup_target or 0
     local has_catchup_bar = (s.mp_phase == "CATCHING_UP" and catchup_target > 0)
     -- Debounce brief 16~450ms network micro-jitter so the Battle HUD NEVER flashes/strobes!
@@ -644,11 +659,18 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_m
     if not show_voice_btn then self.voice_panel_open = false end
     if not is_indep then self.gold_panel_open = false end
 
+    local sc = (tonumber(scale) and scale > 0) and scale or (self._ui_scale or 1)
+    local safe_l = (ins and (ins.l or 0) or 0) / sc
+    local safe_r = vsw - ((ins and (ins.r or 0) or 0) / sc)
+    local safe_vw = math.max(1, safe_r - safe_l)
     local base_w = math.max(req_w or 548, show_voice_btn and 640 or 548)
-    local w = math.min(base_w, math.max(req_w or 480, vsw - 16))
-    local x = math.max(8, math.floor((vsw - w) / 2))
-    if vsw >= 920 and x < 180 and (180 + w + 8) <= vsw then x = 180 end
-    local y = 7
+    local w = math.min(base_w, math.max(req_w or 480, safe_vw - 16))
+    local min_x = math.max(8, math.ceil(safe_l) + 4)
+    local max_x = math.max(min_x, math.floor(safe_r - w - 4))
+    local x = math.max(min_x, math.min(max_x, math.floor(safe_l + (safe_vw - w) * 0.5)))
+    local clear_l = math.max(180, math.ceil(safe_l) + 180)
+    if safe_vw >= 920 and x < clear_l and (clear_l + w + 8) <= safe_r then x = clear_l end
+    local y = math.max(7, math.floor((ins and (ins.t or 0) or 0) / sc) + 4)
     local base_h = is_mob and 46 or 42
     local h = has_catchup_bar and (base_h + 24) or (is_alert and (base_h + 22) or base_h)
 
@@ -699,11 +721,11 @@ local function draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_m
     self._last_gold_panel = nil
     self._last_more_panel = nil
     if self.voice_panel_open and show_voice_btn then
-        widgets.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_btn_cx, ptt_btn_offset_y, is_mob, add_btn)
+        widgets.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_btn_cx, ptt_btn_offset_y, is_mob, add_btn, ins, sc)
     elseif self.gold_panel_open and is_indep then
-        widgets.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_cx, ptt_btn_offset_y, add_btn)
+        widgets.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_cx, ptt_btn_offset_y, add_btn, ins, sc)
     elseif self.more_panel_open and is_mob then
-        widgets.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_cx, ptt_btn_offset_y, show_marks_btn, show_voice_btn, now_hud, add_btn)
+        widgets.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_cx, ptt_btn_offset_y, show_marks_btn, show_voice_btn, now_hud, add_btn, ins, sc)
     elseif hud_hover and not has_catchup_bar and not is_alert then
         local tip_y = y + h + 5
         ui.draw_parchment_card(x + 12, tip_y, w - 24, 24, { radius = 6 })
@@ -730,13 +752,14 @@ function overlay:draw()
     local sh = (G.getHeight and G.getHeight()) or 540
     local s = self.state or {}
     local is_mob = proto.is_android()
+    local ins = get_safe_insets(sw, sh)
     local req_w = nil
     if s.mp_active then
         req_w = compute_battle_bar_width(s.mp_econ == "independent", s.mp_tower_mode == "owned", s.mp_voice_ok == true, is_mob)
     end
     local scale = ui.compute_hud_scale(sw, sh, req_w and (req_w + 16) or nil)
-    if req_w and (sw / math.max(0.01, scale)) < (req_w + 16) then
-        scale = math.max(0.45, (sw - 4) / (req_w + 16))
+    if req_w and (ins.safe_w / math.max(0.01, scale)) < (req_w + 16) then
+        scale = math.max(0.45, (ins.safe_w - 4) / (req_w + 16))
     end
     self._ui_scale = scale
     local vsw, vsh = sw / scale, sh / scale
@@ -771,9 +794,9 @@ function overlay:draw()
 
     local x, y, w, h
     if s.mp_active then
-        x, y, w, h = draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_mob, add_btn)
+        x, y, w, h = draw_battle_hud(self, G, T, font_map, s, vsw, mx, my, req_w, is_mob, add_btn, ins, scale)
     else
-        x, y, w, h = widgets.draw_idle_or_replay_hud(G, T, font_map, s, vsw, add_btn)
+        x, y, w, h = widgets.draw_idle_or_replay_hud(G, T, font_map, s, vsw, add_btn, ins, scale)
     end
 
     self.buttons = btns

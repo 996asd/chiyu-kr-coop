@@ -8,6 +8,21 @@ local voice = require("kr_mp.voice")
 local M = {}
 local WRAPPED_ON_ACTION = setmetatable({}, { __mode = "k" })
 
+local function get_safe_insets(sw, sh)
+    if ui and type(ui.get_safe_insets) == "function" then
+        return ui.get_safe_insets(sw, sh)
+    end
+    sw = tonumber(sw) or 960
+    sh = tonumber(sh) or 540
+    return { l = 0, r = 0, t = 0, b = 0, safe_x = 0, safe_y = 0, safe_w = sw, safe_h = sh }
+end
+
+local function clamp_popover_x(px, pw, vsw, ins, sc)
+    local min_x = math.max(8, math.floor(((ins and ins.l) or 0) / sc) + 4)
+    local max_x = math.max(min_x, math.floor(vsw - pw - math.max(8, math.floor(((ins and ins.r) or 0) / sc) + 4)))
+    return math.max(min_x, math.min(max_x, px))
+end
+
 local function trunc_label(s, max_bytes)
     local clean = tostring(s or "")
     if #clean == 0 then return "系统默认" end
@@ -126,11 +141,11 @@ function M.draw_collapsed_badge(self, G, T, font_map, s, vsw, vsh, mx, my)
     self.buttons = {}
 end
 
-function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_btn_cx, ptt_btn_offset_y, is_mob, add_btn)
+function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_btn_cx, ptt_btn_offset_y, is_mob, add_btn, ins, scale)
     ensure_voice_action_hook(self)
+    local sc = (tonumber(scale) and scale > 0) and scale or (font_map and font_map.scale) or 1
     local pw_v, ph_v = 304, 212
-    local px_v = math.floor((voice_btn_cx or (x + w * 0.6)) - pw_v * 0.5)
-    px_v = math.max(8, math.min(vsw - pw_v - 8, px_v))
+    local px_v = clamp_popover_x(math.floor((voice_btn_cx or (x + w * 0.6)) - pw_v * 0.5), pw_v, vsw, ins, sc)
     local py_v = y + h + 6 + ptt_btn_offset_y
     self._last_voice_panel = { x = px_v, y = py_v, w = pw_v, h = ph_v }
 
@@ -274,13 +289,13 @@ function M.draw_voice_popover(self, G, T, font_map, s, vsw, x, y, w, h, voice_bt
 end
 
 -- Compact wood-framed Gold Transfer popover (reuses voice mixer style, NEVER widens the top HUD bar!)
-function M.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_cx, ptt_btn_offset_y, add_btn)
+function M.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_cx, ptt_btn_offset_y, add_btn, ins, scale)
     local gap = type(s.mp_gold_gap) == "table" and tonumber(s.mp_gold_gap.needed) and tonumber(s.mp_gold_gap.needed) > 0
         and s.mp_gold_gap or nil
+    local sc = (tonumber(scale) and scale > 0) and scale or (font_map and font_map.scale) or 1
     local pw_g = 216
     local ph_g = gap and 96 or 64
-    local px_g = math.floor((gold_btn_cx or (x + 170)) - pw_g * 0.5)
-    px_g = math.max(8, math.min(vsw - pw_g - 8, px_g))
+    local px_g = clamp_popover_x(math.floor((gold_btn_cx or (x + 170)) - pw_g * 0.5), pw_g, vsw, ins, sc)
     local py_g = y + h + 6 + (ptt_btn_offset_y or 0)
     self._last_gold_panel = { x = px_g, y = py_g, w = pw_g, h = ph_g }
 
@@ -317,7 +332,7 @@ function M.draw_gold_popover(self, G, T, font_map, s, vsw, x, y, w, h, gold_btn_
 end
 
 -- Mobile low-frequency / destructive fold-out popover (prevents accidental tap on Exit/Hide on phone screens!)
-function M.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_cx, ptt_btn_offset_y, show_marks_btn, show_voice_btn, now_hud, add_btn)
+function M.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_cx, ptt_btn_offset_y, show_marks_btn, show_voice_btn, now_hud, add_btn, ins, scale)
     local items = {}
     if show_voice_btn then
         items[#items + 1] = { id = "mp_voice_panel", label = "语音调音", style = "azure" }
@@ -346,8 +361,8 @@ function M.draw_more_popover(self, G, T, font_map, s, vsw, x, y, w, h, more_btn_
     local btn_w, btn_h, gap_x, gap_y = 84, 30, 8, 8
     local pw_m = cols * btn_w + (cols - 1) * gap_x + 20
     local ph_m = 28 + rows * btn_h + (rows - 1) * gap_y + 10
-    local px_m = math.floor((more_btn_cx or (x + w - 100)) - pw_m * 0.5)
-    px_m = math.max(8, math.min(vsw - pw_m - 8, px_m))
+    local sc = (tonumber(scale) and scale > 0) and scale or (font_map and font_map.scale) or 1
+    local px_m = clamp_popover_x(math.floor((more_btn_cx or (x + w - 100)) - pw_m * 0.5), pw_m, vsw, ins, sc)
     local py_m = y + h + 6 + (ptt_btn_offset_y or 0)
     self._last_more_panel = { x = px_m, y = py_m, w = pw_m, h = ph_m }
 
@@ -439,14 +454,22 @@ function M.draw_voice_speaking_indicators(G, T, font_map, s, x, y, w, h, ptt_btn
     end
 end
 
-function M.draw_idle_or_replay_hud(G, T, font_map, s, vsw, add_btn)
+function M.draw_idle_or_replay_hud(G, T, font_map, s, vsw, add_btn, ins, scale)
     local mode = s.mode or "IDLE"
     local tick, max_tick = s.tick or 0, s.max_tick or 0
     local sock_txt = s.socket_ok and "网络正常" or "网络异常"
     local extra = s.extra or ""
     local has_replay_bar = (mode == "REPLAYING" and max_tick > 0)
-    local w = math.min(448, vsw - 20)
-    local x, y = 10, 10
+    local sc = (tonumber(scale) and scale > 0) and scale or (font_map and font_map.scale) or 1
+    if not ins then
+        local sw = (G and G.getWidth and G.getWidth()) or math.floor((vsw or 960) * sc + 0.5)
+        local sh = (G and G.getHeight and G.getHeight()) or math.floor(540 * sc + 0.5)
+        ins = get_safe_insets(sw, sh)
+    end
+    local x = math.max(10, math.floor((ins.l or 0) / sc) + 6)
+    local y = math.max(10, math.floor((ins.t or 0) / sc) + 6)
+    local right_pad = math.max(10, math.floor((ins.r or 0) / sc) + 6)
+    local w = math.min(448, math.max(200, math.floor(vsw - x - right_pad)))
     local h = has_replay_bar and 88 or 72
 
     G.setColor(0, 0, 0, 102)
@@ -561,8 +584,9 @@ local function draw_lobby_toast(self, G, lobby, msg, accent, border_col, alpha_m
     end
     local fh = ui.font_h(tf)
     local th = math.max(28, math.ceil(nlines * fh + 11))
+    local ins = get_safe_insets(sw, sh)
     local tx = math.floor((780 - tw) * 0.5)
-    local ty = math.min(476, math.floor((sh - 6 - oy) / scale - th))
+    local ty = math.min(476, math.floor((sh - math.max(6, (ins.b or 0) + 4) - oy) / scale - th))
     self._last_toast_rect = { x = ox + tx * scale, y = oy + ty * scale, w = tw * scale, h = th * scale }
 
     G.setColor(0, 0, 0, math.floor(138 * alpha_mul))
@@ -590,10 +614,13 @@ local function draw_hud_toast(self, G, T, msg, border_col, ca)
     local bar = self.visible and self._last_bar or nil
     local sw, sh = G.getWidth(), G.getHeight()
     local scale = (bar and bar.scale) or self._ui_scale or ui.compute_hud_scale(sw, sh)
+    local ins = get_safe_insets(sw, sh)
     local vsw = sw / scale
-    local w = (bar and bar.w) or math.min(448, vsw - 20)
-    local x = (bar and bar.x) or math.max(10, math.floor((vsw - w) * 0.5))
-    local y = (bar and (bar.y + bar.h + 8)) or 10
+    local safe_l = (ins.l or 0) / scale
+    local safe_vw = math.max(1, (ins.safe_w or sw) / scale)
+    local w = (bar and bar.w) or math.min(448, math.max(200, safe_vw - 20))
+    local x = (bar and bar.x) or math.max(10, math.floor(safe_l + (safe_vw - w) * 0.5))
+    local y = (bar and (bar.y + bar.h + 8)) or math.max(10, math.floor((ins.t or 0) / scale) + 6)
     local font_map = ui.make_font_map(scale)
     local tf = font_map.small
 

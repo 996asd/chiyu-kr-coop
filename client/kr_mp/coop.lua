@@ -371,6 +371,11 @@ end
 
 function coop:leave_match()
     self._pending_launch_args = nil
+    -- End lockstep & freeze match diagnostics BEFORE clearing coop.active / cfg / hero_ids
+    -- so capture_runtime_snapshot() captures live hero states & outcome cleanly.
+    if self.lockstep then
+        self.lockstep:reset()
+    end
     stage_flow:reset()
     self.active = false
     self.cfg = nil
@@ -386,9 +391,6 @@ function coop:leave_match()
         loadout.restore_coop_xp_boost(GS)
     end
     loadout.ensure_hero_silent_runtime(false)
-    if self.lockstep then
-        self.lockstep:reset()
-    end
     if game and game.store then
         game.store.paused = false
     end

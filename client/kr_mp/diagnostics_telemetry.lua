@@ -413,7 +413,9 @@ function M.capture_runtime_snapshot(boot)
             voice_dropped = voice_dropped,
             chat_enabled = (not (boot and boot.chat) or boot.chat:is_enabled()) and true or false,
         }
-        if coop and coop:is_active() and st and type(st.entities) == "table" then
+        local has_coop_heroes = coop and (coop:is_active()
+            or (type(coop.hero_ids) == "table" and next(coop.hero_ids) ~= nil))
+        if has_coop_heroes and st and type(st.entities) == "table" then
             local heroes = {}
             for pid = 1, 2 do
                 local hid = coop.hero_ids and coop.hero_ids[pid]
@@ -479,6 +481,7 @@ local function has_non_uh_modification(integ)
     end
     return false
 end
+M.has_non_uh_modification = has_non_uh_modification
 
 local function detect_hero_skill_mismatch(report)
     local cfg = report.blackbox and report.blackbox.cfg
@@ -710,13 +713,11 @@ function M.build_summary(report)
         hints[#hints + 1] = string.format("双方补丁版本不一致（本机 v%s vs 队友 v%s），请统一更新到最新版！",
             tostring(env.mod_version), tostring(net.peer_mod_ver))
     end
-    if integ.status == "modified" then
+    if has_non_uh_modification(integ) then
         add_tag("MODIFIED_CLIENT_FILES")
+        noise_reasons[#noise_reasons + 1] = "modified_client_files"
         severity = "warn"
         hints[#hints + 1] = "检测到本地补丁文件被改动或缺失，建议重新覆盖安装官方补丁。"
-        if has_non_uh_modification(integ) then
-            noise_reasons[#noise_reasons + 1] = "modified_client_files"
-        end
     end
     if is_cross_arch then
         add_tag("CROSS_ARCH")
@@ -856,7 +857,7 @@ function M.get_live_player_hint(st, boot, integ)
         return string.format("自检提示：双方版本不同（本机 v%s vs 队友 v%s），建议先统一更新！",
             tostring(proto.MOD_VERSION), tostring(lb.peer_mod_ver))
     end
-    if integ and integ.status == "modified" then
+    if has_non_uh_modification(integ) then
         return "自检提示：检测到本地补丁文件有改动/缺失，建议重新覆盖官方补丁包。"
     end
     if not st then return nil end

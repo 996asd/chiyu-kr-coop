@@ -4,11 +4,20 @@
 local signal = require("hump.signal")
 local commands = require("kr_mp.commands")
 local prng = require("kr_mp.prng")
+local proto = require("kr_mp.proto")
 local stage_flow = require("kr_mp.stage_flow")
 
 local M = {}
 
 local ignored_td_eid = setmetatable({}, { __mode = "k" })
+local hud_safe_state = setmetatable({}, { __mode = "k" })
+
+local function is_android_ui()
+    if IS_ANDROID ~= nil then
+        return IS_ANDROID == true
+    end
+    return proto.is_android()
+end
 
 local function install_notification_guards(hooks, game_gui)
     if NotificationView then
@@ -430,6 +439,13 @@ local function install_coop_menu_guards(hooks, game_gui)
     end)
 end
 
+local function is_gui_dragging(game_gui)
+    if not game_gui then return false end
+    if game_gui.is_dragging and game_gui:is_dragging() then return true end
+    local m = game_gui.mode
+    return m ~= nil and (m == GUI_MODE_DRAG_ENTITY or m == GUI_MODE_DRAG_RALLY_TOWER)
+end
+
 local function clear_drag_state(self_dv, game_gui)
     self_dv.is_pressing = false
     self_dv.selected_entity = nil
@@ -437,8 +453,15 @@ local function clear_drag_state(self_dv, game_gui)
     if self_dv.disable_drag_line then
         self_dv:disable_drag_line()
     end
-    if game_gui and game_gui.is_dragging and game_gui:is_dragging() then
-        game_gui:set_mode(GUI_MODE_IDLE)
+    if is_gui_dragging(game_gui) then
+        if game_gui.mode == GUI_MODE_DRAG_RALLY_TOWER and game_gui.hide_rally_range then
+            game_gui:hide_rally_range()
+        end
+        if game_gui.set_mode then
+            game_gui:set_mode(GUI_MODE_IDLE)
+        else
+            game_gui.mode = GUI_MODE_IDLE
+        end
     end
 end
 
@@ -459,10 +482,7 @@ local function install_drag_guards(hooks, game_gui)
                         end
                     end
                     if deny then
-                        self_dv.is_pressing = false
-                        self_dv.pressed_entity = nil
-                        self_dv.selected_entity = nil
-                        if self_dv.disable_drag_line then self_dv:disable_drag_line() end
+                        clear_drag_state(self_dv, game_gui)
                     end
                 end
             end
@@ -472,16 +492,26 @@ local function install_drag_guards(hooks, game_gui)
             return function(self_dv, button, x, y)
                 orig_dv_up(self_dv, button, x, y)
                 if button == 1 then
-                    self_dv.is_pressing = false
-                    self_dv.selected_entity = nil
-                    self_dv.pressed_entity = nil
-                    if self_dv.disable_drag_line then self_dv:disable_drag_line() end
+                    clear_drag_state(self_dv, game_gui)
                 end
+            end
+        end)
+
+        hooks.wrap_once(DragEntityView, "on_exit", "drag_guard_exit", function(orig_dv_exit)
+            return function(self_dv, ...)
+                local r = orig_dv_exit(self_dv, ...)
+                clear_drag_state(self_dv, game_gui)
+                return r
             end
         end)
 
         hooks.wrap_once(DragEntityView, "update", "drag_guard", function(orig_dv_upd)
             return function(self_dv, dt)
+                -- Universal (PC + Android) self-heal: never allow drag mode to linger once not pressing
+                if not self_dv.is_pressing and is_gui_dragging(game_gui) then
+                    clear_drag_state(self_dv, game_gui)
+                    return
+                end
                 -- Cancel drag cleanly if pressed entity died/vanished mid-drag (prevents controller_path_direction 0/0 NaN)
                 if self_dv.is_pressing and self_dv.pressed_entity then
                     local pe = self_dv.pressed_entity
@@ -494,7 +524,7 @@ local function install_drag_guards(hooks, game_gui)
                     end
                 end
                 -- Auto-clean orphaned cyan drag line if mouse button 1 is no longer held (desktop)
-                if not IS_ANDROID and love and love.mouse and love.mouse.isDown and not love.mouse.isDown(1) then
+                if not is_android_ui() and love and love.mouse and love.mouse.isDown and not love.mouse.isDown(1) then
                     local stuck_line = self_dv.path_direction and self_dv.path_direction.selected_entity ~= nil
                     if self_dv.is_pressing or stuck_line then
                         clear_drag_state(self_dv, game_gui)
@@ -510,12 +540,218 @@ local function install_drag_guards(hooks, game_gui)
         return function(self_gui, ...)
             local r = orig_desel(self_gui, ...)
             if self_gui.drag_view and self_gui.drag_view.disable_drag_line
-                and (not self_gui.is_dragging or not self_gui:is_dragging()) then
+                and not is_gui_dragging(self_gui) then
                 self_gui.drag_view:disable_drag_line()
             end
             return r
         end
     end)
+end
+
+-- Pure-visual Android touch pointer guard (singleplayer + co-op, zero simulation effect):
+-- Hides persistent desktop hover/target reticles (e.g. blue rally dot stuck on tapped portrait),
+-- while keeping the 0.47s invalid-point red cross anchored at the tapped view coordinates.
+local function install_android_pointer_guards(hooks, game_gui)
+    hooks.wrap_once(game_gui, "show_invalid_point_cross", "android_ptr", function(orig_cross)
+        return function(self_gui, x, y)
+            local mp = is_android_ui() and self_gui and self_gui.mouse_pointer or nil
+            if mp and mp.pos and not mp.ignore_update and x ~= nil and y ~= nil then
+                mp.pos.x = x
+                mp.pos.y = y
+            end
+            return orig_cross(self_gui, x, y)
+        end
+    end)
+
+    if MousePointer then
+        hooks.wrap_once(MousePointer, "update_pointer", "android_ptr", function(orig_upd_ptr)
+            return function(self_mp, mode)
+                if not is_android_ui() then
+                    return orig_upd_ptr(self_mp, mode)
+                end
+                if self_mp.ignore_update then return end
+                if self_mp.timer then
+                    if type(self_mp.timer) == "table" then
+                        self_mp.timer.count = 0
+                        self_mp.timer.after = function() end
+                    end
+                    self_mp.timer = nil
+                end
+                if self_mp.remove_children then self_mp:remove_children() end
+                self_mp.last_cursor = nil
+                self_mp.hidden = true
+            end
+        end)
+
+        hooks.wrap_once(MousePointer, "show_cross", "android_ptr", function(orig_show_cross)
+            return function(self_mp, ...)
+                if not is_android_ui() then
+                    return orig_show_cross(self_mp, ...)
+                end
+                if self_mp.ignore_update then return end
+                if self_mp.remove_children then self_mp:remove_children() end
+                self_mp.last_cursor = nil
+                local r = orig_show_cross(self_mp, ...)
+                self_mp.last_cursor = nil
+                local th = self_mp.timer
+                if type(th) == "table" and type(th.after) == "function" then
+                    local orig_after = th.after
+                    th.after = function(...)
+                        local ret = orig_after(...)
+                        if self_mp.timer == th then self_mp.timer = nil end
+                        self_mp.last_cursor = nil
+                        self_mp.hidden = true
+                        return ret
+                    end
+                end
+                return r
+            end
+        end)
+
+        hooks.wrap_once(MousePointer, "update", "android_ptr", function(orig_mp_upd)
+            return function(self_mp, dt)
+                if not is_android_ui() then
+                    return orig_mp_upd(self_mp, dt)
+                end
+                if self_mp.timer ~= nil and not self_mp.hidden then
+                    local super = MousePointer.super
+                    if super and type(super.update) == "function" then
+                        return super.update(self_mp, dt)
+                    end
+                    return
+                end
+                self_mp.hidden = true
+            end
+        end)
+    end
+
+    if is_android_ui() and game_gui.mouse_pointer and not game_gui.mouse_pointer.timer then
+        if game_gui.mouse_pointer.remove_children then game_gui.mouse_pointer:remove_children() end
+        game_gui.mouse_pointer.last_cursor = nil
+        game_gui.mouse_pointer.hidden = true
+    end
+end
+
+local function compute_android_hud_insets(gui)
+    local sw_scr, sh_scr = tonumber(gui.w), tonumber(gui.h)
+    if not (sw_scr and sh_scr) and love and love.graphics then
+        if love.graphics.getDimensions then
+            sw_scr, sh_scr = love.graphics.getDimensions()
+        elseif love.graphics.getWidth and love.graphics.getHeight then
+            sw_scr, sh_scr = love.graphics.getWidth(), love.graphics.getHeight()
+        end
+    end
+    local sc = tonumber(gui.gui_scale)
+        or (gui.window and gui.window.scale and tonumber(gui.window.scale.x)) or 1
+    if not sc or sc <= 0 then sc = 1 end
+    local gsw = tonumber(gui.sw) or ((sw_scr or 1024) / sc)
+    local gsh = tonumber(gui.sh) or ((sh_scr or 768) / sc)
+    sw_scr = sw_scr or (gsw * sc)
+    sh_scr = sh_scr or (gsh * sc)
+
+    local ins = { l = 0, r = 0, t = 0, b = 0 }
+    local ok_u, ui_sprites = pcall(require, "kr_mp.ui_sprites")
+    if ok_u and type(ui_sprites) == "table" and type(ui_sprites.get_safe_insets) == "function" then
+        ins = ui_sprites.get_safe_insets(sw_scr, sh_scr, { is_android = true }) or ins
+    end
+    local win_ox = (gui.window and gui.window.origin and tonumber(gui.window.origin.x)) or 0
+    local win_oy = (gui.window and gui.window.origin and tonumber(gui.window.origin.y)) or 0
+    local right_lb = math.max(0, sw_scr - (win_ox + gsw * sc))
+    local bot_lb = math.max(0, sh_scr - (win_oy + gsh * sc))
+    local eff_l = math.max(0, (ins.l or 0) - win_ox) / sc
+    local eff_r = math.max(0, (ins.r or 0) - right_lb) / sc
+    local eff_t = math.max(0, (ins.t or 0) - win_oy) / sc
+    local eff_b = math.max(0, (ins.b or 0) - bot_lb) / sc
+    return eff_l, eff_r, eff_t, eff_b, gsw, gsh
+end
+
+-- Idempotent Android rounded-corner / cutout safe-area repositioning for FL 8.2.0 corner HUDs.
+-- Never touches window.origin, gui_scale, or u2g/g2u; zero simulation impact; no-op on desktop.
+local function apply_android_hud_safe_area(gui)
+    if not is_android_ui() or type(gui) ~= "table" then return false end
+    local eff_l, eff_r, eff_t, eff_b, gsw, gsh = compute_android_hud_insets(gui)
+
+    if gui.hud_pause and gui.hud_pause.pos then
+        gui.hud_pause.pos.x = gsw - math.max(eff_r, 34)
+        gui.hud_pause.pos.y = -21 + math.max(eff_t, 12)
+        gui.hud_pause._original_pos_y = nil
+    end
+    if gui.hud_counters and gui.hud_counters.pos then
+        gui.hud_counters.pos.x = eff_l
+        gui.hud_counters.pos.y = -22 + eff_t
+        gui.hud_counters._original_pos_y = nil
+    end
+
+    local hb = gui.hud_bottom
+    if hb then
+        hud_safe_state[hb] = { eff_l = eff_l, eff_r = eff_r, eff_b = eff_b, gui = gui }
+        if hb.herobar and hb.herobar.pos then
+            hb.herobar.pos.x = eff_l
+            hb.herobar.pos.y = gsh - eff_b
+        end
+        if hb.powers and hb.powers.pos then
+            local base_px = (type(hb.hero_portraits) == "table" and #hb.hero_portraits > 1) and 175 or 105
+            hb.powers.pos.x = base_px + eff_l
+            hb.powers.pos.y = gsh - eff_b
+        end
+        if hb.next_wave and hb.next_wave.pos then
+            hb.next_wave.pos.x = gsw + 6 - eff_r
+            hb.next_wave.pos.y = gsh - eff_b
+        end
+    end
+
+    if gui.android_r_button and gui.android_r_button.pos then
+        gui.android_r_button.pos.x = gsw - 58 - eff_r
+        gui.android_r_button.pos.y = gsh - 116 - eff_b
+    end
+    if gui.android_criket_z_button and gui.android_criket_z_button.pos then
+        gui.android_criket_z_button.pos.x = gsw - 58 - eff_r
+        gui.android_criket_z_button.pos.y = gsh - 195 - eff_b
+    end
+    return true
+end
+
+local function install_android_hud_safe_area_guard(hooks, game_gui)
+    hooks.wrap_once(game_gui, "init", "android_safe_hud", function(orig_gui_init)
+        return function(self_gui, ...)
+            local r = orig_gui_init(self_gui, ...)
+            apply_android_hud_safe_area(self_gui)
+            return r
+        end
+    end)
+
+    if type(game_gui.resize) == "function" then
+        hooks.wrap_once(game_gui, "resize", "android_safe_hud", function(orig_gui_resize)
+            return function(self_gui, ...)
+                local r = orig_gui_resize(self_gui, ...)
+                apply_android_hud_safe_area(self_gui)
+                return r
+            end
+        end)
+    end
+
+    if HudBottomView and type(HudBottomView.add_hero) == "function" then
+        hooks.wrap_once(HudBottomView, "add_hero", "android_safe_hud", function(orig_add_hero)
+            return function(self_hb, ...)
+                local r = orig_add_hero(self_hb, ...)
+                if is_android_ui() and self_hb and self_hb.powers and self_hb.powers.pos then
+                    local st = hud_safe_state[self_hb]
+                    local eff_l = st and st.eff_l or nil
+                    if eff_l == nil and game_gui and game_gui.hud_bottom == self_hb then
+                        eff_l = compute_android_hud_insets(game_gui)
+                    end
+                    local base_px = (type(self_hb.hero_portraits) == "table" and #self_hb.hero_portraits > 1) and 175 or 105
+                    self_hb.powers.pos.x = base_px + (eff_l or 0)
+                end
+                return r
+            end
+        end)
+    end
+
+    if is_android_ui() and game_gui.window
+        and (game_gui.hud_pause or game_gui.hud_counters or game_gui.hud_bottom) then
+        apply_android_hud_safe_area(game_gui)
+    end
 end
 
 local function install_hud_visual_guards(hooks)
@@ -557,7 +793,11 @@ function M.install(hooks, game_gui)
     install_local_ui_isolation(hooks, game_gui)
     install_coop_menu_guards(hooks, game_gui)
     install_drag_guards(hooks, game_gui)
+    install_android_pointer_guards(hooks, game_gui)
+    install_android_hud_safe_area_guard(hooks, game_gui)
     install_hud_visual_guards(hooks)
 end
+
+M.apply_android_hud_safe_area = apply_android_hud_safe_area
 
 return M
