@@ -816,6 +816,16 @@ function HANDLERS.POWER_FIRE(ctx, cmd)
         end
     end
     if not ok_p then error(err_p) end
+    local is_spell_power = (slot_info and (slot_info.kind == "shared_spell" or slot_info.kind == "spell"))
+        or (not slot_info and cmd.idx == 1)
+    if is_spell_power and ctx.store and ctx.store.level
+        and type(ctx.store.level.fn_can_power) == "function"
+        and type(cmd.wx) == "number" and type(cmd.wy) == "number" then
+        local prev_sync_exec = ctx.store._kr_mp_sync_power_exec
+        ctx.store._kr_mp_sync_power_exec = true
+        pcall(ctx.store.level.fn_can_power, ctx.store.level, ctx.store, GUI_MODE_POWER_1 or "POWER_1", { x = cmd.wx, y = cmd.wy })
+        ctx.store._kr_mp_sync_power_exec = prev_sync_exec
+    end
     if ctx.mp_on then
         ctx.coop:on_power_fired(ctx.pid, cmd.idx, fired_cd or btn)
         local lbl = is_indep_reinf and "援军" or ((slot_info and slot_info.kind == "hero_ult") and "英雄大招" or "天灾法术")

@@ -1,10 +1,10 @@
 {
-  "version": "2.6.4",
+  "version": "2.6.5",
   "server_version": "2.6.0",
   "protocol": 3,
   "fl_version": "8.2.0",
   "released_at": "2026-12-06",
-  "notes": "v2.6.4 全平台热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：批量根治 12 项社区报错与安卓体验问题——1) 修复樱花/局域网建房后或 2P 离开后房主按钮误显「已与房主断开连接」；2) 三层根治 Win11 智能应用控制拦截 render_timsort.dll 引发的 0xc0e90002 系统弹窗与入关第 2 帧崩溃（自动无弹窗无缝切换内置稳定排序）；3) 修复电击手伏尔泰误读全局 _G.sl 导致的 XP 分叉 DESYNC 并加固 path_db:nearest_nodes 跨端排序；4) 修复安卓拖拽手势取消未复位模式导致的 L56 维兹南锁塔本地破除 DESYNC；5) 安卓手机版专项优化：彻底屏蔽点英雄头像冒出的蓝色桌面准星（保留无效红叉），并新增全面屏圆角+挖孔安全区避让，彻底解决右上角设置按钮被圆角遮挡 2/3；6) 修复系统代理导致一键云端上报报 HTTP 401 未回退直连的问题、OTA 升级老玩家 UH.lua 误报文件篡改、战后丢失英雄技能快照与队友环境、樱花空主机拼 :端口 等诊断链路缺陷。",
+  "notes": "v2.6.5 专项热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：彻底根治全游戏唯二带选点副作用的必现不同步（DESYNC）——1) 修复起源第 17 关（血石矿场）使用雷劈/天灾解救马利克时「只要一雷劈就报不同步」的必现 DESYNC（屏蔽本地 UI 选点校验期提前改写 got_thunder，改为双端帧同步执行 POWER_FIRE 时同帧一致触发，并修复小马利克钢铁模式跨局模板污染）；2) 顺带排查并一并根治 6 代太阳神化身（power_aspect_of_sol_control）本地选点校验污染共享模板 id_enemy 导致的同类必现 DESYNC，改为双端确定性 (hp 降序, id 升序) 选敌。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "874C05A560AA2B80E595AEB00C7A1A99EF6002B59D80D5C2483E624A62AB1DD8",

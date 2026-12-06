@@ -3,6 +3,8 @@
 -- (scripts_123.dove43_config, balance/balance.towers), hero_enhance_mod isolation,
 -- and dual-layer E:load() guards that prevent orphaned utils_5/script_utils_5 splits.
 local cross_arch = require("kr_mp.hooks_cross_arch")
+local ok_bit, bit_mod = pcall(require, "bit")
+local band = (ok_bit and type(bit_mod) == "table" and type(bit_mod.band) == "function") and bit_mod.band or nil
 
 local M = {}
 
@@ -36,6 +38,8 @@ local RUNTIME_MUTATED_TEMPLATES = {
     { name = "dracolich_spine", comps = { "bullet" } },
     { name = "fireball_dracolich", comps = { "bullet" } },
     { name = "mod_shotgun_bullets", comps = { "modifier", "bullet" } },
+    { name = "hero_baby_malik", comps = { "hero" } },
+    { name = "power_aspect_of_sol_control", fields = { "id_enemy" } },
 }
 local BALANCE_SINGLETON_MODS = {
     "balance/balance",
@@ -368,6 +372,126 @@ function M.patch_voltaire_level_up(hooks, E)
     end
 end
 
+local function is_inside_ellipse_det(p, cx, cy, radius)
+    if type(p) ~= "table" or type(p.x) ~= "number" or type(p.y) ~= "number" then
+        return false
+    end
+    if type(radius) ~= "number" or radius <= 0 then
+        return false
+    end
+    local aspect = 0.7
+    local dx = p.x - cx
+    local dy = p.y - cy
+    local aspect2 = aspect * aspect
+    local dx2 = dx * dx
+    local dy2 = dy * dy
+    local r2 = radius * radius
+    return aspect2 * dx2 + dy2 <= r2 * aspect2
+end
+
+local function compare_entity_ids(a, b)
+    if type(a) == type(b) then
+        return a < b
+    end
+    return tostring(a) < tostring(b)
+end
+
+local function compute_aspect_sol_target_id(this, store, orig_pairs)
+    if type(this) ~= "table" or type(store) ~= "table" or type(store.entities) ~= "table" then
+        return nil
+    end
+    local pos = this.pos
+    if type(pos) ~= "table" or type(pos.x) ~= "number" or type(pos.y) ~= "number" then
+        return nil
+    end
+    local cx, cy = pos.x, pos.y
+    local radius = this.summon_target_radius
+    if type(radius) ~= "number" or radius <= 0 then
+        return nil
+    end
+    local vis_bans = this.vis_bans or 0
+    local best_hp = 0
+    local best_id = nil
+    for k, ent in orig_pairs(store.entities) do
+        if type(ent) == "table" and not ent._kr_mp_local
+            and ent.enemy and ent.nav_path
+            and ent.health and not ent.health.dead
+            and ent.vis
+            and (vis_bans == 0 or (band and band(ent.vis.flags or 0, vis_bans) == 0))
+            and is_inside_ellipse_det(ent.pos, cx, cy, radius) then
+            local hp = tonumber(ent.health.hp) or 0
+            local eid = ent.id
+            if eid == nil then eid = k end
+            if hp > 0 and eid ~= nil then
+                if hp > best_hp or (hp == best_hp and (best_id == nil or compare_entity_ids(eid, best_id))) then
+                    best_hp = hp
+                    best_id = eid
+                end
+            end
+        end
+    end
+    return best_id
+end
+
+-- Neutralize FL 8.2.0 UI-targeting side effects that mutate simulation/template state locally:
+-- 1) Stage 17 `malik_slave_controller.fn_can_power` sets `this.got_thunder = true` during local UI check.
+-- 2) KR6 `power_aspect_of_sol_control.can_select_point` writes `this.id_enemy` onto the shared template
+--    using unordered `pairs(enemies)` and never clears stale values when no enemy is in range.
+function M.patch_power_selection_side_effects(hooks, E)
+    if not (hooks and hooks.wrap_once and type(E) == "table" and type(E.get_template) == "function") then
+        return
+    end
+    local orig_pairs = hooks.orig_pairs or pairs
+
+    local malik_tpl = E:get_template("malik_slave_controller")
+    if type(malik_tpl) == "table" and type(malik_tpl.fn_can_power) == "function" then
+        hooks.wrap_once(malik_tpl, "fn_can_power", "det_malik_fn_can_power", function(orig_fn)
+            return function(this, store, power_id, pos)
+                if not (hooks and hooks:is_sync_active()) or (store and store._kr_mp_sync_power_exec) then
+                    return orig_fn(this, store, power_id, pos)
+                end
+                local saved = this and this.got_thunder
+                local ok = orig_fn(this, store, power_id, pos)
+                if this then
+                    this.got_thunder = saved
+                end
+                return ok
+            end
+        end)
+    end
+
+    local sol_tpl = E:get_template("power_aspect_of_sol_control")
+    if type(sol_tpl) == "table" then
+        if type(sol_tpl.user_selection) == "table"
+            and type(sol_tpl.user_selection.can_select_point_fn) == "function" then
+            hooks.wrap_once(sol_tpl.user_selection, "can_select_point_fn", "det_aspect_sol_csp", function(orig_csp)
+                return function(this, x, y, store)
+                    if not (hooks and hooks:is_sync_active()) then
+                        return orig_csp(this, x, y, store)
+                    end
+                    local saved = this and this.id_enemy
+                    local ok = orig_csp(this, x, y, store)
+                    if this then
+                        this.id_enemy = saved
+                    end
+                    return ok
+                end
+            end)
+        end
+        if type(sol_tpl.main_script) == "table"
+            and type(sol_tpl.main_script.insert) == "function" then
+            hooks.wrap_once(sol_tpl.main_script, "insert", "det_aspect_sol_insert", function(orig_insert)
+                return function(this, store, script)
+                    if hooks and hooks:is_sync_active() and type(this) == "table" then
+                        this.id_enemy = compute_aspect_sol_target_id(this, store, orig_pairs)
+                    end
+                    return orig_insert(this, store, script)
+                end
+            end)
+        end
+    end
+end
+
 function M.reset_dirty_templates(hooks, E)
     -- Clear FL 8.2.0 leaked skill-level global (`hero_denas.level_up` omits `local sl`).
     _G.sl = nil
@@ -378,6 +502,7 @@ function M.reset_dirty_templates(hooks, E)
         M.snapshot_clean_templates(hooks, E)
     end
     M.patch_voltaire_level_up(hooks, E)
+    M.patch_power_selection_side_effects(hooks, E)
     if not clean_tpl_backups then return end
     local clone_fn = get_clone_fn(hooks)
     for _, bn in ipairs(MAGE_BRILLIANCE_BULLETS) do
@@ -465,6 +590,7 @@ end
 local function refresh_after_entity_db_load(hooks, self_e)
     M.snapshot_clean_templates(hooks, self_e)
     M.patch_voltaire_level_up(hooks, self_e)
+    M.patch_power_selection_side_effects(hooks, self_e)
     cross_arch.install(hooks)
     if hooks and hooks.refresh_runtime_hooks then
         hooks:refresh_runtime_hooks()
