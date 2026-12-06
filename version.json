@@ -1,10 +1,10 @@
 {
-  "version": "2.6.3",
+  "version": "2.6.4",
   "server_version": "2.6.0",
   "protocol": 3,
   "fl_version": "8.2.0",
-  "released_at": "2026-12-03",
-  "notes": "v2.6.3 客户端热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：基于社区真实报错批量根治 6 项联机 DESYNC 与冷重连问题——1) 修复九尾狐地底追踪粒子（fx_hero_nine_tailed_fox_ground_trail）误走视觉随机导致无 RNG 偏差却友军差 1 HP 的 DESYNC；2) 修复多局/冷重连 E:load() 共享脚本表残留导致的友军回血分叉；3) 修复直连冷重连加载期被 14s 看门狗误踢死循环、追帧期局部点击隔离及 RECONNECT_DONE 落地哈希校验；4) 补齐全套索敌距离/权重 e.id 平局决胜；5) 修复断线清理误打 Guest connected from ? 干扰日志，以及 600ms 极限缓冲模式遥测误判提示。",
+  "released_at": "2026-12-06",
+  "notes": "v2.6.4 全平台热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：批量根治 12 项社区报错与安卓体验问题——1) 修复樱花/局域网建房后或 2P 离开后房主按钮误显「已与房主断开连接」；2) 三层根治 Win11 智能应用控制拦截 render_timsort.dll 引发的 0xc0e90002 系统弹窗与入关第 2 帧崩溃（自动无弹窗无缝切换内置稳定排序）；3) 修复电击手伏尔泰误读全局 _G.sl 导致的 XP 分叉 DESYNC 并加固 path_db:nearest_nodes 跨端排序；4) 修复安卓拖拽手势取消未复位模式导致的 L56 维兹南锁塔本地破除 DESYNC；5) 安卓手机版专项优化：彻底屏蔽点英雄头像冒出的蓝色桌面准星（保留无效红叉），并新增全面屏圆角+挖孔安全区避让，彻底解决右上角设置按钮被圆角遮挡 2/3；6) 修复系统代理导致一键云端上报报 HTTP 401 未回退直连的问题、OTA 升级老玩家 UH.lua 误报文件篡改、战后丢失英雄技能快照与队友环境、樱花空主机拼 :端口 等诊断链路缺陷。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
   "server_win_sha256": "874C05A560AA2B80E595AEB00C7A1A99EF6002B59D80D5C2483E624A62AB1DD8",
