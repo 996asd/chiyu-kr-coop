@@ -160,7 +160,8 @@ func (h *Hub) onHelloLocked(c *Client, msg *IncomingMsg, out *outbox) {
 		return
 	}
 	c.helloDone.Store(true)
-	c.modVer = msg.ModVer
+	c.modVer = sanitizeLabel(msg.ModVer, 32, "")
+	h.setClientOSLocked(c, msg.OS)
 	c.flVer = msg.FLVer
 	c.scriptHash = msg.ScriptHash
 	c.tickLen = msg.TickLen
@@ -246,9 +247,15 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if flVer == "" {
 		flVer = c.flVer
 	}
-	modVer := msg.ModVer
+	modVer := sanitizeLabel(msg.ModVer, 32, "")
 	if modVer == "" {
 		modVer = c.modVer
+	} else {
+		c.modVer = modVer
+	}
+	hostOS := h.setClientOSLocked(c, msg.OS)
+	if hostOS == "" {
+		hostOS = h.getClientOSLocked(c)
 	}
 	scriptHash := msg.ScriptHash
 	if scriptHash == "" {
@@ -305,6 +312,7 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 		CreatedAt:  now,
 		UpdatedAt:  now,
 		ModVer:     modVer,
+		HostOS:     hostOS,
 		FLVer:      flVer,
 		ScriptHash: scriptHash,
 		TickLen:    tickLen,
@@ -315,6 +323,8 @@ func (h *Hub) onCreateRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r.Seats[1] = &Seat{
 		Pid:       1,
 		Name:      hostName,
+		ModVer:    modVer,
+		OS:        hostOS,
 		Token:     token,
 		Client:    c,
 		Connected: true,
@@ -410,9 +420,15 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if flVer == "" {
 		flVer = c.flVer
 	}
-	modVer := msg.ModVer
+	modVer := sanitizeLabel(msg.ModVer, 32, "")
 	if modVer == "" {
 		modVer = c.modVer
+	} else {
+		c.modVer = modVer
+	}
+	guestOS := h.setClientOSLocked(c, msg.OS)
+	if guestOS == "" {
+		guestOS = h.getClientOSLocked(c)
 	}
 	scriptHash := msg.ScriptHash
 	if scriptHash == "" {
@@ -465,6 +481,8 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	r.Seats[2] = &Seat{
 		Pid:       2,
 		Name:      guestName,
+		ModVer:    modVer,
+		OS:        guestOS,
 		Token:     token,
 		Client:    c,
 		Connected: true,
@@ -475,13 +493,21 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	c.pid = 2
 
 	hostName := "Player 1"
+	hostModVer := r.ModVer
+	hostOS := r.HostOS
 	if r.Seats[1] != nil {
 		hostName = r.Seats[1].Name
+		if r.Seats[1].ModVer != "" {
+			hostModVer = r.Seats[1].ModVer
+		}
+		if r.Seats[1].OS != "" {
+			hostOS = r.Seats[1].OS
+		}
 	}
 
-	log.Printf("[ROOM %s] %s joined as P2", code, guestName)
+	log.Printf("[ROOM %s] %s joined as P2 (mod=%s os=%s)", code, guestName, modVer, guestOS)
 
-	out.send(c, map[string]any{
+	joinedPkt := map[string]any{
 		"t":              "ROOM_JOINED",
 		"code":           code,
 		"pid":            2,
@@ -491,15 +517,29 @@ func (h *Hub) onJoinRoomLocked(c *Client, msg *IncomingMsg, out *outbox) {
 		"guest_name":     guestName,
 		"peer_connected": true,
 		"peer_ready":     true,
-	})
+	}
+	if hostModVer != "" {
+		joinedPkt["mod_ver"] = hostModVer
+	}
+	if hostOS != "" {
+		joinedPkt["os"] = hostOS
+	}
+	out.send(c, joinedPkt)
 	if r.Seats[1] != nil && r.Seats[1].Client != nil {
-		out.send(r.Seats[1].Client, map[string]any{
+		peerPkt := map[string]any{
 			"t":          "PEER_JOINED",
 			"pid":        2,
 			"name":       guestName,
 			"room":       r.RoomJSON,
 			"peer_ready": true,
-		})
+		}
+		if modVer != "" {
+			peerPkt["mod_ver"] = modVer
+		}
+		if guestOS != "" {
+			peerPkt["os"] = guestOS
+		}
+		out.send(r.Seats[1].Client, peerPkt)
 	}
 }
 

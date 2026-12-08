@@ -710,11 +710,16 @@ local function install_sim_entity_hooks(hooks, sim, E)
     end)
 end
 
-local function run_do_tick_body(hooks, self_sim, d)
+local function run_do_tick_body(hooks, self_sim, d, tick_length)
     local mp_on = hooks:is_mp_active()
-    local tl = TICK_LENGTH
+    local sync_on = hooks:is_sync_active()
+    local tl = sync_on and TICK_LENGTH or (tick_length or d.tick_length or TICK_LENGTH)
     d.tick = d.tick + 1
-    d.tick_ts = d.tick * tl
+    if sync_on then
+        d.tick_ts = d.tick * tl
+    else
+        d.tick_ts = (d.tick_ts or 0) + tl
+    end
     d.ts = d.tick_ts
 
     if mp_on then
@@ -815,13 +820,13 @@ local function install_sim_tick_hooks(hooks, sim, km)
     end)
 
     hooks.wrap_once(sim, "do_tick", "sim_core", function()
-        return function(self_sim)
+        return function(self_sim, tick_length)
             local d = self_sim.store
             local saved_loc_depth = hooks.local_entity_depth
             local saved_prng_depth = #prng.mode_stack
             hooks.sim_exec_depth = hooks.sim_exec_depth + 1
             prng:enter_sim()
-            local ok_tick, err_tick = pcall(run_do_tick_body, hooks, self_sim, d)
+            local ok_tick, err_tick = pcall(run_do_tick_body, hooks, self_sim, d, tick_length)
             if ok_tick then
                 prng:exit_sim()
             else

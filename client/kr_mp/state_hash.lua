@@ -360,6 +360,8 @@ function state_hash.compute(store, prng, coop)
             proj = to_hex32(h_proj),
         },
         gold = gold,
+        g1 = g1,
+        g2 = g2,
         lives = lives,
         wave = wave,
         ents = sim_ent_count,
@@ -397,12 +399,16 @@ function state_hash.diff_sub(a, b)
 end
 
 function state_hash.format_line(snap)
-    return string.format(
+    local line = string.format(
         "tick=%d hash=%s gold=%d lives=%d wave=%d ents=%d tracked=%d E=%d S=%d T=%d B=%d H=%d hp=%d rng=%d rng_s=%s",
         snap.tick, snap.hash, snap.gold, snap.lives, snap.wave,
         snap.ents, snap.tracked, snap.enemies, snap.soldiers, snap.towers,
         snap.bullets, snap.heroes, snap.hp_sum, snap.rng, snap.rng_s
     )
+    if type(snap.g1) == "number" and type(snap.g2) == "number" then
+        return string.format("%s g1=%d g2=%d", line, math_floor(snap.g1 + 0.5), math_floor(snap.g2 + 0.5))
+    end
+    return line
 end
 
 local function fmt_ent_compact(id, e, mode)

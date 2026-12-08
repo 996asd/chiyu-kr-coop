@@ -24,6 +24,7 @@ const (
 	maxTurnCmdsBytes           = 64 * 1024       // 64 KB hard cap on single TURN.cmds payload
 	maxTurnAheadWindow         = 256             // Reject turnID > HighestCompleteTurn + 256
 	maxRoomHistoryBytes        = 8 * 1024 * 1024 // 8 MB hard cap on per-room sparse history
+	maxDesyncSubBytes          = 2048            // 2 KB hard cap on DESYNC_DIAG subsystem hash JSON
 )
 
 // outbox enqueues lightweight outbound frames directly into each Client's FIFO sendCh under Hub.mu
@@ -83,6 +84,8 @@ type pwFailRecord struct {
 type Seat struct {
 	Pid          int
 	Name         string
+	ModVer       string
+	OS           string
 	Token        string
 	Client       *Client
 	Connected    bool
@@ -109,6 +112,7 @@ type Room struct {
 
 	// Version & determinism lock
 	ModVer     string
+	HostOS     string
 	FLVer      string
 	ScriptHash string
 	TickLen    float64
@@ -139,6 +143,7 @@ type Hub struct {
 	mu                  sync.Mutex
 	rooms               map[string]*Room
 	clients             map[*Client]bool
+	clientOS            map[*Client]string
 	ipConns             map[string]int
 	pwFails             map[string]*pwFailRecord
 	nextClientID        int64
@@ -186,6 +191,7 @@ func NewHubWithLimits(maxRooms, maxConns, maxPerIP, maxRoomsPerIP int, reconnect
 	return &Hub{
 		rooms:               make(map[string]*Room),
 		clients:             make(map[*Client]bool),
+		clientOS:            make(map[*Client]string),
 		ipConns:             make(map[string]int),
 		pwFails:             make(map[string]*pwFailRecord),
 		maxRooms:            maxRooms,
@@ -290,6 +296,24 @@ func (h *Hub) RegisterClient(c *Client) int64 {
 	return id
 }
 
+func (h *Hub) setClientOSLocked(c *Client, rawOS string) string {
+	clean := sanitizeLabel(rawOS, 32, "")
+	if clean != "" {
+		if h.clientOS == nil {
+			h.clientOS = make(map[*Client]string)
+		}
+		h.clientOS[c] = clean
+	}
+	return clean
+}
+
+func (h *Hub) getClientOSLocked(c *Client) string {
+	if h.clientOS == nil {
+		return ""
+	}
+	return h.clientOS[c]
+}
+
 func (h *Hub) UnregisterClient(c *Client) {
 	var out outbox
 	h.mu.Lock()
@@ -303,6 +327,9 @@ func (h *Hub) UnregisterClient(c *Client) {
 				delete(h.ipConns, c.remoteIP)
 			}
 		}
+	}
+	if h.clientOS != nil {
+		delete(h.clientOS, c)
 	}
 	if c.roomCode != "" {
 		h.handleDisconnectLocked(c, false, &out)

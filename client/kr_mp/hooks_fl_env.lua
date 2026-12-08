@@ -172,6 +172,9 @@ function M.enforce_canonical_60hz(hooks, store)
                         if type(scene) == "table" and type(scene.store) == "table" then
                             scene.store.tick_length = canon_tl
                         end
+                    elseif type(scene) == "table" and type(self_a) == "table"
+                        and self_a.fps and scene.limit_fps ~= self_a.fps then
+                        scene.limit_fps = self_a.fps
                     end
                     return res
                 end
@@ -414,6 +417,7 @@ local function compute_aspect_sol_target_id(this, store, orig_pairs)
     local best_id = nil
     for k, ent in orig_pairs(store.entities) do
         if type(ent) == "table" and not ent._kr_mp_local
+            and not ent.pending_removal
             and ent.enemy and ent.nav_path
             and ent.health and not ent.health.dead
             and ent.vis

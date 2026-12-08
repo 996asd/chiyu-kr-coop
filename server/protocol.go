@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	ServerVersion = "2.6.0"
+	ServerVersion = "2.6.6"
 	ProtocolVer   = 3
 )
 
@@ -20,6 +20,7 @@ type IncomingMsg struct {
 	Ts         float64 `json:"ts,omitempty"`
 	Proto      int     `json:"proto,omitempty"`
 	ModVer     string  `json:"mod_ver,omitempty"`
+	OS         string  `json:"os,omitempty"`
 	FLVer      string  `json:"fl_ver,omitempty"`
 	ScriptHash string  `json:"script_hash,omitempty"`
 	TickLen    float64 `json:"tick_len,omitempty"`
@@ -61,6 +62,7 @@ type IncomingMsg struct {
 	Hash  string          `json:"hash,omitempty"`
 	Snap  string          `json:"snap,omitempty"`
 	Ents  string          `json:"ents,omitempty"`
+	Sub   json.RawMessage `json:"sub,omitempty"`
 	Speed int             `json:"speed,omitempty"`
 
 	// Ephemeral live voice chat frame (never stored in turn history)

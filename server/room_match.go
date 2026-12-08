@@ -413,13 +413,17 @@ func (h *Hub) onDesyncDiagLocked(c *Client, msg *IncomingMsg, out *outbox) {
 	if other == nil || !other.Connected || other.Client == nil {
 		return
 	}
-	out.send(other.Client, map[string]any{
+	pkt := map[string]any{
 		"t":    "DESYNC_DIAG",
 		"pid":  c.pid,
 		"tick": msg.Tick,
 		"hash": msg.Hash,
 		"snap": msg.Snap,
 		"ents": msg.Ents,
-	})
+	}
+	if sub := bytes.TrimSpace(msg.Sub); len(sub) > 0 && len(sub) <= maxDesyncSubBytes && !bytes.Equal(sub, []byte("null")) && json.Valid(sub) {
+		pkt["sub"] = append(json.RawMessage(nil), sub...)
+	}
+	out.send(other.Client, pkt)
 }
 

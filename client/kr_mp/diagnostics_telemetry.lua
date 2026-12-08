@@ -621,6 +621,66 @@ local function find_first_desync_sub(d)
     return diffs[1], diffs
 end
 
+local SNAP_GOLD_ONLY_EQ = { "lives", "wave", "ents", "tracked", "E", "T", "H", "hp", "rng" }
+local SNAP_ENTS_FIELDS = { "ents", "tracked", "E", "S", "T", "B", "H", "hp" }
+local SNAP_ECON_FIELDS = { "gold", "g1", "g2", "lives", "wave" }
+local GOLD_ONLY_TAMPER_HINT = "检测到仅金币数值不同步（其余实体/血量/随机数完全一致），通常由某一方使用了外部内存修改器或修改了本地金币导致；请双方关闭修改器后重新开局。"
+
+local function parse_snap_kv(line)
+    if type(line) ~= "string" or #line == 0 then return nil end
+    local out = {}
+    for k, v in line:gmatch("([%w_]+)=([^%s]+)") do out[k] = v end
+    return next(out) and out or nil
+end
+
+local function snap_field_cmp(ls, rs, k, is_hex)
+    local lv, rv = ls[k], rs[k]
+    if lv == nil or rv == nil then return nil end
+    if is_hex then return lv:upper() == rv:upper() end
+    local ln, rn = tonumber(lv), tonumber(rv)
+    if ln and rn then return ln == rn end
+    return lv == rv
+end
+
+local function any_snap_diff(ls, rs, keys)
+    for i = 1, #keys do
+        if snap_field_cmp(ls, rs, keys[i]) == false then return true end
+    end
+    return false
+end
+
+local function analyze_desync_snaps(d)
+    if type(d) ~= "table" then return nil, {}, false end
+    local ls, rs = parse_snap_kv(d.local_snap), parse_snap_kv(d.remote_snap)
+    if not ls or not rs then return nil, {}, false end
+    local rng_diff = (snap_field_cmp(ls, rs, "rng") == false) or (snap_field_cmp(ls, rs, "rng_s", true) == false)
+    local ents_diff = any_snap_diff(ls, rs, SNAP_ENTS_FIELDS)
+    local econ_diff = any_snap_diff(ls, rs, SNAP_ECON_FIELDS)
+    local inferred = {}
+    if rng_diff then inferred[#inferred + 1] = "rng" end
+    if ents_diff then inferred[#inferred + 1] = "ents" end
+    if econ_diff then inferred[#inferred + 1] = "econ" end
+
+    local gold_diff = (snap_field_cmp(ls, rs, "gold") == false)
+        or (snap_field_cmp(ls, rs, "g1") == false)
+        or (snap_field_cmp(ls, rs, "g2") == false)
+    local gold_only = false
+    if gold_diff and not rng_diff and not ents_diff
+        and snap_field_cmp(ls, rs, "tick") ~= false
+        and snap_field_cmp(ls, rs, "rng_s", true) == true then
+        gold_only = true
+        for i = 1, #SNAP_GOLD_ONLY_EQ do
+            if snap_field_cmp(ls, rs, SNAP_GOLD_ONLY_EQ[i]) ~= true then gold_only = false; break end
+        end
+    end
+    return inferred[1], inferred, gold_only
+end
+
+local function has_non_econ_diff(diffs)
+    for i = 1, #(diffs or {}) do if diffs[i] ~= "econ" then return true end end
+    return false
+end
+
 local MAX_BUFFER_MS = 600
 
 local function diagnose_net_jitter(rtt, nst, delay_ms)
@@ -736,8 +796,16 @@ function M.build_summary(report)
         add_tag("DESYNC_DETECTED")
         severity = "critical"
         desync_first_sub, desync_diffs = find_first_desync_sub(m.desync)
+        local snap_first, snap_diffs, gold_only = analyze_desync_snaps(m.desync)
+        if not desync_first_sub and snap_first then
+            desync_first_sub, desync_diffs = snap_first, snap_diffs
+        end
         if desync_first_sub then
             add_tag("DESYNC_SUB_" .. desync_first_sub:upper())
+        end
+        if gold_only and not has_non_econ_diff(desync_diffs) then
+            add_tag("DESYNC_GOLD_ONLY_SUSPECT_MEM_EDIT")
+            hints[#hints + 1] = GOLD_ONLY_TAMPER_HINT
         end
     end
 
@@ -859,6 +927,15 @@ function M.get_live_player_hint(st, boot, integ)
     end
     if has_non_uh_modification(integ) then
         return "自检提示：检测到本地补丁文件有改动/缺失，建议重新覆盖官方补丁包。"
+    end
+    local diag = boot and boot.diagnostics
+    local dm = diag and (diag.active_match or diag.last_match)
+    if dm and dm.desync then
+        local _, sub_diffs = find_first_desync_sub(dm.desync)
+        local _, _, gold_only = analyze_desync_snaps(dm.desync)
+        if gold_only and not has_non_econ_diff(sub_diffs) then
+            return "自检提示：" .. GOLD_ONLY_TAMPER_HINT
+        end
     end
     if not st then return nil end
     local r = M.export_rtt_stats(st)

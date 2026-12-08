@@ -1,14 +1,14 @@
 {
-  "version": "2.6.5",
-  "server_version": "2.6.0",
+  "version": "2.6.6",
+  "server_version": "2.6.6",
   "protocol": 3,
   "fl_version": "8.2.0",
-  "released_at": "2026-12-06",
-  "notes": "v2.6.5 专项热修（兼容协议 v3 与 v2.6.0 公网服务端，无需重装服务端）：彻底根治全游戏唯二带选点副作用的必现不同步（DESYNC）——1) 修复起源第 17 关（血石矿场）使用雷劈/天灾解救马利克时「只要一雷劈就报不同步」的必现 DESYNC（屏蔽本地 UI 选点校验期提前改写 got_thunder，改为双端帧同步执行 POWER_FIRE 时同帧一致触发，并修复小马利克钢铁模式跨局模板污染）；2) 顺带排查并一并根治 6 代太阳神化身（power_aspect_of_sol_control）本地选点校验污染共享模板 id_enemy 导致的同类必现 DESYNC，改为双端确定性 (hp 降序, id 升序) 选敌。",
+  "released_at": "2026-12-08",
+  "notes": "v2.6.6 修复与诊断增强（兼容协议 v3 及旧版 v2.6.0 公网服务端，旧服无需强制重装）：1) 彻底修复安卓单人模式在六代第 18 关（卫兹南之塔）等重载关卡触发动态降帧（adaptive_fps）后，因联机补丁时钟钩子写死 1/60 导致怪物/弹道相对塔攻速与动画快 1.2x~2.0x（「没开加速却像二倍速、重启无效」）的问题；联机与回放模式仍严格锁定 60Hz 确定性；2) 增强金币异常诊断：每 30 帧哈希日志直显双方金币（g1/g2），自动识别「仅金币不同步而实体/血量/随机数完全一致」的外部内存修改器场景并给出明确提示，同时兜底兼容旧公网服缺 sub 时的分叉域归类；3) 公网中继服（v2.6.6）补齐 DESYNC_DIAG.sub 原样转发与队友 mod_ver/os 透传，消除公网报错包中的「队友环境: v? (?)」与「remote=-」。",
   "download_gitee": "https://gitee.com/chiyu-studio/chiyu-kr-coop/releases",
   "download_github": "https://github.com/996asd/chiyu-kr-coop/releases",
-  "server_win_sha256": "874C05A560AA2B80E595AEB00C7A1A99EF6002B59D80D5C2483E624A62AB1DD8",
-  "server_win_size": 7119360,
-  "server_linux_sha256": "B6CE601764F668511BA41862EE9A11EAB0005BFB1EC06F80FE7F842952CB9729",
-  "server_linux_size": 6918304
+  "server_win_sha256": "F008CE766A693E1183DAE78ABF340572052443375C6C6E6ED44877CEFD2299AC",
+  "server_win_size": 7124992,
+  "server_linux_sha256": "68524C230D3A5AACFEB627DF3C3BB30C24162C1B0FD2111A17FA02D7CFFF10B9",
+  "server_linux_size": 6926496
 }

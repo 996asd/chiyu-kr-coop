@@ -534,8 +534,8 @@ func TestGuestRoomPatchWhitelistAndCataclysmGuard(t *testing.T) {
 }
 
 func TestGuestWeakNetDelayTierWhitelist500And600ms(t *testing.T) {
-	if ServerVersion != "2.6.0" || ProtocolVer != 3 {
-		t.Fatalf("expected ServerVersion=2.6.0 ProtocolVer=3, got %s/%d", ServerVersion, ProtocolVer)
+	if ServerVersion != "2.6.6" || ProtocolVer != 3 {
+		t.Fatalf("expected ServerVersion=2.6.6 ProtocolVer=3, got %s/%d", ServerVersion, ProtocolVer)
 	}
 
 	roomMap := map[string]any{"input_delay_turns": 2}
